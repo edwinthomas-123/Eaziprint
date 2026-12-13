@@ -11,6 +11,7 @@ import {
 import { Link, useNavigate } from 'react-router-dom';
 import { isShopCurrentlyOpen } from '../utils';
 import { parseResponseJson } from '../utils/api';
+import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
 import { FilePreviewModal, FilePreviewSource } from '../components/FilePreviewModal';
@@ -194,8 +195,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
   // Form states for Settings / Edit Profile
   const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
-  const [editDistrict, setEditDistrict] = useState('Ernakulam');
+  const [editDistrict, setEditDistrict] = useState('');
   const [editPinCode, setEditPinCode] = useState('');
   const [editLocation, setEditLocation] = useState<{ lat: number; lng: number } | undefined>(undefined);
   const [editMapLink, setEditMapLink] = useState('');
@@ -670,12 +672,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   useEffect(() => {
     if (shop) {
       setEditName(shop.name || '');
+      setEditPhone(shop.phone || '');
       setEditAddress(shop.address || '');
-      setEditDistrict(shop.district || 'Ernakulam');
+      setEditDistrict(shop.district || '');
       setEditPinCode(shop.pinCode || '');
-      setEditLocation(shop.location || { lat: 9.9312, lng: 76.2673 });
-      setEditMapLink(shop.mapLink || (shop.location ? `https://www.google.com/maps?q=${shop.location.lat},${shop.location.lng}` : ''));
+      const isLegacyDemoLoc = Boolean(
+        shop.location &&
+        Math.abs(shop.location.lat - 9.9312) < 0.0001 &&
+        Math.abs(shop.location.lng - 76.2673) < 0.0001
+      );
+      const isLegacyDemoLink =
+        (shop.mapLink || '').trim() === 'https://www.google.com/maps?q=9.9312,76.2673';
+      setEditLocation(isLegacyDemoLoc ? undefined : shop.location);
+      setEditMapLink(isLegacyDemoLink ? '' : (shop.mapLink || ''));
       setEditLogo(shop.logo || null);
+      setLogoLoadFailed(false);
       setEditCover(shop.coverImage || null);
       setEditServices(shop.services || ['Black & White Printing', 'Color Printing']);
       if (shop.printers && shop.printers.length > 0) {
@@ -973,39 +984,63 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
   const handleCoverUploadDashboard = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !user || !shop) return;
-    const toastId = toast.loading("Uploading cover banner...");
+    const toastId = toast.loading("Saving store banner...");
     try {
-      const imageCompression = (await import('browser-image-compression')).default;
-      const compressedFile = await imageCompression(file, { maxSizeMB: 0.25, maxWidthOrHeight: 900 });
-      const formData = new FormData();
-      formData.append('file', compressedFile, 'cover.jpg');
-      formData.append('path', `shops/${shop.id}/cover_${Date.now()}.jpg`);
-      const res = await fetch('/api/upload', { method: 'POST', body: formData });
-      const data = await parseResponseJson(res, 'Cover upload failed');
-      setEditCover(data.url);
-      toast.success("Cover saved!", { id: toastId });
+      const dataUrl = await prepareShopBannerDataUrl(file);
+      setEditCover(dataUrl);
+      await setDoc(
+        doc(db, 'shops', shop.id),
+        { coverImage: dataUrl, updatedAt: Date.now() },
+        { merge: true }
+      );
+      toast.success("Store banner saved!", { id: toastId });
     } catch (err: any) {
-      toast.error(`Upload failed: ${err.message || err}`, { id: toastId });
+      toast.error(err?.message || "Failed to save store banner", { id: toastId });
     }
   };
 
   const handleLogoUploadDashboard = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !user || !shop) return;
-    const toastId = toast.loading("Uploading logo...");
+    const toastId = toast.loading("Saving store logo...");
     try {
-      const imageCompression = (await import('browser-image-compression')).default;
-      const compressedFile = await imageCompression(file, { maxSizeMB: 0.15, maxWidthOrHeight: 512 });
-      const formData = new FormData();
-      formData.append('file', compressedFile, 'logo.jpg');
-      formData.append('path', `shops/${shop.id}/logo_${Date.now()}.jpg`);
-      const res = await fetch('/api/upload', { method: 'POST', body: formData });
-      const data = await parseResponseJson(res, 'Logo upload failed');
-      setEditLogo(data.url);
-      toast.success("Logo saved!", { id: toastId });
+      const dataUrl = await prepareShopLogoDataUrl(file);
+      setLogoLoadFailed(false);
+      setEditLogo(dataUrl);
+      await setDoc(
+        doc(db, 'shops', shop.id),
+        { logo: dataUrl, updatedAt: Date.now() },
+        { merge: true }
+      );
+      toast.success("Store logo saved!", { id: toastId });
     } catch (err: any) {
-      toast.error(`Upload failed: ${err.message || err}`, { id: toastId });
+      toast.error(err?.message || "Failed to save store logo", { id: toastId });
+    }
+  };
+
+  const handleRemoveLogoDashboard = async () => {
+    if (!shop) return;
+    setEditLogo(null);
+    setLogoLoadFailed(false);
+    try {
+      await setDoc(doc(db, 'shops', shop.id), { logo: null, updatedAt: Date.now() }, { merge: true });
+      toast.success("Store logo removed");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to remove logo");
+    }
+  };
+
+  const handleRemoveCoverDashboard = async () => {
+    if (!shop) return;
+    setEditCover(null);
+    try {
+      await setDoc(doc(db, 'shops', shop.id), { coverImage: null, updatedAt: Date.now() }, { merge: true });
+      toast.success("Store banner removed");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to remove banner");
     }
   };
 
@@ -1016,14 +1051,15 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const toastId = toast.loading("Saving changes...");
     
     try {
-      const loc = editLocation || { lat: 9.9312, lng: 76.2673 };
-      const shopData = {
-        name: editName,
-        address: editAddress,
-        district: editDistrict,
-        pinCode: editPinCode,
-        location: loc,
-        mapLink: editMapLink || `https://www.google.com/maps?q=${loc.lat},${loc.lng}`,
+      const cleanMapLink = editMapLink.trim();
+      const shopData: Record<string, any> = {
+        name: editName.trim(),
+        phone: editPhone.trim(),
+        address: editAddress.trim(),
+        district: editDistrict.trim(),
+        pinCode: editPinCode.trim(),
+        location: cleanMapLink && editLocation ? editLocation : null,
+        mapLink: cleanMapLink,
         logo: editLogo,
         coverImage: editCover,
         services: editServices,
@@ -1039,52 +1075,11 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       };
       
       await setDoc(doc(db, 'shops', shop.id), shopData, { merge: true });
-      toast.success("Shop profile and location updated successfully!", { id: toastId });
+      toast.success("Shop profile updated successfully!", { id: toastId });
     } catch (err: any) {
       toast.error(`Error: ${err.message || err}`, { id: toastId });
     } finally {
       setSavingSettings(false);
-    }
-  };
-
-  const quickLaunchShop = async () => {
-    if (!user) return;
-    const toastId = toast.loading("Submitting shop for registration...");
-    try {
-      const isAdmin = user.email?.toLowerCase() === 'edwinmoothedan2006@gmail.com';
-      const initialShop = {
-        name: `${user.displayName || 'EaziPrints'} Partner Shop`,
-        address: 'City Center Hub',
-        district: 'Ernakulam',
-        pinCode: '682001',
-        location: { lat: 9.9312, lng: 76.2673 },
-        status: isAdmin ? 'approved' : 'pending',
-        isOpen: isAdmin,
-        ownerId: user.uid,
-        rating: 4.9,
-        services: ['Black & White Printing', 'Color Printing', 'Spiral Binding'],
-        paperSizes: ['A4', 'A3', 'Legal'],
-        printers: [],
-        pricing: DEFAULT_PRICING,
-        subscription: {
-          plan: 'free',
-          periodStart: Date.now(),
-          periodEnd: Date.now() + 30 * 24 * 60 * 60 * 1000,
-          businessPlusPrice: 999
-        },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        openingHours: { open: '09:00', close: '18:00' },
-        workingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-      };
-      await setDoc(doc(db, 'shops', user.uid), initialShop, { merge: true });
-      if (isAdmin) {
-        toast.success("Print shop activated!", { id: toastId });
-      } else {
-        toast.success("Print shop registered! Application submitted for Admin approval.", { id: toastId, duration: 5000 });
-      }
-    } catch (err: any) {
-      toast.error(`Failed to register shop: ${err.message || err}`, { id: toastId });
     }
   };
 
@@ -1216,33 +1211,42 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
   if (!shop) {
     return (
-      <div className="max-w-lg mx-auto my-12 bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-5">
-        <div className="w-12 h-12 bg-slate-100 text-slate-700 rounded-xl flex items-center justify-center mx-auto">
-          <Store className="w-6 h-6" />
+      <div className="max-w-lg mx-auto my-12 bg-white rounded-2xl border border-slate-200 p-8 shadow-sm text-center space-y-6">
+        <div className="w-14 h-14 bg-indigo-50 border border-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto">
+          <Store className="w-7 h-7" />
         </div>
         <div>
-          <p className="text-xs font-medium text-slate-500">Shop Setup</p>
+          <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">Partner Registration</p>
           <h2 className="text-xl font-bold text-slate-900 tracking-tight mt-1">
-            Welcome, {user.displayName || 'Partner'}
+            Create Your Print Shop Account
           </h2>
-          <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
-            Set up your print shop profile to start receiving customer orders.
+          <p className="text-xs text-slate-500 mt-2 leading-relaxed max-w-sm mx-auto">
+            Complete your shop details, print rates, and UPI payout ID so customers can scan your counter QR and print directly.
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-          <button
-            onClick={quickLaunchShop}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-5 py-2.5 rounded-xl text-xs transition cursor-pointer"
-          >
-            <span>Quick Launch Store</span>
-          </button>
+        <div className="grid grid-cols-3 gap-2 text-left bg-slate-50 border border-slate-100 rounded-xl p-3.5 text-[11px]">
+          <div>
+            <p className="font-bold text-slate-800">1. Shop Details</p>
+            <p className="text-slate-500 mt-0.5">Name, address & hours</p>
+          </div>
+          <div>
+            <p className="font-bold text-slate-800">2. Rates & UPI</p>
+            <p className="text-slate-500 mt-0.5">Pricing & weekly payout</p>
+          </div>
+          <div>
+            <p className="font-bold text-slate-800">3. Go Live</p>
+            <p className="text-slate-500 mt-0.5">Print your counter QR</p>
+          </div>
+        </div>
+
+        <div className="pt-1">
           <Link
             to="/shop-setup"
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-5 py-2.5 rounded-xl text-xs transition cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-6 py-3 rounded-xl text-xs transition shadow-sm"
           >
-            <Settings className="w-4 h-4" />
-            <span>Customize Profile</span>
+            <Store className="w-4 h-4" />
+            <span>Create Shop Account</span>
           </Link>
         </div>
       </div>
@@ -1957,8 +1961,20 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 <input
                   type="text"
                   required
+                  placeholder="Enter your print shop name"
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Contact Phone Number</label>
+                <input
+                  type="tel"
+                  placeholder="Enter your shop mobile number"
+                  value={editPhone}
+                  onChange={(e) => setEditPhone(e.target.value)}
                   className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
                 />
               </div>
@@ -2067,7 +2083,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
               <div>
                 <label className="text-xs font-semibold text-slate-700 block mb-1">Store Logo</label>
                 <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                  <div className="w-14 h-14 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
                     {editLogo && !logoLoadFailed ? (
                       <img
                         src={editLogo}
@@ -2086,23 +2102,34 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                     onChange={handleLogoUploadDashboard} 
                     className="hidden" 
                   />
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
-                  >
-                    Change Logo
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                    >
+                      {editLogo ? 'Change Logo' : 'Upload Logo'}
+                    </button>
+                    {editLogo && (
+                      <button
+                        type="button"
+                        onClick={handleRemoveLogoDashboard}
+                        className="px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 text-xs font-semibold transition cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
               <div>
                 <label className="text-xs font-semibold text-slate-700 block mb-1">Store Banner</label>
-                <div className="w-full h-20 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden relative">
+                <div className="w-full h-24 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden relative">
                   {editCover ? (
                     <img src={editCover} alt="Cover" className="w-full h-full object-cover" />
                   ) : (
-                    <span className="text-[11px] text-slate-400">No cover image uploaded</span>
+                    <span className="text-[11px] text-slate-400">No banner image uploaded</span>
                   )}
                 </div>
                 <input 
@@ -2112,13 +2139,24 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                   onChange={handleCoverUploadDashboard} 
                   className="hidden" 
                 />
-                <button
-                  type="button"
-                  onClick={() => coverInputRef.current?.click()}
-                  className="mt-2 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
-                >
-                  Upload Banner
-                </button>
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => coverInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                  >
+                    {editCover ? 'Change Banner' : 'Upload Banner'}
+                  </button>
+                  {editCover && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveCoverDashboard}
+                      className="px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 text-xs font-semibold transition cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

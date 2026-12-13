@@ -138,6 +138,12 @@ service cloud.firestore {
       allow read, write: if isSuperAdmin();
     }
 
+    // Admin Security Credentials (salted scrypt hashes only, never plaintext):
+    // Strictly restricted to platform super admin.
+    match /admin_security/{docId} {
+      allow read, write: if isSuperAdmin();
+    }
+
     // B2B Store Catalog (Categories, Suppliers, Products):
     // Publicly readable for all partners; only super admins can manage inventory.
     match /store_categories/{categoryId} {

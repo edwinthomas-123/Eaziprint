@@ -238,7 +238,15 @@ const DYNAMIC_RAZORPAY_PLAN_CACHE: Record<string, string> = {};
 
 let config: any = {};
 try {
-  config = JSON.parse(fsSync.readFileSync('./firebase-applet-config.json', 'utf8'));
+  const candidateConfigPaths = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
+    './firebase-applet-config.json',
+  ];
+  const foundConfigPath = candidateConfigPaths.find((p) => fsSync.existsSync(p));
+  if (foundConfigPath) {
+    config = JSON.parse(fsSync.readFileSync(foundConfigPath, 'utf8'));
+  }
 } catch (e: any) {
   console.log("Firebase config load error:", e.message);
 }
@@ -371,6 +379,43 @@ async function updateFirestoreDoc(collectionName: string, docId: string, fields:
     return decodeFirestoreDoc(json);
   } catch (err: any) {
     return null;
+  }
+}
+
+async function deleteFirestoreDoc(collectionName: string, docId: string, authToken?: string): Promise<boolean> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return false;
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${collectionName}/${encodeURIComponent(docId)}?key=${apiKey}`;
+    const headers: Record<string, string> = {};
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+
+    const res = await fetch(url, { method: 'DELETE', headers });
+    return res.ok || res.status === 404;
+  } catch (err: any) {
+    console.warn(`Firestore REST delete exception (${collectionName}/${docId}):`, err.message);
+    return false;
+  }
+}
+
+function hashAdminDeletePassword(password: string): { salt: string; hash: string } {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyAdminDeletePasswordHash(password: string, salt: string, expectedHash: string): boolean {
+  if (!password || !salt || !expectedHash) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+    return timingSafeEqualStr(derived, expectedHash);
+  } catch {
+    return false;
   }
 }
 
@@ -816,14 +861,38 @@ function resolveServerPort(isProduction: boolean): number {
   return 3000;
 }
 
-async function startServer() {
+function isAllowedCorsOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'eaziprints.com' ||
+      host.endsWith('.eaziprints.com') ||
+      host.endsWith('.vercel.app') ||
+      host.endsWith('.run.app') ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    ) {
+      return true;
+    }
+    const appUrl = (process.env.APP_URL || '').trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).origin === parsed.origin) return true;
+      } catch {}
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function createApiApp(): express.Express {
   const app = express();
-  const httpServer = http.createServer(app);
-  const isProduction = process.env.NODE_ENV === 'production' ||
-                       !fsSync.existsSync(path.join(process.cwd(), 'server.ts')) ||
-                       process.argv[1]?.includes('dist/server.cjs') ||
-                       process.argv[1]?.includes('server.cjs');
-  const PORT = resolveServerPort(isProduction);
+  const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+  // Trust reverse proxies (Vercel / Cloud Run / Nginx) for accurate rate-limit IPs & HTTPS headers
+  app.set('trust proxy', 1);
 
   // 1. Security: Hide Express fingerprinting
   app.disable('x-powered-by');
@@ -837,11 +906,12 @@ async function startServer() {
     next();
   });
 
-  // 3. Security: CORS Configuration
+  // 3. Security: Allowlisted CORS Configuration
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin) {
+    if (origin && isAllowedCorsOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-key, x-relay-token, X-Requested-With');
@@ -983,13 +1053,19 @@ async function startServer() {
 
   app.use('/api/admin', adminAuthMiddleware);
 
-  const uploadsDir = path.join(process.cwd(), 'uploads');
+  const uploadsDir = isServerless
+    ? path.join('/tmp', 'eaziprints-uploads')
+    : path.join(process.cwd(), 'uploads');
   const orderUploadsDir = path.join(uploadsDir, 'orders');
-  if (!fsSync.existsSync(uploadsDir)) {
-    fsSync.mkdirSync(uploadsDir, { recursive: true });
-  }
-  if (!fsSync.existsSync(orderUploadsDir)) {
-    fsSync.mkdirSync(orderUploadsDir, { recursive: true });
+  try {
+    if (!fsSync.existsSync(uploadsDir)) {
+      fsSync.mkdirSync(uploadsDir, { recursive: true });
+    }
+    if (!fsSync.existsSync(orderUploadsDir)) {
+      fsSync.mkdirSync(orderUploadsDir, { recursive: true });
+    }
+  } catch (dirErr: any) {
+    console.warn('[Uploads] Could not initialize uploads dir:', dirErr?.message || dirErr);
   }
   app.use('/uploads', express.static(uploadsDir));
 
@@ -1180,28 +1256,29 @@ async function startServer() {
     };
   };
 
-  // Startup catch-up: if the server was asleep at 2:00 AM IST, wipe any customer files from before the latest 2:00 AM IST cutoff
-  (() => {
-    const nowMs = Date.now();
-    const ist = getIstParts(nowMs);
-    let last2AmIstUtcMs = Date.UTC(ist.year, ist.month, ist.day, 2, 0, 0) - IST_OFFSET_MS;
-    if (nowMs < last2AmIstUtcMs) {
-      last2AmIstUtcMs -= 24 * 60 * 60 * 1000;
-    }
-    purgeAllCustomerUploadedFiles('startup-catchup-2am-ist', last2AmIstUtcMs);
-  })();
+  // Startup catch-up & daily 2:00 AM IST cleanup scheduler (long-running server only)
+  if (!isServerless) {
+    (() => {
+      const nowMs = Date.now();
+      const ist = getIstParts(nowMs);
+      let last2AmIstUtcMs = Date.UTC(ist.year, ist.month, ist.day, 2, 0, 0) - IST_OFFSET_MS;
+      if (nowMs < last2AmIstUtcMs) {
+        last2AmIstUtcMs -= 24 * 60 * 60 * 1000;
+      }
+      purgeAllCustomerUploadedFiles('startup-catchup-2am-ist', last2AmIstUtcMs);
+    })();
 
-  // Daily 2:00 AM IST complete uploaded files cleanup scheduler
-  let lastDailyCleanupDateKey = '';
-  const dailyCleanupTimer = setInterval(() => {
-    const ist = getIstParts(Date.now());
-    if (ist.hour === 2 && ist.minute === 0 && lastDailyCleanupDateKey !== ist.dateKey) {
-      lastDailyCleanupDateKey = ist.dateKey;
-      purgeAllCustomerUploadedFiles('daily-2am-ist');
+    let lastDailyCleanupDateKey = '';
+    const dailyCleanupTimer = setInterval(() => {
+      const ist = getIstParts(Date.now());
+      if (ist.hour === 2 && ist.minute === 0 && lastDailyCleanupDateKey !== ist.dateKey) {
+        lastDailyCleanupDateKey = ist.dateKey;
+        purgeAllCustomerUploadedFiles('daily-2am-ist');
+      }
+    }, 30_000);
+    if (typeof (dailyCleanupTimer as any).unref === 'function') {
+      (dailyCleanupTimer as any).unref();
     }
-  }, 30_000);
-  if (typeof (dailyCleanupTimer as any).unref === 'function') {
-    (dailyCleanupTimer as any).unref();
   }
 
   const publicDir = path.join(process.cwd(), 'public');
@@ -4175,6 +4252,261 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   });
 
   // ==========================================
+  // SUPER ADMIN PASSWORD-CONFIRMED SHOP DELETION APIs
+  // (All /api/admin/* routes enforce verified Super Admin Firebase token via adminAuthMiddleware)
+  // ==========================================
+  const verifyConfiguredAdminDeletePassword = async (
+    enteredPassword: string,
+    authToken?: string
+  ): Promise<{ ok: boolean; notConfigured?: boolean; error?: string }> => {
+    const cleanInput = typeof enteredPassword === 'string' ? enteredPassword : '';
+    if (!cleanInput) {
+      return { ok: false, error: 'Please enter your admin password to confirm deletion.' };
+    }
+
+    // Configured server env secret always takes precedence over stored fallback hash
+    const envPassword = (process.env.ADMIN_DELETE_PASSWORD || '').trim();
+    if (envPassword) {
+      if (timingSafeEqualStr(cleanInput, envPassword)) {
+        return { ok: true };
+      }
+      return { ok: false, error: 'Incorrect admin password. Shop was not deleted.' };
+    }
+
+    const storedDoc = await getFirestoreDoc('admin_security', 'delete_password', authToken);
+    if (!storedDoc || !storedDoc.hash || !storedDoc.salt) {
+      return {
+        ok: false,
+        notConfigured: true,
+        error: 'Admin delete password is not set yet. Please create your delete password first.',
+      };
+    }
+
+    const matches = verifyAdminDeletePasswordHash(cleanInput, String(storedDoc.salt), String(storedDoc.hash));
+    if (!matches) {
+      return { ok: false, error: 'Incorrect admin password. Shop was not deleted.' };
+    }
+    return { ok: true };
+  };
+
+  app.get('/api/admin/delete-password/status', async (req, res) => {
+    try {
+      const authToken = (req as any).authToken as string | undefined;
+      const adminUser = (req as any).user as { email?: string } | undefined;
+      const envPassword = (process.env.ADMIN_DELETE_PASSWORD || '').trim();
+      if (envPassword) {
+        return res.json({
+          success: true,
+          configured: true,
+          source: 'env',
+          adminEmail: adminUser?.email || '',
+        });
+      }
+      const storedDoc = await getFirestoreDoc('admin_security', 'delete_password', authToken);
+      const hasStored = Boolean(storedDoc?.hash && storedDoc?.salt);
+      return res.json({
+        success: true,
+        configured: hasStored,
+        source: hasStored ? 'stored' : 'none',
+        adminEmail: adminUser?.email || '',
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to check delete password status' });
+    }
+  });
+
+  app.post('/api/admin/delete-password/setup', sensitiveApiLimiter, async (req, res) => {
+    try {
+      const authToken = (req as any).authToken as string | undefined;
+      const adminUser = (req as any).user as { email?: string; uid?: string } | undefined;
+      if (!authToken || !adminUser?.email) {
+        return res.status(401).json({ success: false, error: 'Verified Super Admin Google login is required.' });
+      }
+
+      if ((process.env.ADMIN_DELETE_PASSWORD || '').trim()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Admin delete password is already managed by the server ADMIN_DELETE_PASSWORD environment secret.',
+        });
+      }
+
+      const existing = await getFirestoreDoc('admin_security', 'delete_password', authToken);
+      if (existing?.hash && existing?.salt) {
+        return res.status(409).json({
+          success: false,
+          error: 'Admin delete password is already set. Use Change Password with your current password.',
+        });
+      }
+
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+      if (password.length < 6 || password.length > 128) {
+        return res.status(400).json({ success: false, error: 'Password must be between 6 and 128 characters.' });
+      }
+      if (confirmPassword && password !== confirmPassword) {
+        return res.status(400).json({ success: false, error: 'Passwords do not match.' });
+      }
+
+      const { salt, hash } = hashAdminDeletePassword(password);
+      const saved = await updateFirestoreDoc(
+        'admin_security',
+        'delete_password',
+        {
+          hash,
+          salt,
+          algorithm: 'scrypt',
+          createdBy: adminUser.email.toLowerCase(),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        authToken
+      );
+      if (!saved) {
+        return res.status(500).json({ success: false, error: 'Could not save admin delete password. Please retry.' });
+      }
+
+      return res.json({ success: true, message: 'Admin delete password saved securely.' });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Setup failed' });
+    }
+  });
+
+  app.post('/api/admin/delete-password/change', sensitiveApiLimiter, async (req, res) => {
+    try {
+      const authToken = (req as any).authToken as string | undefined;
+      const adminUser = (req as any).user as { email?: string } | undefined;
+      if (!authToken || !adminUser?.email) {
+        return res.status(401).json({ success: false, error: 'Verified Super Admin Google login is required.' });
+      }
+      if ((process.env.ADMIN_DELETE_PASSWORD || '').trim()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Admin delete password is managed via the ADMIN_DELETE_PASSWORD environment secret.',
+        });
+      }
+
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        return res.status(400).json({ success: false, error: 'New password must be between 6 and 128 characters.' });
+      }
+
+      const check = await verifyConfiguredAdminDeletePassword(currentPassword, authToken);
+      if (!check.ok) {
+        return res.status(403).json({ success: false, error: check.error || 'Current password is incorrect.' });
+      }
+
+      const { salt, hash } = hashAdminDeletePassword(newPassword);
+      const saved = await updateFirestoreDoc(
+        'admin_security',
+        'delete_password',
+        {
+          hash,
+          salt,
+          algorithm: 'scrypt',
+          updatedBy: adminUser.email.toLowerCase(),
+          updatedAt: Date.now(),
+        },
+        authToken
+      );
+      if (!saved) {
+        return res.status(500).json({ success: false, error: 'Could not update admin delete password.' });
+      }
+
+      return res.json({ success: true, message: 'Admin delete password updated.' });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Password change failed' });
+    }
+  });
+
+  app.post('/api/admin/shops/:shopId/delete', sensitiveApiLimiter, async (req, res) => {
+    try {
+      const authToken = (req as any).authToken as string | undefined;
+      const adminUser = (req as any).user as { email?: string; uid?: string } | undefined;
+      if (!authToken || !adminUser?.email) {
+        return res.status(401).json({
+          success: false,
+          error: 'You must be signed in with an authorized Admin email to delete a shop.',
+        });
+      }
+
+      const shopId = String(req.params.shopId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
+        return res.status(400).json({ success: false, error: 'Invalid shop ID.' });
+      }
+
+      const enteredPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const passwordCheck = await verifyConfiguredAdminDeletePassword(enteredPassword, authToken);
+      if (!passwordCheck.ok) {
+        return res.status(passwordCheck.notConfigured ? 412 : 403).json({
+          success: false,
+          notConfigured: Boolean(passwordCheck.notConfigured),
+          error: passwordCheck.error || 'Incorrect admin password.',
+        });
+      }
+
+      const existingShop = await getFirestoreDoc('shops', shopId, authToken);
+      if (!existingShop) {
+        return res.status(404).json({ success: false, error: 'Shop not found or already deleted.' });
+      }
+
+      const deletedShop = await deleteFirestoreDoc('shops', shopId, authToken);
+      if (!deletedShop) {
+        return res.status(500).json({ success: false, error: 'Failed to delete shop document from database.' });
+      }
+
+      // Best-effort cleanup of related private settings, relay session, and server disk uploads
+      await Promise.allSettled([
+        deleteFirestoreDoc('shop_private_settings', shopId, authToken),
+        deleteFirestoreDoc('device_sessions', `relay_${shopId}`, authToken),
+      ]);
+
+      try {
+        const tracked = shopOrderUploadsTracker.get(shopId);
+        if (tracked) {
+          for (const entry of tracked) {
+            for (const f of entry.files) {
+              deleteDiskFileSafe(resolveSafeUploadPath(f));
+            }
+            deleteOrderFilesFromDisk(undefined, entry.orderId);
+          }
+          shopOrderUploadsTracker.delete(shopId);
+        }
+      } catch {}
+
+      // Write admin deletion audit trail
+      const auditId = `audit_del_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      await updateFirestoreDoc(
+        'payment_audit_logs',
+        auditId,
+        {
+          id: auditId,
+          orderId: `SHOP_DELETED_${shopId}`,
+          shopId,
+          shopName: String(existingShop.name || 'Unnamed Shop'),
+          razorpayOrderId: 'ADMIN_ACTION',
+          razorpayPaymentId: adminUser.email.toLowerCase(),
+          amount: 0,
+          paymentStatus: 'DELETED',
+          source: 'ADMIN_SHOP_DELETE',
+          createdAt: Date.now(),
+        },
+        authToken
+      ).catch(() => {});
+
+      console.log(`[Admin] Shop "${existingShop.name || shopId}" (${shopId}) permanently deleted by ${adminUser.email}`);
+      return res.json({
+        success: true,
+        deletedShopId: shopId,
+        shopName: String(existingShop.name || 'Unnamed Shop'),
+      });
+    } catch (err: any) {
+      console.error('[Admin Delete Shop] Error:', err);
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to delete shop' });
+    }
+  });
+
+  // ==========================================
   // GOOGLE MAIL & AUTOMATED NOTIFICATIONS APIs
   // ==========================================
   app.get('/api/admin/mail/status', (req, res) => {
@@ -4237,15 +4569,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     user?: any;
   }>();
 
-  // Clean expired sessions periodically
-  setInterval(() => {
-    const now = Date.now();
-    for (const [code, sess] of pendingDeviceSessions.entries()) {
-      if (now - sess.createdAt > 15 * 60 * 1000) { // 15 mins
-        pendingDeviceSessions.delete(code);
+  // Clean expired sessions periodically (long-running server only)
+  if (!isServerless) {
+    const sessionCleanupTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [code, sess] of pendingDeviceSessions.entries()) {
+        if (now - sess.createdAt > 15 * 60 * 1000) { // 15 mins
+          pendingDeviceSessions.delete(code);
+        }
       }
+    }, 60 * 1000);
+    if (typeof (sessionCleanupTimer as any).unref === 'function') {
+      (sessionCleanupTimer as any).unref();
     }
-  }, 60 * 1000);
+  }
 
   // 1. Create a pairing session from the desktop app
   app.post('/api/auth/device/create', (req, res) => {
@@ -4340,6 +4677,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     next(err);
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+  const httpServer = http.createServer(app);
+  const isProduction = process.env.NODE_ENV === 'production' ||
+                       !fsSync.existsSync(path.join(process.cwd(), 'server.ts')) ||
+                       process.argv[1]?.includes('dist/server.cjs') ||
+                       process.argv[1]?.includes('server.cjs');
+  const PORT = resolveServerPort(isProduction);
+
   // Vite middleware for development
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -4369,7 +4718,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit",
     "electron:start": "npx electron electron/main.cjs",
     "electron:dev": "npx electron electron/main.cjs",
-    "electron:build": "vite build && npx electron-builder --win"
+    "electron:build": "ELECTRON_BUILD=true vite build && npx electron-builder --win"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

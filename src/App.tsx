@@ -3,59 +3,70 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, HashRouter, Routes, Route, Link, useLocation, useNavigate } from 'react-router-dom';
+import { Toaster, toast } from 'react-hot-toast';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { Store, LogOut, Loader2 } from 'lucide-react';
+import { auth, signInWithGoogle, logOut } from './firebase';
+import { adminService, DEFAULT_ADMIN_EMAILS } from './services/adminService';
+import { EaziPrintAppIcon } from './components/EaziPrintAppIcon';
+import { CookieConsentBanner } from './components/CookieConsentBanner';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
+
+// Route-level code splitting so scanning a Counter QR (/shop/:shopId/upload)
+// downloads only the tiny core shell + Upload page instead of all 36 pages.
+const Home = lazy(() => import('./pages/Home').then((m) => ({ default: m.Home })));
+const ShopProfile = lazy(() => import('./pages/ShopProfile').then((m) => ({ default: m.ShopProfile })));
+const Upload = lazy(() => import('./pages/Upload').then((m) => ({ default: m.Upload })));
+const Review = lazy(() => import('./pages/Review').then((m) => ({ default: m.Review })));
+const Track = lazy(() => import('./pages/Track').then((m) => ({ default: m.Track })));
+const Profile = lazy(() => import('./pages/Profile').then((m) => ({ default: m.Profile })));
+const ShopDashboard = lazy(() => import('./pages/ShopDashboard').then((m) => ({ default: m.ShopDashboard })));
+const ShopSetup = lazy(() => import('./pages/ShopSetup').then((m) => ({ default: m.ShopSetup })));
+const Tools = lazy(() => import('./pages/Tools').then((m) => ({ default: m.Tools })));
+const OrderCoverPage = lazy(() => import('./pages/OrderCoverPage').then((m) => ({ default: m.OrderCoverPage })));
+const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy })));
+const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions').then((m) => ({ default: m.TermsAndConditions })));
+const RefundPolicy = lazy(() => import('./pages/RefundPolicy').then((m) => ({ default: m.RefundPolicy })));
+const DataDeletion = lazy(() => import('./pages/DataDeletion').then((m) => ({ default: m.DataDeletion })));
+const AboutUs = lazy(() => import('./pages/AboutUs').then((m) => ({ default: m.AboutUs })));
+const ContactUs = lazy(() => import('./pages/ContactUs').then((m) => ({ default: m.ContactUs })));
+const CookiePolicy = lazy(() => import('./pages/CookiePolicy').then((m) => ({ default: m.CookiePolicy })));
+const AcceptableUsePolicy = lazy(() => import('./pages/AcceptableUsePolicy').then((m) => ({ default: m.AcceptableUsePolicy })));
+const Disclaimer = lazy(() => import('./pages/Disclaimer').then((m) => ({ default: m.Disclaimer })));
+const FAQ = lazy(() => import('./pages/FAQ').then((m) => ({ default: m.FAQ })));
+const ShopPricing = lazy(() => import('./pages/ShopPricing').then((m) => ({ default: m.ShopPricing })));
+const Pricing = lazy(() => import('./pages/Pricing').then((m) => ({ default: m.Pricing })));
+const StoreHome = lazy(() => import('./pages/store/StoreHome').then((m) => ({ default: m.StoreHome })));
+const StoreCategories = lazy(() => import('./pages/store/StoreCategories').then((m) => ({ default: m.StoreCategories })));
+const ProductDetails = lazy(() => import('./pages/store/ProductDetails').then((m) => ({ default: m.ProductDetails })));
+const StoreCart = lazy(() => import('./pages/store/StoreCart').then((m) => ({ default: m.StoreCart })));
+const StoreCheckout = lazy(() => import('./pages/store/StoreCheckout').then((m) => ({ default: m.StoreCheckout })));
+const MyStoreOrders = lazy(() => import('./pages/store/MyStoreOrders').then((m) => ({ default: m.MyStoreOrders })));
+const StoreOrderDetails = lazy(() => import('./pages/store/StoreOrderDetails').then((m) => ({ default: m.StoreOrderDetails })));
+const AdminStoreManagement = lazy(() => import('./pages/store/AdminStoreManagement').then((m) => ({ default: m.AdminStoreManagement })));
+const VendorDashboard = lazy(() => import('./pages/store/VendorDashboard').then((m) => ({ default: m.VendorDashboard })));
+const PartnerStore = lazy(() => import('./pages/store/PartnerStore').then((m) => ({ default: m.PartnerStore })));
+const MasterAdmin = lazy(() => import('./pages/MasterAdmin').then((m) => ({ default: m.MasterAdmin })));
+const DeviceAuth = lazy(() => import('./pages/DeviceAuth'));
+const DesktopLoginModal = lazy(() => import('./components/DesktopLoginModal'));
 
 const isFileProtocol = typeof window !== 'undefined' && (
-  window.location.protocol === 'file:' || 
+  window.location.protocol === 'file:' ||
   Boolean((window as any).electronAPI?.isElectron)
 );
 const Router = isFileProtocol ? HashRouter : BrowserRouter;
-import { Toaster, toast } from 'react-hot-toast';
-import { Home } from './pages/Home';
-import { ShopDashboard } from './pages/ShopDashboard';
-import { ShopProfile } from './pages/ShopProfile';
-import { Upload } from './pages/Upload';
-import { Review } from './pages/Review';
-import { Track } from './pages/Track';
-import { Profile } from './pages/Profile';
-import { ShopSetup } from './pages/ShopSetup';
-import { Tools } from './pages/Tools';
-import { OrderCoverPage } from './pages/OrderCoverPage';
-import { PrivacyPolicy } from './pages/PrivacyPolicy';
-import { TermsAndConditions } from './pages/TermsAndConditions';
-import { RefundPolicy } from './pages/RefundPolicy';
-import { DataDeletion } from './pages/DataDeletion';
-import { AboutUs } from './pages/AboutUs';
-import { ContactUs } from './pages/ContactUs';
-import { CookiePolicy } from './pages/CookiePolicy';
-import { CookieConsentBanner } from './components/CookieConsentBanner';
-import { AcceptableUsePolicy } from './pages/AcceptableUsePolicy';
-import { Disclaimer } from './pages/Disclaimer';
-import { FAQ } from './pages/FAQ';
-import { ShopPricing } from './pages/ShopPricing';
-import { Pricing } from './pages/Pricing';
-import { StoreHome } from './pages/store/StoreHome';
-import { StoreCategories } from './pages/store/StoreCategories';
-import { ProductDetails } from './pages/store/ProductDetails';
-import { StoreCart } from './pages/store/StoreCart';
-import { StoreCheckout } from './pages/store/StoreCheckout';
-import { MyStoreOrders } from './pages/store/MyStoreOrders';
-import { StoreOrderDetails } from './pages/store/StoreOrderDetails';
-import { AdminStoreManagement } from './pages/store/AdminStoreManagement';
-import { VendorDashboard } from './pages/store/VendorDashboard';
-import { PartnerStore } from './pages/store/PartnerStore';
-import { MasterAdmin } from './pages/MasterAdmin';
-import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
-import { EaziPrintAppIcon } from './components/EaziPrintAppIcon';
-import DeviceAuth from './pages/DeviceAuth';
-import DesktopLoginModal from './components/DesktopLoginModal';
-import { useEffect, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import { auth, signInWithGoogle, logOut } from './firebase';
-import { adminService, DEFAULT_ADMIN_EMAILS } from './services/adminService';
-import { Store, LogOut, Loader2 } from 'lucide-react';
 
-import { LanguageSwitcher } from './components/LanguageSwitcher';
+function RouteLoader() {
+  return (
+    <div className="min-h-[55vh] flex flex-col items-center justify-center gap-2.5 text-slate-500">
+      <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+      <span className="text-xs font-semibold">Loading...</span>
+    </div>
+  );
+}
 
 function AppContent() {
   const location = useLocation();
@@ -65,9 +76,6 @@ function AppContent() {
   const [signingIn, setSigningIn] = useState(false);
   const [showDesktopLogin, setShowDesktopLogin] = useState(false);
   const [isAdminUser, setIsAdminUser] = useState(false);
-
-  // Hide the sign out button when inside the partner dashboard
-  const isPartnerDashboard = location.pathname.startsWith('/dashboard');
 
   useEffect(() => {
     let active = true;
@@ -280,74 +288,79 @@ function AppContent() {
         </div>
       </header>
 
-      {/* Cross-Device / Desktop Gmail Login Modal */}
-      <DesktopLoginModal
-        isOpen={showDesktopLogin}
-        onClose={() => setShowDesktopLogin(false)}
-        onSuccess={() => {
-          toast.dismiss();
-          toast.success('Successfully logged in with Gmail!');
-          navigate('/dashboard');
-        }}
-      />
+      {/* Cross-Device / Desktop Gmail Login Modal (lazy-loaded only when opened) */}
+      {showDesktopLogin && (
+        <Suspense fallback={null}>
+          <DesktopLoginModal
+            isOpen={showDesktopLogin}
+            onClose={() => setShowDesktopLogin(false)}
+            onSuccess={() => {
+              toast.dismiss();
+              toast.success('Successfully logged in with Gmail!');
+              navigate('/dashboard');
+            }}
+          />
+        </Suspense>
+      )}
 
       <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-8 relative z-0 overflow-x-hidden">
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/tools" element={<Tools />} />
-          <Route 
-            path="/admin" 
-            element={
-              <AdminProtectedGuard user={user}>
-                <MasterAdmin user={user} />
-              </AdminProtectedGuard>
-            } 
-          />
-          <Route path="/store" element={<AdminProtectedGuard user={user}><StoreHome user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/categories" element={<AdminProtectedGuard user={user}><StoreCategories user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/product/:productId" element={<AdminProtectedGuard user={user}><ProductDetails user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/cart" element={<AdminProtectedGuard user={user}><StoreCart user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/checkout" element={<AdminProtectedGuard user={user}><StoreCheckout user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/my-orders" element={<AdminProtectedGuard user={user}><MyStoreOrders user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/order/:orderId" element={<AdminProtectedGuard user={user}><StoreOrderDetails user={user} /></AdminProtectedGuard>} />
-          <Route 
-            path="/store/admin" 
-            element={
-              <AdminProtectedGuard user={user}>
-                <AdminStoreManagement user={user} />
-              </AdminProtectedGuard>
-            } 
-          />
+        <Suspense fallback={<RouteLoader />}>
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/tools" element={<Tools />} />
+            <Route
+              path="/admin"
+              element={
+                <AdminProtectedGuard user={user}>
+                  <MasterAdmin user={user} />
+                </AdminProtectedGuard>
+              }
+            />
+            <Route path="/store" element={<AdminProtectedGuard user={user}><StoreHome user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/categories" element={<AdminProtectedGuard user={user}><StoreCategories user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/product/:productId" element={<AdminProtectedGuard user={user}><ProductDetails user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/cart" element={<AdminProtectedGuard user={user}><StoreCart user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/checkout" element={<AdminProtectedGuard user={user}><StoreCheckout user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/my-orders" element={<AdminProtectedGuard user={user}><MyStoreOrders user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/order/:orderId" element={<AdminProtectedGuard user={user}><StoreOrderDetails user={user} /></AdminProtectedGuard>} />
+            <Route
+              path="/store/admin"
+              element={
+                <AdminProtectedGuard user={user}>
+                  <AdminStoreManagement user={user} />
+                </AdminProtectedGuard>
+              }
+            />
 
-          <Route path="/store/vendor" element={<AdminProtectedGuard user={user}><VendorDashboard user={user} /></AdminProtectedGuard>} />
-          <Route path="/dashboard/partner-store" element={<AdminProtectedGuard user={user}><PartnerStore user={user} /></AdminProtectedGuard>} />
-          <Route path="/store/partner" element={<AdminProtectedGuard user={user}><PartnerStore user={user} /></AdminProtectedGuard>} />
-          <Route path="/shop/:shopId" element={<ShopProfile />} />
-          <Route path="/shop/:shopId/upload" element={<Upload />} />
-          <Route path="/shop/:shopId/review" element={<Review />} />
-          <Route path="/track/:orderId" element={<Track />} />
-          <Route path="/profile" element={<Profile user={user} />} />
-          <Route path="/dashboard" element={<ShopDashboard user={user} authLoading={authLoading} />} />
-          <Route path="/dashboard/setup" element={<ShopSetup user={user} authLoading={authLoading} />} />
-          <Route path="/dashboard/pricing" element={<ShopPricing user={user} />} />
-          <Route path="/pricing" element={<Pricing user={user} />} />
-          <Route path="/subscription" element={<Pricing user={user} />} />
-          <Route path="/shop-setup" element={<ShopSetup user={user} authLoading={authLoading} />} />
-          <Route path="/order/:orderId/cover" element={<OrderCoverPage />} />
-          <Route path="/privacy" element={<PrivacyPolicy />} />
-          <Route path="/terms" element={<TermsAndConditions />} />
-          <Route path="/refund" element={<RefundPolicy />} />
-          <Route path="/data-deletion" element={<DataDeletion />} />
-          <Route path="/about" element={<AboutUs />} />
-          <Route path="/contact" element={<ContactUs />} />
-          <Route path="/cookies" element={<CookiePolicy />} />
-          <Route path="/aup" element={<AcceptableUsePolicy />} />
-          <Route path="/disclaimer" element={<Disclaimer />} />
-          <Route path="/device-auth" element={<DeviceAuth user={user} />} />
-          <Route path="/faq" element={<FAQ />} />
-          <Route path="*" element={<Home />} />
-        </Routes>
-
+            <Route path="/store/vendor" element={<AdminProtectedGuard user={user}><VendorDashboard user={user} /></AdminProtectedGuard>} />
+            <Route path="/dashboard/partner-store" element={<AdminProtectedGuard user={user}><PartnerStore user={user} /></AdminProtectedGuard>} />
+            <Route path="/store/partner" element={<AdminProtectedGuard user={user}><PartnerStore user={user} /></AdminProtectedGuard>} />
+            <Route path="/shop/:shopId" element={<ShopProfile />} />
+            <Route path="/shop/:shopId/upload" element={<Upload />} />
+            <Route path="/shop/:shopId/review" element={<Review />} />
+            <Route path="/track/:orderId" element={<Track />} />
+            <Route path="/profile" element={<Profile user={user} />} />
+            <Route path="/dashboard" element={<ShopDashboard user={user} authLoading={authLoading} />} />
+            <Route path="/dashboard/setup" element={<ShopSetup user={user} authLoading={authLoading} />} />
+            <Route path="/dashboard/pricing" element={<ShopPricing user={user} />} />
+            <Route path="/pricing" element={<Pricing user={user} />} />
+            <Route path="/subscription" element={<Pricing user={user} />} />
+            <Route path="/shop-setup" element={<ShopSetup user={user} authLoading={authLoading} />} />
+            <Route path="/order/:orderId/cover" element={<OrderCoverPage />} />
+            <Route path="/privacy" element={<PrivacyPolicy />} />
+            <Route path="/terms" element={<TermsAndConditions />} />
+            <Route path="/refund" element={<RefundPolicy />} />
+            <Route path="/data-deletion" element={<DataDeletion />} />
+            <Route path="/about" element={<AboutUs />} />
+            <Route path="/contact" element={<ContactUs />} />
+            <Route path="/cookies" element={<CookiePolicy />} />
+            <Route path="/aup" element={<AcceptableUsePolicy />} />
+            <Route path="/disclaimer" element={<Disclaimer />} />
+            <Route path="/device-auth" element={<DeviceAuth user={user} />} />
+            <Route path="/faq" element={<FAQ />} />
+            <Route path="*" element={<Home />} />
+          </Routes>
+        </Suspense>
       </main>
 
       <footer className="bg-white border-t border-slate-200 mt-auto py-4">
@@ -380,4 +393,3 @@ export default function App() {
     </Router>
   );
 }
-
