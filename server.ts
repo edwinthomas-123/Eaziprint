@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import multer from 'multer';
@@ -15,8 +16,45 @@ import {
   getMailStatus,
   updateMailCredentials,
   exchangeOAuthCode
-} from './serverMailService';
-import { registerPrintRelayRoutes } from './serverRelayService';
+} from './serverMailService.js';
+import { registerPrintRelayRoutes } from './serverRelayService.js';
+
+function loadFirebaseRuntimeConfig(): Record<string, any> {
+  let loaded: Record<string, any> = {};
+  try {
+    const candidateConfigPaths = [
+      path.resolve(process.cwd(), 'firebase-applet-config.json'),
+      path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
+      './firebase-applet-config.json',
+    ];
+    const foundConfigPath = candidateConfigPaths.find((p) => {
+      try {
+        return fsSync.existsSync(p);
+      } catch {
+        return false;
+      }
+    });
+    if (foundConfigPath) {
+      loaded = JSON.parse(fsSync.readFileSync(foundConfigPath, 'utf8'));
+    }
+  } catch (e: any) {
+    console.warn('[FirebaseConfig] File load warning:', e?.message || e);
+  }
+  return {
+    ...loaded,
+    projectId: (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || loaded.projectId || '').trim(),
+    apiKey: (process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || loaded.apiKey || '').trim(),
+    appId: (process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || loaded.appId || '').trim(),
+    firestoreDatabaseId: (
+      process.env.FIREBASE_DATABASE_ID ||
+      process.env.VITE_FIREBASE_DATABASE_ID ||
+      loaded.firestoreDatabaseId ||
+      '(default)'
+    ).trim(),
+  };
+}
+
+const config: Record<string, any> = loadFirebaseRuntimeConfig();
 
 // Platform Razorpay Credentials for SaaS Subscription Plans & Central Gateway (Env-Only)
 const PLATFORM_RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '').trim();
@@ -57,7 +95,13 @@ const SUPER_ADMIN_EMAILS = new Set(['edwinmoothedan2006@gmail.com']);
 const SERVER_PROOF_SECRET =
   PLATFORM_RAZORPAY_KEY_SECRET ||
   (process.env.ADMIN_SECRET_KEY || '').trim() ||
-  crypto.randomBytes(32).toString('hex');
+  (process.env.SERVER_PROOF_SECRET || '').trim() ||
+  crypto
+    .createHash('sha256')
+    .update(
+      `eaziprints-proof|${config.projectId || 'local'}|${config.firestoreDatabaseId || '(default)'}|${config.appId || 'app'}|${process.env.VERCEL_PROJECT_ID || ''}`
+    )
+    .digest('hex');
 
 const usedOrderPaymentIds = new Set<string>();
 const usedSubscriptionPaymentIds = new Set<string>();
@@ -236,20 +280,7 @@ const RAZORPAY_SUBSCRIPTION_PLANS: Record<string, string> = {
 // Runtime cache for dynamically provisioned Razorpay Autopay plans (₹599/mo, ₹5,999/yr, ₹1,499/mo)
 const DYNAMIC_RAZORPAY_PLAN_CACHE: Record<string, string> = {};
 
-let config: any = {};
-try {
-  const candidateConfigPaths = [
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-    path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
-    './firebase-applet-config.json',
-  ];
-  const foundConfigPath = candidateConfigPaths.find((p) => fsSync.existsSync(p));
-  if (foundConfigPath) {
-    config = JSON.parse(fsSync.readFileSync(foundConfigPath, 'utf8'));
-  }
-} catch (e: any) {
-  console.log("Firebase config load error:", e.message);
-}
+// Runtime Firebase config is loaded at module top via loadFirebaseRuntimeConfig().
 
 // Robust Firestore REST helpers to communicate directly with the applet's database
 // (configured in firebase-applet-config.json) without relying on ambient service credentials.
@@ -373,11 +404,14 @@ async function updateFirestoreDoc(collectionName: string, docId: string, fields:
     });
 
     if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.error(`[Firestore REST PATCH error] ${collectionName}/${docId} (${res.status}):`, errText.slice(0, 400));
       return null;
     }
     const json = await res.json();
     return decodeFirestoreDoc(json);
   } catch (err: any) {
+    console.error(`[Firestore REST PATCH exception] ${collectionName}/${docId}:`, err?.message || err);
     return null;
   }
 }
@@ -827,10 +861,6 @@ async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100
 
 const upload = multer({ limits: { fileSize: 35 * 1024 * 1024 } }); // 35MB
 
-import dotenv from 'dotenv';
-
-dotenv.config();
-
 let aiInstance: GoogleGenAI | null = null;
 function getAI(): GoogleGenAI {
   if (!aiInstance) {
@@ -861,26 +891,53 @@ function resolveServerPort(isProduction: boolean): number {
   return 3000;
 }
 
-function isAllowedCorsOrigin(origin: string): boolean {
+function isAllowedCorsOrigin(origin: string, req?: express.Request): boolean {
   try {
     const parsed = new URL(origin);
     const host = parsed.hostname.toLowerCase();
+
+    // Always allow same-host requests on ANY custom domain or cloud deployment
+    if (req) {
+      const rawReqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const reqHostname = rawReqHost.split(':')[0];
+      if (reqHostname && (host === reqHostname || host === `www.${reqHostname}` || `www.${host}` === reqHostname)) {
+        return true;
+      }
+    }
+
     if (
       host === 'eaziprints.com' ||
       host.endsWith('.eaziprints.com') ||
       host.endsWith('.vercel.app') ||
       host.endsWith('.run.app') ||
+      host.endsWith('.onrender.com') ||
+      host.endsWith('.up.railway.app') ||
+      host.endsWith('.netlify.app') ||
+      host.endsWith('.pages.dev') ||
+      host.endsWith('.fly.dev') ||
       host === 'localhost' ||
       host === '127.0.0.1'
     ) {
       return true;
     }
-    const appUrl = (process.env.APP_URL || '').trim();
-    if (appUrl) {
+
+    const extraOrigins = [
+      process.env.APP_URL || '',
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+      ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const allowed of extraOrigins) {
       try {
-        if (new URL(appUrl).origin === parsed.origin) return true;
+        if (new URL(allowed).origin === parsed.origin) return true;
       } catch {}
     }
+
     return false;
   } catch {
     return false;
@@ -889,9 +946,9 @@ function isAllowedCorsOrigin(origin: string): boolean {
 
 export function createApiApp(): express.Express {
   const app = express();
-  const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY);
 
-  // Trust reverse proxies (Vercel / Cloud Run / Nginx) for accurate rate-limit IPs & HTTPS headers
+  // Trust reverse proxies (Vercel / Cloud Run / Render / Nginx) for accurate rate-limit IPs & HTTPS headers
   app.set('trust proxy', 1);
 
   // 1. Security: Hide Express fingerprinting
@@ -906,10 +963,10 @@ export function createApiApp(): express.Express {
     next();
   });
 
-  // 3. Security: Allowlisted CORS Configuration
+  // 3. Security: Dynamic Same-Host & Allowlisted CORS Configuration
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && isAllowedCorsOrigin(origin)) {
+    if (origin && isAllowedCorsOrigin(origin, req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -920,6 +977,17 @@ export function createApiApp(): express.Express {
       return res.sendStatus(204);
     }
     next();
+  });
+
+  // Lightweight health check for any cloud / domain verification (no secrets exposed)
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      firebaseConfigured: Boolean(config.projectId && config.apiKey),
+      razorpayConfigured: isRazorpayConfigured(),
+      serverless: isServerless,
+      timestamp: Date.now(),
+    });
   });
 
   // 4. Security: In-Memory Sliding Window Rate Limiting (DDoS & Brute Force Protection)
@@ -1053,10 +1121,10 @@ export function createApiApp(): express.Express {
 
   app.use('/api/admin', adminAuthMiddleware);
 
-  const uploadsDir = isServerless
-    ? path.join('/tmp', 'eaziprints-uploads')
+  let uploadsDir = isServerless
+    ? path.join(os.tmpdir(), 'eaziprints-uploads')
     : path.join(process.cwd(), 'uploads');
-  const orderUploadsDir = path.join(uploadsDir, 'orders');
+  let orderUploadsDir = path.join(uploadsDir, 'orders');
   try {
     if (!fsSync.existsSync(uploadsDir)) {
       fsSync.mkdirSync(uploadsDir, { recursive: true });
@@ -1065,7 +1133,15 @@ export function createApiApp(): express.Express {
       fsSync.mkdirSync(orderUploadsDir, { recursive: true });
     }
   } catch (dirErr: any) {
-    console.warn('[Uploads] Could not initialize uploads dir:', dirErr?.message || dirErr);
+    // Automatically fall back to OS tmpdir on any read-only cloud filesystem
+    try {
+      uploadsDir = path.join(os.tmpdir(), 'eaziprints-uploads');
+      orderUploadsDir = path.join(uploadsDir, 'orders');
+      if (!fsSync.existsSync(uploadsDir)) fsSync.mkdirSync(uploadsDir, { recursive: true });
+      if (!fsSync.existsSync(orderUploadsDir)) fsSync.mkdirSync(orderUploadsDir, { recursive: true });
+    } catch (tmpErr: any) {
+      console.warn('[Uploads] Could not initialize uploads dir:', tmpErr?.message || dirErr?.message);
+    }
   }
   app.use('/uploads', express.static(uploadsDir));
 
@@ -3297,8 +3373,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
           let arrayBuffer: ArrayBuffer;
           if (fileObj.fileUrl.startsWith('/uploads/')) {
-            const localPath = path.join(process.cwd(), fileObj.fileUrl);
-            if (!fsSync.existsSync(localPath)) continue;
+            const localPath = resolveSafeUploadPath(fileObj.fileUrl);
+            if (!localPath || !fsSync.existsSync(localPath)) continue;
             const fileBuf = fsSync.readFileSync(localPath);
             arrayBuffer = fileBuf.buffer.slice(fileBuf.byteOffset, fileBuf.byteOffset + fileBuf.byteLength);
           } else {
@@ -3468,7 +3544,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       let products: any[] = Array.from(storeProductsCache.values());
       if (products.length === 0) {
         try {
-          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData');
+          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData.js');
           DEMO_STORE_PRODUCTS.forEach(p => storeProductsCache.set(p.id, p));
           products = Array.from(storeProductsCache.values());
         } catch (e) {
@@ -3661,7 +3737,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       // Ensure catalog cache is loaded
       if (storeProductsCache.size === 0) {
         try {
-          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData');
+          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData.js');
           DEMO_STORE_PRODUCTS.forEach(p => storeProductsCache.set(p.id, p));
         } catch (e) {
           console.warn('Error loading demo products:', e);
@@ -4093,7 +4169,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   // 4. Seed / Reset Demo Store Data
   app.post('/api/store/seed-demo', async (req, res) => {
     try {
-      const { DEMO_STORE_PRODUCTS, DEFAULT_STORE_CATEGORIES, DEFAULT_STORE_SUPPLIERS } = await import('./src/data/storeSeedData');
+      const { DEMO_STORE_PRODUCTS, DEFAULT_STORE_CATEGORIES, DEFAULT_STORE_SUPPLIERS } = await import('./src/data/storeSeedData.js');
       
       for (const cat of DEFAULT_STORE_CATEGORIES) {
         try {
@@ -4232,13 +4308,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded' });
       }
-      const publicDir = path.join(process.cwd(), 'public');
-      if (!fsSync.existsSync(publicDir)) {
-        fsSync.mkdirSync(publicDir, { recursive: true });
+      const targetDir = isServerless ? uploadsDir : path.join(process.cwd(), 'public');
+      if (!fsSync.existsSync(targetDir)) {
+        fsSync.mkdirSync(targetDir, { recursive: true });
       }
-      fsSync.writeFileSync(path.join(publicDir, 'eazi-mascot.png'), req.file.buffer);
-      fsSync.writeFileSync(path.join(publicDir, 'eazi-avatar.png'), req.file.buffer);
-      return res.json({ success: true, url: '/eazi-mascot.png' });
+      fsSync.writeFileSync(path.join(targetDir, 'eazi-mascot.png'), req.file.buffer);
+      fsSync.writeFileSync(path.join(targetDir, 'eazi-avatar.png'), req.file.buffer);
+      return res.json({ success: true, url: isServerless ? '/uploads/eazi-mascot.png' : '/eazi-mascot.png' });
     } catch (e: any) {
       console.error('Mascot upload error:', e);
       return res.status(500).json({ error: e.message });
@@ -4259,12 +4335,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     enteredPassword: string,
     authToken?: string
   ): Promise<{ ok: boolean; notConfigured?: boolean; error?: string }> => {
-    const cleanInput = typeof enteredPassword === 'string' ? enteredPassword : '';
+    const cleanInput = typeof enteredPassword === 'string' ? enteredPassword.trim() : '';
     if (!cleanInput) {
       return { ok: false, error: 'Please enter your admin password to confirm deletion.' };
     }
 
-    // Configured server env secret always takes precedence over stored fallback hash
+    // 1. Configured server env secret always takes precedence
     const envPassword = (process.env.ADMIN_DELETE_PASSWORD || '').trim();
     if (envPassword) {
       if (timingSafeEqualStr(cleanInput, envPassword)) {
@@ -4273,20 +4349,29 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return { ok: false, error: 'Incorrect admin password. Shop was not deleted.' };
     }
 
+    // 2. Stored salted scrypt hash in admin_security/delete_password
     const storedDoc = await getFirestoreDoc('admin_security', 'delete_password', authToken);
-    if (!storedDoc || !storedDoc.hash || !storedDoc.salt) {
-      return {
-        ok: false,
-        notConfigured: true,
-        error: 'Admin delete password is not set yet. Please create your delete password first.',
-      };
+    if (storedDoc?.hash && storedDoc?.salt) {
+      const matches = verifyAdminDeletePasswordHash(cleanInput, String(storedDoc.salt), String(storedDoc.hash));
+      return matches
+        ? { ok: true }
+        : { ok: false, error: 'Incorrect admin password. Shop was not deleted.' };
     }
 
-    const matches = verifyAdminDeletePasswordHash(cleanInput, String(storedDoc.salt), String(storedDoc.hash));
-    if (!matches) {
+    // 3. Existing Master Security PIN stored in platform_settings/security
+    const pinDoc = await getFirestoreDoc('platform_settings', 'security', authToken);
+    if (pinDoc?.pin) {
+      if (timingSafeEqualStr(cleanInput, String(pinDoc.pin).trim())) {
+        return { ok: true };
+      }
       return { ok: false, error: 'Incorrect admin password. Shop was not deleted.' };
     }
-    return { ok: true };
+
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'Admin delete password is not configured on the server yet.',
+    };
   };
 
   app.get('/api/admin/delete-password/status', async (req, res) => {
@@ -4551,7 +4636,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!code) {
         return res.status(400).json({ success: false, error: 'Authorization code is required' });
       }
-      const result = await exchangeOAuthCode(code, redirectUri || process.env.APP_URL || 'https://eaziprints.com');
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      const reqProto = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
+      const fallbackOrigin = reqHost ? `${reqProto}://${reqHost}` : 'https://eaziprints.com';
+      const result = await exchangeOAuthCode(code, redirectUri || process.env.APP_URL || fallbackOrigin);
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -4689,9 +4777,10 @@ async function startServer() {
                        process.argv[1]?.includes('server.cjs');
   const PORT = resolveServerPort(isProduction);
 
-  // Vite middleware for development
+  // Vite middleware for development (dynamic specifier keeps vite out of serverless NFT traces)
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

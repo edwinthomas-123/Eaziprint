@@ -52,7 +52,10 @@ function safeOrigin(raw: string): string {
       return u.origin;
     }
   } catch {}
-  return 'https://ais-dev-egrk2wowcq2iiigeyghws5-162617806363.asia-southeast1.run.app';
+  if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
+    return window.location.origin;
+  }
+  return 'https://eaziprints.com';
 }
 
 function getFirestoreUrls(shopId: string): { baseUrl: string; docUrl: string; apiKey: string } {
@@ -591,7 +594,7 @@ function Poll-CloudJobs {
 
 function Send-Http($Stream, $Code, $Status, $Body, $ReqOrigin) {
     $allowOrig = $AllowedOrigin
-    if ($ReqOrigin -and ($ReqOrigin -eq $AllowedOrigin -or $ReqOrigin -match "^https://ais-(dev|pre)-.*\\.run\\.app$" -or $ReqOrigin -match "^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?$")) {
+    if ($ReqOrigin -and ($ReqOrigin -eq $AllowedOrigin -or $ReqOrigin -match "^https://[a-zA-Z0-9.-]+(:\\d+)?$" -or $ReqOrigin -match "^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?$")) {
         $allowOrig = $ReqOrigin
     }
     $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
@@ -1121,7 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         req_origin = self.headers.get("Origin", "")
         allow = ALLOWED_ORIGIN
-        if req_origin and (req_origin == ALLOWED_ORIGIN or re.match(r"^https://ais-(dev|pre)-.*\\.run\\.app$", req_origin) or re.match(r"^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?$", req_origin)):
+        if req_origin and (req_origin == ALLOWED_ORIGIN or re.match(r"^https://[a-zA-Z0-9.-]+(:\\d+)?$", req_origin) or re.match(r"^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?$", req_origin)):
             allow = req_origin
         self.send_header("Access-Control-Allow-Origin", allow)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")

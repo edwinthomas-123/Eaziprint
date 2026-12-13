@@ -133,7 +133,8 @@ export function Review() {
           ? 'image/jpeg'
           : 'application/pdf');
 
-      if (uf.file) {
+      // Vercel & serverless proxies cap single HTTP bodies around 4.5MB; files > 4MB still print directly via Firestore page rendering
+      if (uf.file && uf.file.size <= 4 * 1024 * 1024) {
         try {
           const formData = new FormData();
           formData.append('file', uf.file);
@@ -151,10 +152,18 @@ export function Review() {
 
       let compactPreviews: string[] = [];
       if (uf.file && uploadedFiles.length < 4) {
-        compactPreviews = await generateCompactPreviewPages(
+        const rawPreviews = await generateCompactPreviewPages(
           uf.file,
           state.uploadFiles.length > 2 ? 1 : 2
         );
+        // Keep Firestore order document comfortably under the 1 MiB limit
+        let budget = 180_000;
+        for (const p of rawPreviews) {
+          if (p.length <= budget) {
+            compactPreviews.push(p);
+            budget -= p.length;
+          }
+        }
       }
 
       uploadedFiles.push({

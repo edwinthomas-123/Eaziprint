@@ -89,6 +89,33 @@ export const adminService = {
     }
   },
 
+  // Permanently delete a shop and related private/relay docs (Firestore rules enforce isSuperAdmin)
+  async deleteShopByAdmin(shopId: string, shopName?: string, adminEmail?: string): Promise<void> {
+    try {
+      await deleteDoc(doc(db, 'shops', shopId));
+      await Promise.allSettled([
+        deleteDoc(doc(db, 'shop_private_settings', shopId)),
+        deleteDoc(doc(db, 'device_sessions', `relay_${shopId}`)),
+      ]);
+      const auditId = `audit_del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await setDoc(doc(db, 'payment_audit_logs', auditId), {
+        id: auditId,
+        orderId: `SHOP_DELETED_${shopId}`,
+        shopId,
+        shopName: shopName || 'Unnamed Shop',
+        razorpayOrderId: 'ADMIN_ACTION',
+        razorpayPaymentId: (adminEmail || 'super_admin').toLowerCase(),
+        amount: 0,
+        paymentStatus: 'DELETED',
+        source: 'ADMIN_SHOP_DELETE',
+        createdAt: Date.now(),
+      }).catch(() => {});
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `shops/${shopId}`);
+      throw err;
+    }
+  },
+
   // Fetch all global print orders across all print shops
   async getAllPrintOrders(limitCount: number = 1000): Promise<PrintOrder[]> {
     try {

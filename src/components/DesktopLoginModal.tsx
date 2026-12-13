@@ -136,7 +136,7 @@ export default function DesktopLoginModal({ isOpen, onClose, onSuccess }: Deskto
   const getAuthUrl = () => {
     let baseUrl = window.location.origin;
     if (!baseUrl || baseUrl === 'null' || baseUrl.startsWith('file:') || baseUrl.includes('localhost')) {
-      baseUrl = 'https://print-hub-new.vercel.app';
+      baseUrl = ((import.meta as any).env?.VITE_APP_URL || '').trim() || 'https://eaziprints.com';
     }
     return `${baseUrl}/device-auth?code=${encodeURIComponent(pairingCode || 'EZ-8492')}`;
   };

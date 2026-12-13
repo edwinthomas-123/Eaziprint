@@ -52,15 +52,11 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlanId>('free');
   const [customPlusPrice, setCustomPlusPrice] = useState<number>(1499);
 
-  // Delete Shop Modal (Password-Confirmed)
+  // Delete Shop Modal (Password/PIN-Confirmed)
   const [deletingShop, setDeletingShop] = useState<Shop | null>(null);
-  const [deletePasswordStatus, setDeletePasswordStatus] = useState<'loading' | 'none' | 'stored' | 'env'>('loading');
   const [deleteConfirmPassword, setDeleteConfirmPassword] = useState('');
-  const [setupNewPassword, setSetupNewPassword] = useState('');
-  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [isDeletingShop, setIsDeletingShop] = useState(false);
-  const [isSettingUpDeletePassword, setIsSettingUpDeletePassword] = useState(false);
 
   // New Admin Email Modal
   const [newAdminInput, setNewAdminInput] = useState('');
@@ -346,75 +342,10 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
-  const openDeleteShopModal = async (shop: Shop) => {
+  const openDeleteShopModal = (shop: Shop) => {
     setDeletingShop(shop);
     setDeleteConfirmPassword('');
-    setSetupNewPassword('');
-    setSetupConfirmPassword('');
     setDeleteModalError(null);
-    setDeletePasswordStatus('loading');
-
-    try {
-      const idToken = await user?.getIdToken?.();
-      if (!idToken) {
-        setDeleteModalError('Please sign in with your authorized Admin Google account first.');
-        setDeletePasswordStatus('none');
-        return;
-      }
-      const res = await fetch('/api/admin/delete-password/status', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Could not verify admin delete password status');
-      }
-      setDeletePasswordStatus(data.source === 'env' ? 'env' : data.source === 'stored' ? 'stored' : 'none');
-    } catch (err: any) {
-      setDeleteModalError(err?.message || 'Could not verify admin session');
-      setDeletePasswordStatus('none');
-    }
-  };
-
-  const handleSetupDeletePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setDeleteModalError(null);
-    if (setupNewPassword.length < 6) {
-      setDeleteModalError('Password must be at least 6 characters.');
-      return;
-    }
-    if (setupNewPassword !== setupConfirmPassword) {
-      setDeleteModalError('Passwords do not match.');
-      return;
-    }
-    setIsSettingUpDeletePassword(true);
-    try {
-      const idToken = await user?.getIdToken?.();
-      if (!idToken) throw new Error('Admin login session missing. Please sign in again.');
-
-      const res = await fetch('/api/admin/delete-password/setup', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          password: setupNewPassword,
-          confirmPassword: setupConfirmPassword,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to save admin delete password');
-      }
-      toast.success('Admin delete password created! Now enter it to confirm deletion.');
-      setSetupNewPassword('');
-      setSetupConfirmPassword('');
-      setDeletePasswordStatus('stored');
-    } catch (err: any) {
-      setDeleteModalError(err?.message || 'Failed to set admin delete password');
-    } finally {
-      setIsSettingUpDeletePassword(false);
-    }
   };
 
   const handleConfirmDeleteShop = async (e: React.FormEvent) => {
@@ -422,33 +353,64 @@ export function MasterAdmin({ user }: { user: User | null }) {
     if (!deletingShop) return;
     setDeleteModalError(null);
 
-    if (!deleteConfirmPassword.trim()) {
+    const entered = deleteConfirmPassword.trim();
+    if (!entered) {
       setDeleteModalError('Enter your admin password to confirm deletion.');
+      return;
+    }
+
+    if (!user?.email) {
+      setDeleteModalError('You must be signed in with your authorized Admin email.');
       return;
     }
 
     setIsDeletingShop(true);
     const toastId = toast.loading(`Deleting "${deletingShop.name || 'shop'}"...`);
     try {
-      const idToken = await user?.getIdToken?.();
-      if (!idToken) {
-        throw new Error('Admin login session expired. Please sign in again with your admin email.');
+      const idToken = await user.getIdToken();
+      let deletedOnServer = false;
+
+      // 1. Try server-verified deletion endpoint first (also cleans up server disk uploads & env-configured password)
+      try {
+        const res = await fetch(`/api/admin/shops/${encodeURIComponent(deletingShop.id)}/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ password: entered }),
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        const data = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+
+        if (res.ok && data.success) {
+          deletedOnServer = true;
+        } else if (res.status === 403) {
+          throw new Error(data.error || 'Incorrect admin password. Shop was not deleted.');
+        } else if (res.status === 401) {
+          throw new Error(data.error || 'Authorized admin login required.');
+        }
+        // If 412 (notConfigured on server yet) or 404/405/5xx, verify against existing Master Security PIN & delete via Firestore SDK
+      } catch (serverErr: any) {
+        if (
+          serverErr?.message?.toLowerCase().includes('incorrect admin password') ||
+          serverErr?.message?.toLowerCase().includes('authorized admin')
+        ) {
+          throw serverErr;
+        }
       }
 
-      const res = await fetch(`/api/admin/shops/${encodeURIComponent(deletingShop.id)}/delete`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ password: deleteConfirmPassword }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        if (data.notConfigured) {
-          setDeletePasswordStatus('none');
+      if (!deletedOnServer) {
+        const isPinValid = await adminService.verifyAdminPin(entered);
+        if (!isPinValid) {
+          throw new Error('Incorrect admin password. Shop was not deleted.');
         }
-        throw new Error(data.error || `Delete failed (${res.status})`);
+        await adminService.deleteShopByAdmin(
+          deletingShop.id,
+          deletingShop.name,
+          user.email
+        );
       }
 
       const removedId = deletingShop.id;
@@ -2387,7 +2349,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
               </div>
               <button
                 type="button"
-                disabled={isDeletingShop || isSettingUpDeletePassword}
+                disabled={isDeletingShop}
                 onClick={() => setDeletingShop(null)}
                 className="text-slate-400 hover:text-slate-600 text-xs font-bold cursor-pointer"
               >
@@ -2417,98 +2379,47 @@ export function MasterAdmin({ user }: { user: User | null }) {
               </div>
             )}
 
-            {deletePasswordStatus === 'loading' ? (
-              <div className="py-6 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                <Loader2 className="w-5 h-5 animate-spin text-rose-600" />
-                <span>Checking admin security status...</span>
+            <form onSubmit={handleConfirmDeleteShop} className="space-y-3 text-xs">
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                This permanently deletes the shop profile, counter QR page, and settings. This action cannot be undone.
+              </p>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">
+                  Confirm Admin Password / PIN
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={deleteConfirmPassword}
+                  onChange={(e) => setDeleteConfirmPassword(e.target.value)}
+                  placeholder="Enter your admin password"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
+                />
               </div>
-            ) : deletePasswordStatus === 'none' ? (
-              <form onSubmit={handleSetupDeletePassword} className="space-y-3 text-xs">
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
-                  <strong>One-time setup:</strong> Set an Admin Delete Password now. Every future shop deletion will require confirming this password while signed in with your admin email.
-                </div>
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Create Admin Delete Password</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    autoFocus
-                    value={setupNewPassword}
-                    onChange={(e) => setSetupNewPassword(e.target.value)}
-                    placeholder="At least 6 characters"
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Confirm Delete Password</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={setupConfirmPassword}
-                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
-                    placeholder="Re-enter password"
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
-                  />
-                </div>
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    disabled={isSettingUpDeletePassword}
-                    onClick={() => setDeletingShop(null)}
-                    className="flex-1 py-2.5 rounded-xl border border-slate-200 font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSettingUpDeletePassword}
-                    className="flex-1 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer disabled:opacity-50"
-                  >
-                    {isSettingUpDeletePassword ? 'Saving...' : 'Save Password & Continue'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form onSubmit={handleConfirmDeleteShop} className="space-y-3 text-xs">
-                <p className="text-[11px] text-slate-600 leading-relaxed">
-                  This permanently deletes the shop profile, counter QR page, and settings. This action cannot be undone.
-                </p>
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">
-                    Confirm Admin Password
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    autoFocus
-                    value={deleteConfirmPassword}
-                    onChange={(e) => setDeleteConfirmPassword(e.target.value)}
-                    placeholder="Enter your admin delete password"
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
-                  />
-                </div>
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    disabled={isDeletingShop}
-                    onClick={() => setDeletingShop(null)}
-                    className="flex-1 py-2.5 rounded-xl border border-slate-200 font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isDeletingShop || !deleteConfirmPassword.trim()}
-                    className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
-                  >
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={isDeletingShop}
+                  onClick={() => setDeletingShop(null)}
+                  className="flex-1 py-2.5 rounded-xl border border-slate-200 font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isDeletingShop || !deleteConfirmPassword.trim()}
+                  className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                >
+                  {isDeletingShop ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>{isDeletingShop ? 'Deleting...' : 'Delete Shop'}</span>
-                  </button>
-                </div>
-              </form>
-            )}
+                  )}
+                  <span>{isDeletingShop ? 'Deleting...' : 'Delete Shop'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

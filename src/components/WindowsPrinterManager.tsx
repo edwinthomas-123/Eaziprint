@@ -155,7 +155,7 @@ export function WindowsPrinterManager({
   const origin =
     typeof window !== 'undefined'
       ? window.location.origin
-      : 'https://ais-dev-egrk2wowcq2iiigeyghws5-162617806363.asia-southeast1.run.app';
+      : 'https://eaziprints.com';
 
   const localToken = useMemo(() => getOrCreateLocalAgentToken(shopId), [shopId]);
   const relayDocId = useMemo(() => getRelayDocId(shopId), [shopId]);

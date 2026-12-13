@@ -1,4 +1,4 @@
-import { StoreCategory, StoreProduct, StoreSupplier } from '../types/store';
+import type { StoreCategory, StoreProduct, StoreSupplier } from '../types/store';
 
 export const DEFAULT_STORE_CATEGORIES: StoreCategory[] = [
   // --- PUBLIC PRINTABLES CATEGORIES ---

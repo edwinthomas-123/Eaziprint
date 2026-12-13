@@ -51,6 +51,7 @@ export interface PrintableFileInput {
   fileUrl?: string;
   fileName?: string;
   fileType?: string;
+  previewPages?: string[];
   settings?: PrintSettings;
 }
 
@@ -227,6 +228,23 @@ export async function renderPrintableFilesToPages(
         console.warn('Could not fetch fileUrl for print rendering:', item.fileUrl, err);
       }
     }
+
+    // Stateless serverless fallback: if /uploads disk file is no longer on this container, render from saved Firestore previewPages
+    if (!blob && Array.isArray(item.previewPages) && item.previewPages.length > 0) {
+      for (const dataUrl of item.previewPages) {
+        if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) continue;
+        try {
+          const previewRes = await fetch(dataUrl);
+          if (previewRes.ok) {
+            const pBlob = await previewRes.blob();
+            const imgPage = await renderImageBlobToJpegBase64(pBlob, item.settings);
+            if (imgPage) allPages.push(imgPage);
+          }
+        } catch {}
+      }
+      continue;
+    }
+
     if (!blob) continue;
 
     if (mime === 'application/pdf') {
@@ -478,15 +496,16 @@ export async function dispatchExistingOrderToPrinter(
   preferredPrinterName?: string
 ): Promise<PrintDispatchResult> {
   const inputs: PrintableFileInput[] = (order.files || [])
-    .filter((f: any) => Boolean(f?.fileUrl))
+    .filter((f: any) => Boolean(f?.fileUrl) || (Array.isArray(f?.previewPages) && f.previewPages.length > 0))
     .map((f: any) => ({
       fileUrl: f.fileUrl,
       fileName: f.fileName,
       fileType: f.fileType,
+      previewPages: Array.isArray(f.previewPages) ? f.previewPages : undefined,
       settings: f.settings || order.settings,
     }));
 
-  // Fallback to server-compiled PDF if direct fileUrls are absent
+  // Fallback to server-compiled PDF if direct fileUrls & previews are absent
   if (inputs.length === 0 && order.id) {
     inputs.push({
       fileUrl: `/api/companion/download-pdf/${order.id}`,

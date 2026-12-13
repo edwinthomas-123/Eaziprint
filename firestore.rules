@@ -144,6 +144,16 @@ service cloud.firestore {
       allow read, write: if isSuperAdmin();
     }
 
+    // Platform Settings (announcements readable publicly; security PIN strictly super-admin only)
+    match /platform_settings/announcement {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /platform_settings/{docId} {
+      allow read, write: if isSuperAdmin();
+    }
+
     // B2B Store Catalog (Categories, Suppliers, Products):
     // Publicly readable for all partners; only super admins can manage inventory.
     match /store_categories/{categoryId} {
