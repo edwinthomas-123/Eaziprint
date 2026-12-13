@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.email.lower() == 'edwinmoothedan2006@gmail.com' ||
+        exists(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower()))
+      );
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isShopOwnerDoc(shopId) {
+      return isOwner(shopId) || (
+        isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerId == request.auth.uid
+      );
+    }
+
+    function hasValidPaidPlanProof() {
+      return (
+        !('plan' in request.resource.data) ||
+        request.resource.data.plan == 'free' ||
+        (
+          'subscription' in request.resource.data &&
+          request.resource.data.subscription is map &&
+          request.resource.data.subscription.serverProof is string &&
+          request.resource.data.subscription.serverProof.size() == 64 &&
+          request.resource.data.subscription.razorpayPaymentId is string &&
+          request.resource.data.subscription.razorpayPaymentId.size() > 5
+        )
+      );
+    }
+
+    // Shops collection:
+    // Publicly readable for customer discovery & QR kiosk.
+    // Strictly locked against unauthorized edits, UPI hijacking, or unpaid plan tampering.
+    match /shops/{shopId} {
+      allow read: if true;
+
+      allow create: if isSuperAdmin() || (
+        isOwner(shopId) &&
+        (!('ownerId' in request.resource.data) || request.resource.data.ownerId == request.auth.uid) &&
+        (!('plan' in request.resource.data) || request.resource.data.plan == 'free') &&
+        !('testDemoUntil' in request.resource.data) &&
+        !('approvedBy' in request.resource.data) &&
+        !('approvedAt' in request.resource.data) &&
+        !('settlementHistory' in request.resource.data) &&
+        !('businessPlusPrice' in request.resource.data)
+      );
+
+      allow update: if isSuperAdmin() || (
+        isShopOwnerDoc(shopId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'status',
+          'approvedAt',
+          'approvedBy',
+          'rejectionReason',
+          'testDemoUntil',
+          'settlementHistory',
+          'businessPlusPrice'
+        ]) &&
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['plan', 'subscription']) ||
+          hasValidPaidPlanProof()
+        )
+      );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Orders collection:
+    // Readable by order token / shop dashboard.
+    // Blocks forged PAID/free-demo creation and blocks unauthorized settlement tampering.
+    match /orders/{orderId} {
+      allow read: if true;
+
+      allow create: if isSuperAdmin() || (
+        request.resource.data.shopId is string &&
+        request.resource.data.settlementStatus != 'SETTLED' &&
+        (
+          (
+            request.resource.data.paymentStatus == 'PAYMENT_PENDING' &&
+            request.resource.data.status == 'Waiting' &&
+            (!('testModeNoPayment' in request.resource.data) || request.resource.data.testModeNoPayment == false)
+          ) ||
+          (
+            request.resource.data.testModeNoPayment == true &&
+            request.resource.data.paymentProof is string &&
+            request.resource.data.paymentProof.size() == 64
+          )
+        )
+      );
+
+      allow update: if isSuperAdmin() || (
+        // Never allow non-admin to mark settlements as SETTLED
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['settlementStatus', 'settledAt', 'settlementBatchId', 'settledBy']) ||
+          request.resource.data.settlementStatus != 'SETTLED'
+        ) &&
+        // Transitioning paymentStatus to PAID strictly requires a 64-char server paymentProof
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paymentStatus']) ||
+          request.resource.data.paymentStatus != 'PAID' ||
+          (
+            request.resource.data.paymentProof is string &&
+            request.resource.data.paymentProof.size() == 64
+          )
+        ) &&
+        // Never allow enabling testModeNoPayment after creation without proof
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['testModeNoPayment']) ||
+          request.resource.data.testModeNoPayment == false
+        )
+      );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Users collection:
+    // Users can only access and update their own profile; admins can inspect.
+    match /users/{userId} {
+      allow read, write: if isSuperAdmin() || isOwner(userId);
+    }
+
+    // Admin Roles collection:
+    // Strictly restricted to platform super admin.
+    match /admin_roles/{email} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // B2B Store Catalog (Categories, Suppliers, Products):
+    // Publicly readable for all partners; only super admins can manage inventory.
+    match /store_categories/{categoryId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /store_suppliers/{supplierId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /store_products/{productId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    // B2B & Public Store Orders:
+    // Authenticated partners/customers can view their own orders; verified online store checkouts can be created.
+    match /store_orders/{orderId} {
+      allow read: if isSuperAdmin() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isSuperAdmin() || isAuthenticated() || (
+        request.resource.data.orderType == 'PUBLIC_STORE' &&
+        request.resource.data.paymentStatus == 'PAID' &&
+        request.resource.data.transactionId is string &&
+        request.resource.data.transactionId.size() > 5
+      );
+      allow update, delete: if isSuperAdmin();
+    }
+
+    // Server-Side Audit Trails & Payment Logs:
+    // Strictly locked to platform administrators.
+    match /payment_audit_logs/{logId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /processed_webhooks/{eventId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /shop_private_settings/{shopId} {
+      allow read: if isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid);
+      allow create: if isSuperAdmin() || (isOwner(shopId) && request.resource.data.ownerId == request.auth.uid);
+      allow update, delete: if isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid);
+    }
+
+    // Cross-Device Desktop Authentication Sessions:
+    // Enables pairing code creation and instant approval sync across devices
+    match /device_sessions/{code} {
+      allow read, create: if true;
+      allow update, delete: if true;
+    }
+
+    // Default deny for any unspecified path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

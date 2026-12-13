@@ -1,0 +1,266 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500" width="100%" height="100%">
+  <defs>
+    <!-- Skin Gradients -->
+    <linearGradient id="skinBase" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stopColor="#fed7aa" />
+      <stop offset="60%" stopColor="#fba779" />
+      <stop offset="100%" stopColor="#ea885a" />
+    </linearGradient>
+
+    <!-- Hair 3D Chocolate Volume Gradients -->
+    <linearGradient id="hairBase" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stopColor="#4a2818" />
+      <stop offset="60%" stopColor="#30180d" />
+      <stop offset="100%" stopColor="#1a0c06" />
+    </linearGradient>
+    <linearGradient id="hairHighlight" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stopColor="#7c4a2d" />
+      <stop offset="100%" stopColor="#552f19" />
+    </linearGradient>
+
+    <!-- Royal Blue Hoodie Gradient -->
+    <linearGradient id="hoodieGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stopColor="#2563eb" />
+      <stop offset="40%" stopColor="#1d4ed8" />
+      <stop offset="100%" stopColor="#1e40af" />
+    </linearGradient>
+
+    <!-- Soft Drop Shadows -->
+    <filter id="shadowMascot" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.25" />
+    </filter>
+    <filter id="bannerShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.2" />
+    </filter>
+  </defs>
+
+  <g id="eazi-mascot" filter="url(#shadowMascot)">
+    <!-- Waving Right Hand (Viewer's Left) -->
+    <g id="waving-arm">
+      <!-- Sleeve -->
+      <path d="M 125 295 L 95 240 C 85 222 100 205 118 215 L 145 255 L 175 325 Z" fill="#1d4ed8" />
+      <!-- Palm -->
+      <ellipse cx="68" cy="180" rx="30" ry="34" fill="url(#skinBase)" />
+      <!-- Thumb -->
+      <path d="M 92 180 C 110 176 116 195 98 206 C 88 212 82 198 82 188 Z" fill="url(#skinBase)" />
+      <!-- 4 Curved Open Fingers Waving -->
+      <!-- Index -->
+      <rect x="65" y="118" width="16" height="48" rx="8" fill="url(#skinBase)" transform="rotate(14 73 142)" />
+      <!-- Middle -->
+      <rect x="44" y="105" width="16" height="54" rx="8" fill="url(#skinBase)" transform="rotate(2 52 132)" />
+      <!-- Ring -->
+      <rect x="24" y="112" width="16" height="50" rx="8" fill="url(#skinBase)" transform="rotate(-10 32 137)" />
+      <!-- Pinky -->
+      <rect x="6" y="132" width="15" height="42" rx="7.5" fill="url(#skinBase)" transform="rotate(-22 13.5 153)" />
+      <!-- Palm Knuckle Creases -->
+      <path d="M 32 165 C 48 160 68 162 82 168" stroke="#d97746" stroke-width="2.5" fill="none" stroke-linecap="round" />
+    </g>
+
+    <!-- Royal Blue Hoodie Body -->
+    <path
+      d="M 145 315 C 135 370 125 435 120 480 L 380 480 C 375 435 365 370 355 315 C 320 300 180 300 145 315 Z"
+      fill="url(#hoodieGrad)"
+    />
+
+    <!-- White Inner Crewneck Collar -->
+    <path d="M 220 295 Q 250 325 280 295 L 286 312 Q 250 342 214 312 Z" fill="#ffffff" />
+    <!-- Center Zipper -->
+    <line x1="250" y1="322" x2="250" y2="440" stroke="#ffffff" stroke-width="4.5" stroke-dasharray="6,2" />
+    <rect x="246" y="322" width="8" height="12" rx="2" fill="#cbd5e1" />
+    <!-- White Drawstrings with Silver Metal Aglets -->
+    <path d="M 230 318 Q 225 360 228 395" stroke="#ffffff" stroke-width="4.5" fill="none" stroke-linecap="round" />
+    <rect x="224" y="390" width="8" height="12" rx="2.5" fill="#94a3b8" />
+    <path d="M 270 318 Q 275 360 272 395" stroke="#ffffff" stroke-width="4.5" fill="none" stroke-linecap="round" />
+    <rect x="268" y="390" width="8" height="12" rx="2.5" fill="#94a3b8" />
+
+    <!-- Left Chest EaziPrints Badge -->
+    <g transform="translate(290, 332) scale(1)">
+      <!-- 3 folded tabs -->
+      <path d="M 0 6 L 6 0 L 10 12 L 4 15 Z" fill="#00b4d8" />
+      <path d="M 5 5 L 11 3 L 14 14 L 8 15 Z" fill="#ec4899" />
+      <path d="M 10 6 L 15 5 L 18 15 L 13 16 Z" fill="#ffd000" />
+      <text x="22" y="12" fill="#ffffff" font-size="10" font-weight="900" font-family="system-ui, sans-serif">
+        EaziPrints
+      </text>
+    </g>
+
+    <!-- Head & Face -->
+    <g id="head">
+      <!-- Ears -->
+      <ellipse cx="160" cy="208" rx="20" ry="24" fill="url(#skinBase)" />
+      <ellipse cx="162" cy="208" rx="11" ry="14" fill="#ea885a" opacity="0.6" />
+      <ellipse cx="340" cy="208" rx="20" ry="24" fill="url(#skinBase)" />
+      <ellipse cx="338" cy="208" rx="11" ry="14" fill="#ea885a" opacity="0.6" />
+
+      <!-- Face Shape -->
+      <path
+        d="M 170 190
+           C 165 145 195 130 250 130
+           C 305 130 335 145 330 190
+           C 325 245 295 285 250 285
+           C 205 285 175 245 170 190 Z"
+        fill="url(#skinBase)"
+      />
+
+      <!-- Rosy Cheeks -->
+      <ellipse cx="195" cy="225" rx="18" ry="10" fill="#f43f5e" opacity="0.22" />
+      <ellipse cx="305" cy="225" rx="18" ry="10" fill="#f43f5e" opacity="0.22" />
+
+      <!-- Cute Nose -->
+      <ellipse cx="250" cy="216" rx="9" ry="5.5" fill="#df8054" />
+      <path d="M 245 212 Q 250 206 255 212" stroke="#cb6b40" stroke-width="2" fill="none" stroke-linecap="round" />
+
+      <!-- Expressive Curved Eyebrows -->
+      <path d="M 185 168 C 200 158 220 162 228 172" stroke="#2c170d" stroke-width="7" stroke-linecap="round" fill="none" />
+      <path d="M 315 168 C 300 158 280 162 272 172" stroke="#2c170d" stroke-width="7" stroke-linecap="round" fill="none" />
+
+      <!-- Eyes (Big Warm Hazel-Brown with Specular Highlights) -->
+      <g id="eyes">
+        <!-- Left Eye -->
+        <ellipse cx="206" cy="192" rx="19" ry="22" fill="#ffffff" />
+        <ellipse cx="207" cy="192" rx="14" ry="17" fill="#3e2010" />
+        <circle cx="207" cy="192" r="9" fill="#180b05" />
+        <!-- Highlights -->
+        <circle cx="201" cy="185" r="5" fill="#ffffff" />
+        <circle cx="211" cy="198" r="2.5" fill="#ffffff" />
+        <path d="M 188 185 C 196 174 216 174 224 185" stroke="#251107" stroke-width="3" fill="none" stroke-linecap="round" />
+
+        <!-- Right Eye -->
+        <ellipse cx="294" cy="192" rx="19" ry="22" fill="#ffffff" />
+        <ellipse cx="293" cy="192" rx="14" ry="17" fill="#3e2010" />
+        <circle cx="293" cy="192" r="9" fill="#180b05" />
+        <!-- Highlights -->
+        <circle cx="287" cy="185" r="5" fill="#ffffff" />
+        <circle cx="297" cy="198" r="2.5" fill="#ffffff" />
+        <path d="M 276 185 C 284 174 304 174 312 185" stroke="#251107" stroke-width="3" fill="none" stroke-linecap="round" />
+      </g>
+
+      <!-- Joyful Open Smile with Upper Teeth -->
+      <g id="mouth">
+        <!-- Mouth Cavity -->
+        <path
+          d="M 216 235
+             C 225 268 275 268 284 235
+             Q 250 240 216 235 Z"
+          fill="#881337"
+        />
+        <!-- White Upper Teeth -->
+        <path
+          d="M 221 236
+             C 232 244 268 244 279 236
+             Q 250 238 221 236 Z"
+          fill="#ffffff"
+        />
+        <!-- Pink Tongue -->
+        <path
+          d="M 235 258
+             Q 250 248 265 258
+             C 260 266 240 266 235 258 Z"
+          fill="#fb7185"
+        />
+      </g>
+
+      <!-- Voluminous 3D Styled Dark Brown Wavy Hair -->
+      <g id="hair">
+        <!-- Main Hair Volume Silhouette -->
+        <path
+          d="M 160 170
+             C 135 125 160 65 220 55
+             C 285 45 350 85 340 150
+             C 345 170 350 190 338 205
+             C 320 145 330 105 275 80
+             C 220 55 170 95 165 170 Z"
+          fill="url(#hairBase)"
+        />
+        <!-- Top Wave Swept to Right -->
+        <path
+          d="M 155 155
+             C 145 105 190 55 255 50
+             C 325 45 365 105 340 165
+             C 325 120 300 85 260 78
+             C 215 70 180 100 180 135
+             C 180 115 210 90 242 90
+             C 268 90 286 102 282 120
+             C 246 106 206 118 180 150 Z"
+          fill="url(#hairHighlight)"
+        />
+        <!-- Textured Locks & Strands -->
+        <path d="M 220 60 C 250 48 295 55 320 80 C 305 66 270 58 240 62 Z" fill="#6d3e24" />
+        <path d="M 180 90 C 205 72 245 70 275 80 C 250 74 215 78 195 95 Z" fill="#6d3e24" />
+        <!-- Front Bangs sweeping over forehead -->
+        <path
+          d="M 175 130
+             C 195 102 230 95 255 95
+             C 230 100 200 118 195 145
+             C 205 125 235 115 268 120
+             C 240 125 220 142 212 160
+             C 230 142 260 138 285 146
+             C 255 152 235 170 228 182
+             C 222 165 218 148 175 130 Z"
+          fill="#31190e"
+        />
+      </g>
+    </g>
+
+    <!-- White Paper Banner Held in Front with EaziPrints Branding -->
+    <g id="banner" transform="translate(65, 335)" filter="url(#bannerShadow)">
+      <!-- Curved White Paper Body -->
+      <path
+        d="M 12 0
+           L 358 0
+           C 366 0 372 6 372 14
+           L 372 90
+           C 372 100 364 108 350 108
+           L 320 108
+           C 310 95 340 82 340 82
+           L 14 82
+           C 6 82 0 76 0 68
+           L 0 12
+           C 0 5 5 0 12 0 Z"
+        fill="#ffffff"
+        stroke="#e2e8f0"
+        stroke-width="2.5"
+      />
+      <!-- Curled Bottom Right Page Corner -->
+      <path
+        d="M 320 108
+           C 338 108 372 92 372 92
+           L 340 82
+           C 332 95 320 108 320 108 Z"
+        fill="#cbd5e1"
+      />
+
+      <!-- CMY Process Folded Emblem -->
+      <g transform="translate(36, 20) scale(1.9)">
+        <path d="M 0 6 L 10 0 L 17 20 L 7 26 Z" fill="#00b4d8" />
+        <path d="M 8 4 L 18 1 L 23 23 L 13 25 Z" fill="#ec4899" />
+        <path d="M 16 5 L 25 4 L 30 25 L 21 26 Z" fill="#ffd000" />
+      </g>
+
+      <!-- Bold Typography: EaziPrints -->
+      <text
+        x="115"
+        y="58"
+        fill="#0f172a"
+        font-size="38"
+        font-weight="900"
+        font-family="system-ui, -apple-system, 'Montserrat', sans-serif"
+        letter-spacing="-1px"
+      >
+        EaziPrints
+      </text>
+
+      <!-- Left Hand (Viewer's Right) Gripping Top of Banner -->
+      <g transform="translate(305, -10)">
+        <rect x="0" y="0" width="12" height="22" rx="5.5" fill="url(#skinBase)" />
+        <rect x="13" y="0" width="12" height="24" rx="5.5" fill="url(#skinBase)" />
+        <rect x="26" y="2" width="12" height="22" rx="5.5" fill="url(#skinBase)" />
+        <rect x="39" y="4" width="11" height="18" rx="5" fill="url(#skinBase)" />
+        <!-- Fingernails & Creases -->
+        <line x1="6" y1="12" x2="6" y2="17" stroke="#d97746" stroke-width="1.8" />
+        <line x1="19" y1="13" x2="19" y2="18" stroke="#d97746" stroke-width="1.8" />
+        <line x1="32" y1="13" x2="32" y2="17" stroke="#d97746" stroke-width="1.8" />
+      </g>
+    </g>
+  </g>
+</svg>

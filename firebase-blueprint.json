@@ -1,0 +1,200 @@
+{
+  "entities": {
+    "Shop": {
+      "title": "Shop",
+      "description": "A print shop profile",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "plan": { "type": "string" },
+        "isOpen": { "type": "boolean" },
+        "razorpayEnabled": { "type": "boolean" },
+        "razorpayKeyId": { "type": "string" }
+      }
+    },
+    "User": {
+      "title": "User",
+      "description": "A user profile",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" }
+      }
+    },
+    "Order": {
+      "title": "Order",
+      "description": "A print order placed by a customer",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "customerId": { "type": "string" },
+        "status": { "type": "string" },
+        "paymentStatus": { "type": "string" },
+        "price": { "type": "number" },
+        "token": { "type": "string" },
+        "razorpayOrderId": { "type": "string" },
+        "razorpayPaymentId": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["shopId", "status", "price", "token", "createdAt"]
+    },
+    "PaymentAuditLog": {
+      "title": "PaymentAuditLog",
+      "description": "Cryptographic audit trail of all customer and subscription payments",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "shopId": { "type": "string" },
+        "customerId": { "type": "string" },
+        "razorpayOrderId": { "type": "string" },
+        "razorpayPaymentId": { "type": "string" },
+        "razorpayMerchantId": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "paymentStatus": { "type": "string" },
+        "source": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["orderId", "shopId", "amount", "paymentStatus", "createdAt"]
+    },
+    "ProcessedWebhook": {
+      "title": "ProcessedWebhook",
+      "description": "Idempotency record for Razorpay webhook events",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string" },
+        "event": { "type": "string" },
+        "processedAt": { "type": "number" }
+      },
+      "required": ["eventId", "event", "processedAt"]
+    },
+    "ShopPrivateSettings": {
+      "title": "ShopPrivateSettings",
+      "description": "Server-side isolated credentials for print shops",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "razorpayKeySecret": { "type": "string" },
+        "razorpayWebhookSecret": { "type": "string" },
+        "razorpayAccountId": { "type": "string" }
+      },
+      "required": ["shopId"]
+    },
+    "StoreProduct": {
+      "title": "StoreProduct",
+      "description": "B2B Print Shop supply product available in PrintHub Store",
+      "type": "object",
+      "properties": {
+        "sku": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "categoryName": { "type": "string" },
+        "price": { "type": "number" },
+        "unit": { "type": "string" },
+        "moq": { "type": "number" },
+        "stock": { "type": "number" },
+        "supplierId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "active": { "type": "boolean" },
+        "salesCount": { "type": "number" },
+        "deliveryCharge": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["sku", "name", "categoryId", "price", "unit", "supplierId", "stock"]
+    },
+    "StoreCategory": {
+      "title": "StoreCategory",
+      "description": "Print Shop supply product category",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "icon": { "type": "string" },
+        "order": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["name", "active"]
+    },
+    "StoreSupplier": {
+      "title": "StoreSupplier",
+      "description": "Wholesale supplier or manufacturer of print supplies",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string" },
+        "contactPerson": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "city": { "type": "string" },
+        "state": { "type": "string" },
+        "status": { "type": "string" },
+        "commissionMarginPercent": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["businessName", "contactPerson", "phone", "status"]
+    },
+    "StoreOrder": {
+      "title": "StoreOrder",
+      "description": "B2B Print Shop supply order placed with Cash on Delivery",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string" },
+        "shopId": { "type": "string" },
+        "shopName": { "type": "string" },
+        "supplierId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "subtotal": { "type": "number" },
+        "deliveryCharges": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "orderStatus": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "paymentStatus": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["orderNumber", "shopId", "subtotal", "totalAmount", "orderStatus", "paymentMethod", "paymentStatus", "createdAt"]
+    }
+  },
+  "firestore": {
+    "store_products/{productId}": {
+      "schema": "StoreProduct",
+      "description": "Print supply items available in the B2B store"
+    },
+    "store_categories/{categoryId}": {
+      "schema": "StoreCategory",
+      "description": "Categories for print supplies"
+    },
+    "store_suppliers/{supplierId}": {
+      "schema": "StoreSupplier",
+      "description": "Wholesale suppliers and vendors"
+    },
+    "store_orders/{orderId}": {
+      "schema": "StoreOrder",
+      "description": "B2B Cash on Delivery store orders"
+    },
+    "shops/{shopId}": {
+      "schema": "Shop",
+      "description": "Public print shop profiles"
+    },
+    "users/{userId}": {
+      "schema": "User",
+      "description": "User profiles"
+    },
+    "orders/{orderId}": {
+      "schema": "Order",
+      "description": "Print orders"
+    },
+    "payment_audit_logs/{logId}": {
+      "schema": "PaymentAuditLog",
+      "description": "Server-only immutable payment audit logs"
+    },
+    "processed_webhooks/{eventId}": {
+      "schema": "ProcessedWebhook",
+      "description": "Server-only webhook idempotency records"
+    },
+    "shop_private_settings/{shopId}": {
+      "schema": "ShopPrivateSettings",
+      "description": "Server-only shop credentials and merchant mapping"
+    }
+  }
+}

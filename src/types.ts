@@ -1,0 +1,314 @@
+export type Shop = {
+  id: string;
+  name: string;
+  address: string;
+  phone?: string;
+  email?: string;
+  district?: string;
+  pinCode?: string;
+  location?: { lat: number, lng: number };
+  status?: 'pending' | 'approved' | 'rejected';
+  approvedAt?: number;
+  approvedBy?: string;
+  rejectionReason?: string;
+  ownerId?: string;
+  rating: number;
+  coverImage?: string;
+  logo?: string;
+  isOpen: boolean;
+  testDemoUntil?: number;
+  services?: string[];
+  paperSizes?: string[];
+  printers?: { id: string, name: string, mappedServices: string[], testPrinted: boolean }[];
+  openingHours?: { open: string, close: string };
+  workingDays?: string[];
+  mapLink?: string;
+  phonepeMerchantId?: string;
+  phonepeSaltKey?: string;
+  phonepeSaltIndex?: string;
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpayEnabled?: boolean;
+  upiId?: string;
+  upiEnabled?: boolean;
+  cashOnCounterEnabled?: boolean;
+  settlementHistory?: ShopSettlementRecord[];
+  plan?: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+  businessPlusPrice?: number;
+  subscription?: {
+    plan: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+    periodStart?: number;
+    periodEnd?: number;
+    ordersThisMonth?: number;
+    customBusinessPlusPrice?: number;
+    autopay?: boolean;
+    billingCycle?: 'monthly' | 'yearly';
+    updatedAt?: number;
+    status?: 'active' | 'cancelled';
+  };
+  pricing?: {
+    bwPage1?: number;
+    bwPage2To15?: number;
+    bwPage16Plus?: number;
+    colorPage1?: number;
+    colorPage2To15?: number;
+    colorPage16Plus?: number;
+    bwBase?: number;
+    bwDoubleSide?: number;
+    colorBase?: number;
+    colorDoubleSide?: number;
+    a3Multiplier?: number;
+    glossyAddon?: number;
+    photo6x4?: number;
+    photo7x5?: number;
+    photo8x6?: number;
+    bw_single?: number;
+    bw_double?: number;
+    color_single?: number;
+    color_double?: number;
+    pvc_card?: number;
+    photo_print?: number;
+  };
+};
+
+export type PrintSettings = {
+  color: 'Black & White' | 'Color';
+  paperSize: 'A4' | 'A3' | 'Legal' | '6x4 Photo' | '7x5 Photo' | '8x6 Photo';
+  paperType: 'Plain' | 'Glossy';
+  orientation: 'Portrait' | 'Landscape';
+  sides: 'Single' | 'Double';
+  copies: number;
+  pages: string;
+  fitToPage?: boolean;
+  scaleOption?: 'fit' | 'actual' | 'fill';
+  isIdCard?: boolean;
+  idCardLayout?: 'stacked' | 'side-by-side';
+  isCollage?: boolean;
+  collageImagesPerPage?: number;
+};
+
+export type OrderFile = {
+  fileName: string;
+  fileSize: number;
+  fileType: string;
+  fileUrl?: string;
+  filePath?: string;
+  pagesCount?: number;
+  settings?: PrintSettings;
+  price?: number;
+  isIdCard?: boolean;
+  idCardFrontUrl?: string;
+  idCardBackUrl?: string;
+  isCollage?: boolean;
+  collageImagesPerPage?: number;
+};
+
+export type PaymentStatus = 
+  | 'CREATED'
+  | 'PAYMENT_PENDING'
+  | 'PAID'
+  | 'PAYMENT_FAILED'
+  | 'PAYMENT_CANCELLED'
+  | 'REFUND_PENDING'
+  | 'REFUNDED';
+
+export type PrintOrder = {
+  id?: string;
+  customerId: string;
+  shopId: string;
+  status: 'Uploaded' | 'Payment Complete' | 'Waiting' | 'Printing Started' | 'Printing Completed' | 'Ready for Pickup' | 'Completed' | 'Cancelled';
+  paymentStatus?: PaymentStatus;
+  paymentMethod?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  razorpaySignature?: string;
+  razorpayMerchantId?: string;
+  paidAt?: number;
+  amountPaid?: number;
+  currency?: string;
+  paymentAuditId?: string;
+  files: OrderFile[];
+  settings: PrintSettings;
+  price: number;
+  amount?: number;
+  token: string;
+  autoPrinted?: boolean;
+  printedAt?: number;
+  printedOn?: string;
+  filesPurged?: boolean;
+  filesPurgedAt?: number;
+  shopNetAmount?: number;
+  platformFeeAmount?: number;
+  paymentMode?: string;
+  testModeNoPayment?: boolean;
+  settlementStatus?: 'PENDING' | 'SETTLED' | 'NOT_APPLICABLE';
+  settledAt?: number;
+  settlementBatchId?: string;
+  settlementReference?: string;
+  createdAt: number;
+};
+
+export interface ShopSettlementRecord {
+  id: string;
+  amount: number;
+  customerCollected: number;
+  platformFee: number;
+  orderCount: number;
+  upiId: string;
+  reference?: string;
+  settledAt: number;
+  settledBy?: string;
+}
+
+export interface PaymentAuditLog {
+  id: string;
+  orderId: string;
+  shopId: string;
+  customerId?: string;
+  razorpayOrderId: string;
+  razorpayPaymentId?: string;
+  razorpayMerchantId?: string;
+  amount: number;
+  currency: string;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: string;
+  source: 'customer_order' | 'subscription_plan';
+  planId?: string;
+  refundStatus?: string;
+  refundAmount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type UserProfile = {
+  uid: string;
+  email: string;
+  walletBalance: number;
+  displayName?: string;
+};
+
+export type SubscriptionPlanId = 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+
+export interface PartnerPlan {
+  id: SubscriptionPlanId;
+  name: string;
+  price: number;
+  priceLabel: string;
+  billingCycle: 'monthly' | 'yearly';
+  autoRenew?: boolean;
+  badge?: string;
+  savingsLabel?: string;
+  orderLimit: number | null; // null represents Unlimited
+  orderLimitLabel: string;
+  description: string;
+  popular?: boolean;
+  features: string[];
+  upgradeMessage?: string;
+}
+
+export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
+  free: {
+    id: 'free',
+    name: 'Free',
+    price: 0,
+    priceLabel: '₹0/month',
+    billingCycle: 'monthly',
+    orderLimit: 10,
+    orderLimitLabel: '10 orders/month',
+    description: 'Try EaziPrints at your counter before switching full-time.',
+    features: [
+      'Up to 10 orders/month',
+      'Counter QR code order portal',
+      'Customer pickup queue',
+      'Standard document upload & 100+ free PDF tools',
+      'Real-time order notifications'
+    ],
+    upgradeMessage: 'Upgrade to Business Unlimited (₹599/mo or ₹5,999/yr) to remove all limits.'
+  },
+  starter: {
+    id: 'starter',
+    name: 'Starter',
+    price: 99,
+    priceLabel: '₹99/month',
+    billingCycle: 'monthly',
+    orderLimit: 200,
+    orderLimitLabel: '200 orders/month',
+    description: 'For small neighborhood stationery & photocopy counters.',
+    features: [
+      'Up to 200 orders/month',
+      'All Free features included',
+      'Windows 1-Click Auto-Print Connector',
+      'Custom per-page rates & volume discounts',
+      'Automatic printing for paid orders',
+      'Shop profile & Google Maps directions'
+    ],
+    upgradeMessage: 'Upgrade to Business Unlimited (₹599/mo) for unlimited orders with zero caps.'
+  },
+  business: {
+    id: 'business',
+    name: 'Business Unlimited',
+    price: 599,
+    priceLabel: '₹599/month',
+    billingCycle: 'monthly',
+    autoRenew: true,
+    badge: 'Auto-Renew • Unlimited',
+    orderLimit: null,
+    orderLimitLabel: 'Unlimited orders/month',
+    popular: true,
+    description: 'Replace a ₹20,000/mo counter operator with full QR auto-printing — just ₹599/mo.',
+    features: [
+      'UNLIMITED print orders every month (no cap)',
+      'Auto-Renew enabled via UPI & Card Autopay',
+      'Zero extra staff needed — customers upload & pay themselves',
+      'No manual page counting or bill calculations',
+      'No WhatsApp clutter — auto file cleanup every night',
+      'No counter queues — instant token & auto-print queue',
+      'Multi-printer routing (B&W / Color) & weekly Sunday UPI payouts',
+      '100+ free built-in PDF, ID card & print shop tools'
+    ],
+    upgradeMessage: 'Save ₹1,189/year with the ₹5,999 Yearly Plan (2 months free)!'
+  },
+  business_annual: {
+    id: 'business_annual',
+    name: 'Business Yearly (1 Year)',
+    price: 5999,
+    priceLabel: '₹5,999/year',
+    billingCycle: 'yearly',
+    badge: 'BEST VALUE • 2 MONTHS FREE',
+    savingsLabel: 'Save ₹1,189/yr (Only ₹499/mo)',
+    orderLimit: null,
+    orderLimitLabel: 'Unlimited orders (Full Year)',
+    popular: true,
+    description: 'Every single Unlimited feature of the ₹599 plan locked in for 1 full year — save ₹1,189!',
+    features: [
+      'Everything in ₹599 Business Unlimited for 12 full months',
+      'UNLIMITED print orders all year (zero monthly limits)',
+      'Effectively ₹499/month — 2 full months completely FREE',
+      'Zero staff needed — replaces ₹2,40,000/yr operator salary',
+      'No manual calculations, no WhatsApp files, no queues',
+      'Multi-printer auto-routing & automatic nightly file cleanup',
+      'Automatic Sunday UPI settlements & revenue reports',
+      '100+ free PDF, ID card & document tools included'
+    ]
+  },
+  business_plus: {
+    id: 'business_plus',
+    name: 'Business Plus (VIP Support)',
+    price: 1499,
+    priceLabel: '₹1,499/month',
+    billingCycle: 'monthly',
+    badge: 'Dedicated Special Support',
+    orderLimit: null,
+    orderLimitLabel: 'Unlimited + VIP Special Support',
+    description: 'For multi-branch chains wanting dedicated 1-on-1 phone support, custom setup & Passport Studio.',
+    features: [
+      'All Unlimited Business features included',
+      'Dedicated Special App Support & priority phone/WhatsApp desk',
+      '1-on-1 remote printer installation & staff training',
+      'Passport Photo & Attire Studio (Included)',
+      'Multi-counter operator access & enterprise SLA',
+      'Dedicated account manager & custom enterprise billing'
+    ]
+  }
+};
+

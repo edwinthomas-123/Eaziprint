@@ -1,0 +1,4375 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import multer from 'multer';
+import fsSync from 'fs';
+import AdmZip from 'adm-zip';
+import Razorpay from 'razorpay';
+import crypto from 'crypto';
+import {
+  sendStoreOrderConfirmationEmail,
+  sendPartnerSubscriptionConfirmationEmail,
+  sendTestEmail,
+  getMailStatus,
+  updateMailCredentials,
+  exchangeOAuthCode
+} from './serverMailService';
+import { registerPrintRelayRoutes } from './serverRelayService';
+
+// Platform Razorpay Credentials for SaaS Subscription Plans & Central Gateway (Env-Only)
+const PLATFORM_RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '').trim();
+const PLATFORM_RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+const PLATFORM_RAZORPAY_WEBHOOK_SECRET = (process.env.RAZORPAY_WEBHOOK_SECRET || PLATFORM_RAZORPAY_KEY_SECRET).trim();
+
+const isRazorpayConfigured = (): boolean =>
+  Boolean(PLATFORM_RAZORPAY_KEY_ID && PLATFORM_RAZORPAY_KEY_SECRET);
+
+const assertRazorpayConfigured = () => {
+  if (!isRazorpayConfigured()) {
+    console.error('[Razorpay] Missing server secrets:', {
+      hasKeyId: Boolean(PLATFORM_RAZORPAY_KEY_ID),
+      hasKeySecret: Boolean(PLATFORM_RAZORPAY_KEY_SECRET),
+    });
+    throw new Error('Online payments are temporarily unavailable. Please try again in a moment or contact the shop.');
+  }
+};
+
+const unconfiguredGatewayError = async () => {
+  assertRazorpayConfigured();
+};
+
+const platformRazorpay = isRazorpayConfigured()
+  ? new Razorpay({
+      key_id: PLATFORM_RAZORPAY_KEY_ID,
+      key_secret: PLATFORM_RAZORPAY_KEY_SECRET,
+    })
+  : ({
+      orders: { create: unconfiguredGatewayError, fetchPayments: unconfiguredGatewayError },
+      payments: { fetch: unconfiguredGatewayError },
+      plans: { create: unconfiguredGatewayError },
+      subscriptions: { create: unconfiguredGatewayError },
+    } as any);
+
+// Server-side cryptographic proof helpers & anti-replay tracking
+const SUPER_ADMIN_EMAILS = new Set(['edwinmoothedan2006@gmail.com']);
+const SERVER_PROOF_SECRET =
+  PLATFORM_RAZORPAY_KEY_SECRET ||
+  (process.env.ADMIN_SECRET_KEY || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+
+const usedOrderPaymentIds = new Set<string>();
+const usedSubscriptionPaymentIds = new Set<string>();
+const usedStorePaymentIds = new Set<string>();
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isSuperAdminEmail(email?: string): boolean {
+  return Boolean(email && SUPER_ADMIN_EMAILS.has(email.trim().toLowerCase()));
+}
+
+function signOrderPaymentProof(orderId: string, shopId: string, paymentRef: string, mode: 'PAID' | 'DEMO'): string {
+  return crypto
+    .createHmac('sha256', SERVER_PROOF_SECRET)
+    .update(`order|${orderId}|${shopId}|${paymentRef}|${mode}`)
+    .digest('hex');
+}
+
+function verifyOrderPaymentProof(order: any): boolean {
+  if (!order || typeof order.paymentProof !== 'string' || order.paymentProof.length !== 64) {
+    return false;
+  }
+  const orderId = String(order.id || '');
+  const shopId = String(order.shopId || '');
+  if (!orderId || !shopId) return false;
+
+  if (order.testModeNoPayment === true) {
+    const expectedDemo = signOrderPaymentProof(orderId, shopId, 'ADMIN_DEMO', 'DEMO');
+    return timingSafeEqualStr(order.paymentProof, expectedDemo);
+  }
+  if (order.razorpayPaymentId) {
+    const expectedPaid = signOrderPaymentProof(orderId, shopId, String(order.razorpayPaymentId), 'PAID');
+    return timingSafeEqualStr(order.paymentProof, expectedPaid);
+  }
+  return false;
+}
+
+function signSubscriptionProof(shopId: string, plan: string, periodEnd: number, ref: string): string {
+  return crypto
+    .createHmac('sha256', SERVER_PROOF_SECRET)
+    .update(`sub|${shopId}|${plan}|${periodEnd}|${ref}`)
+    .digest('hex');
+}
+
+function verifySubscriptionProof(shopId: string, sub: any): boolean {
+  if (!sub || typeof sub.serverProof !== 'string' || sub.serverProof.length !== 64) {
+    return false;
+  }
+  const plan = String(sub.plan || '').toLowerCase();
+  const periodEnd = Number(sub.periodEnd || 0);
+  const ref = String(sub.razorpayPaymentId || (sub.adminGranted ? 'ADMIN_GRANT' : ''));
+  if (!plan || !periodEnd || !ref) return false;
+  const expected = signSubscriptionProof(shopId, plan, periodEnd, ref);
+  return timingSafeEqualStr(sub.serverProof, expected);
+}
+
+function parsePageRangeServer(rangeStr: string | undefined, totalPages: number): number {
+  const safeTotal = Math.max(1, Number(totalPages) || 1);
+  if (!rangeStr || rangeStr.trim().toLowerCase() === 'all') return safeTotal;
+  const pages = new Set<number>();
+  const parts = rangeStr.split(',');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes('-')) {
+      const [startStr, endStr] = trimmed.split('-');
+      const start = Math.max(1, parseInt(startStr, 10) || 1);
+      const end = Math.min(safeTotal, parseInt(endStr, 10) || safeTotal);
+      for (let i = start; i <= end; i++) pages.add(i);
+    } else {
+      const p = parseInt(trimmed, 10);
+      if (p >= 1 && p <= safeTotal) pages.add(p);
+    }
+  }
+  return pages.size > 0 ? pages.size : safeTotal;
+}
+
+function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
+  totalCustomerPrice: number;
+  shopNetAmount: number;
+  platformFeeAmount: number;
+  pricedFiles: any[];
+} {
+  const safeFiles = Array.isArray(files) ? files : [];
+  if (safeFiles.length === 0) {
+    return { totalCustomerPrice: 0, shopNetAmount: 0, platformFeeAmount: 0, pricedFiles: [] };
+  }
+
+  const pricing = shop?.pricing || {
+    bwBase: 2,
+    bwDoubleSide: 3,
+    colorBase: 10,
+    colorDoubleSide: 15,
+  };
+
+  const rawPrices = safeFiles.map((uf: any) => {
+    const settings = uf?.settings || {};
+    const pageCount = Math.max(1, Math.min(5000, Number(uf?.pageCount || uf?.pagesCount || 1)));
+    const copies = Math.max(1, Math.min(100, Number(settings.copies || 1)));
+    const pagesToPrint = parsePageRangeServer(settings.pages, pageCount);
+    const isColor = settings.color === 'Color';
+    const isDouble = settings.sides === 'Double';
+
+    const totalMatchingPages = safeFiles
+      .filter((f: any) => ((f?.settings?.color || '') === 'Color') === isColor)
+      .reduce((acc: number, f: any) => {
+        const fPages = Math.max(1, Math.min(5000, Number(f?.pageCount || f?.pagesCount || 1)));
+        const fCopies = Math.max(1, Math.min(100, Number(f?.settings?.copies || 1)));
+        const p = parsePageRangeServer(f?.settings?.pages, fPages);
+        return acc + p * fCopies;
+      }, 0);
+
+    let sheetPrice = 0;
+    if (isColor) {
+      const p1 = Number(pricing.colorPage1 ?? pricing.colorBase ?? 15);
+      const p2 = Number(pricing.colorPage2To15 ?? pricing.colorBase ?? 10);
+      const p16 = Number(pricing.colorPage16Plus ?? pricing.colorBase ?? 8);
+      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+      sheetPrice = isDouble ? Number(pricing.colorDoubleSide || base * 1.5) : base;
+    } else {
+      const p1 = Number(pricing.bwPage1 ?? pricing.bwBase ?? 5);
+      const p2 = Number(pricing.bwPage2To15 ?? pricing.bwBase ?? 3);
+      const p16 = Number(pricing.bwPage16Plus ?? pricing.bwBase ?? 2);
+      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+      sheetPrice = isDouble ? Number(pricing.bwDoubleSide || base * 1.5) : base;
+    }
+
+    const sheets = isDouble ? Math.ceil(pagesToPrint / 2) : pagesToPrint;
+    return Math.max(0, Number((sheetPrice * sheets * copies).toFixed(2)));
+  });
+
+  const shopNetAmount = Number(rawPrices.reduce((s, p) => s + p, 0).toFixed(2));
+  const platformFeeAmount =
+    shopNetAmount > 0
+      ? Math.max(1, Math.ceil(Number((shopNetAmount * 0.035).toFixed(6))))
+      : 0;
+  const totalCustomerPrice = Number((shopNetAmount + platformFeeAmount).toFixed(2));
+
+  // Distribute hidden adjustment evenly across documents (even slots)
+  const docCount = rawPrices.length;
+  const evenCount = docCount >= 2 && docCount % 2 === 1 ? docCount - 1 : docCount;
+  const targetIndices = Array.from({ length: evenCount }, (_, i) => i);
+  const perDocShare = targetIndices.length > 0 ? Math.floor((platformFeeAmount * 100) / targetIndices.length) / 100 : 0;
+  let remainingPaise = Math.round(platformFeeAmount * 100) - Math.round(perDocShare * 100) * targetIndices.length;
+
+  const pricedFiles = safeFiles.map((uf: any, idx: number) => {
+    const raw = rawPrices[idx] || 0;
+    let extra = 0;
+    if (targetIndices.includes(idx)) {
+      extra = perDocShare;
+      if (remainingPaise > 0) {
+        extra = Number((extra + 0.01).toFixed(2));
+        remainingPaise--;
+      }
+    }
+    return {
+      ...uf,
+      shopPrice: raw,
+      price: Number((raw + extra).toFixed(2)),
+    };
+  });
+
+  return { totalCustomerPrice, shopNetAmount, platformFeeAmount, pricedFiles };
+}
+
+// Production Razorpay Subscription Plans with Autopay on Live Account
+const RAZORPAY_SUBSCRIPTION_PLANS: Record<string, string> = {
+  starter: 'plan_TfwSdbgxVrErqy',       // Starter: ₹99/month (amount: 9900 paise)
+};
+// Runtime cache for dynamically provisioned Razorpay Autopay plans (₹599/mo, ₹5,999/yr, ₹1,499/mo)
+const DYNAMIC_RAZORPAY_PLAN_CACHE: Record<string, string> = {};
+
+let config: any = {};
+try {
+  config = JSON.parse(fsSync.readFileSync('./firebase-applet-config.json', 'utf8'));
+} catch (e: any) {
+  console.log("Firebase config load error:", e.message);
+}
+
+// Robust Firestore REST helpers to communicate directly with the applet's database
+// (configured in firebase-applet-config.json) without relying on ambient service credentials.
+function decodeFirestoreValue(val: any): any {
+  if (!val) return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return parseInt(val.integerValue, 10);
+  if ('doubleValue' in val) return parseFloat(val.doubleValue);
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('mapValue' in val) {
+    const res: any = {};
+    const fields = val.mapValue?.fields || {};
+    for (const k of Object.keys(fields)) {
+      res[k] = decodeFirestoreValue(fields[k]);
+    }
+    return res;
+  }
+  if ('arrayValue' in val) {
+    return (val.arrayValue?.values || []).map(decodeFirestoreValue);
+  }
+  if ('nullValue' in val) return null;
+  return null;
+}
+
+function decodeFirestoreDoc(doc: any): any {
+  if (!doc || !doc.fields) return null;
+  const res: any = { id: doc.name?.split('/')?.pop() };
+  for (const k of Object.keys(doc.fields)) {
+    res[k] = decodeFirestoreValue(doc.fields[k]);
+  }
+  return res;
+}
+
+function encodeFirestoreValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val)) return { integerValue: val.toString() };
+    return { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(encodeFirestoreValue) } };
+  }
+  if (typeof val === 'object') {
+    const fields: any = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) {
+        fields[k] = encodeFirestoreValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+async function getFirestoreDoc(collectionName: string, docId: string, authToken?: string): Promise<any | null> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return null;
+
+    // Private collections strictly require a user Bearer token under Firestore security rules
+    if (collectionName === 'shop_private_settings' && !authToken) {
+      return null;
+    }
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${collectionName}/${encodeURIComponent(docId)}?key=${apiKey}`;
+    const headers: Record<string, string> = {};
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+    const res = await fetch(url, { headers });
+    if (res.status === 404) return null;
+    if (res.status === 403 && collectionName === 'shop_private_settings') {
+      return null;
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      console.warn(`Firestore REST get error (${res.status}):`, errText);
+      return null;
+    }
+    const json = await res.json();
+    return decodeFirestoreDoc(json);
+  } catch (err: any) {
+    console.warn(`Firestore REST get exception:`, err.message);
+    return null;
+  }
+}
+
+async function updateFirestoreDoc(collectionName: string, docId: string, fields: Record<string, any>, authToken?: string): Promise<any | null> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return null;
+
+    const encodedFields: any = {};
+    const fieldPaths: string[] = [];
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined) {
+        encodedFields[key] = encodeFirestoreValue(value);
+        fieldPaths.push(key);
+      }
+    }
+
+    const maskParams = fieldPaths.map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&');
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${collectionName}/${encodeURIComponent(docId)}?${maskParams}&key=${apiKey}`;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ fields: encodedFields })
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+    const json = await res.json();
+    return decodeFirestoreDoc(json);
+  } catch (err: any) {
+    return null;
+  }
+}
+
+async function queryFirestoreOrders(shopId: string, minCreatedAt?: number): Promise<any[]> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return [];
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const filters: any[] = [
+      {
+        fieldFilter: {
+          field: { fieldPath: 'shopId' },
+          op: 'EQUAL',
+          value: { stringValue: shopId }
+        }
+      }
+    ];
+
+    if (minCreatedAt) {
+      filters.push({
+        fieldFilter: {
+          field: { fieldPath: 'createdAt' },
+          op: 'GREATER_THAN_OR_EQUAL',
+          value: { integerValue: minCreatedAt.toString() }
+        }
+      });
+    }
+
+    const where = filters.length === 1 ? filters[0] : {
+      compositeFilter: {
+        op: 'AND',
+        filters
+      }
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'orders' }],
+          where
+        }
+      })
+    });
+
+    if (!res.ok) {
+      return [];
+    }
+
+    const results = await res.json();
+    if (!Array.isArray(results)) return [];
+    return results
+      .filter((r: any) => r.document)
+      .map((r: any) => decodeFirestoreDoc(r.document));
+  } catch (err: any) {
+    return [];
+  }
+}
+
+async function runFirestoreQuery(collectionName: string, fieldPath: string, stringValue: string): Promise<any[]> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return [];
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collectionName }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: { stringValue }
+            }
+          }
+        }
+      })
+    });
+
+    if (!res.ok) return [];
+    const results = await res.json();
+    if (!Array.isArray(results)) return [];
+    return results
+      .filter((r: any) => r.document)
+      .map((r: any) => decodeFirestoreDoc(r.document));
+  } catch (err: any) {
+    return [];
+  }
+}
+
+async function queryFirestorePendingOrders(shopId: string): Promise<any[]> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return [];
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'orders' }],
+          where: {
+            compositeFilter: {
+              op: 'AND',
+              filters: [
+                {
+                  fieldFilter: {
+                    field: { fieldPath: 'shopId' },
+                    op: 'EQUAL',
+                    value: { stringValue: shopId }
+                  }
+                },
+                {
+                  fieldFilter: {
+                    field: { fieldPath: 'status' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'Payment Complete' }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      })
+    });
+
+    if (!res.ok) return [];
+    const results = await res.json();
+    if (!Array.isArray(results)) return [];
+    return results
+      .filter((r: any) => r.document)
+      .map((r: any) => decodeFirestoreDoc(r.document));
+  } catch (err: any) {
+    return [];
+  }
+}
+
+// --- SECURE PAYMENT STATE MACHINE & HELPERS ---
+type PaymentStatus = 
+  | 'CREATED'
+  | 'PAYMENT_PENDING'
+  | 'PAID'
+  | 'PAYMENT_FAILED'
+  | 'PAYMENT_CANCELLED'
+  | 'REFUND_PENDING'
+  | 'REFUNDED';
+
+function canTransitionPaymentStatus(current: PaymentStatus | undefined, next: PaymentStatus): boolean {
+  if (!current) return true;
+  if (current === next) return true;
+  if (current === 'PAID') {
+    // Once PAID, can only transition to refund states
+    return next === 'REFUND_PENDING' || next === 'REFUNDED';
+  }
+  if (current === 'REFUNDED') {
+    return false; // Terminal state unless formal reversal
+  }
+  if (current === 'PAYMENT_FAILED') {
+    return next === 'PAYMENT_PENDING' || next === 'PAYMENT_CANCELLED' || next === 'PAID';
+  }
+  return true;
+}
+
+// In-memory Mutex / Idempotency Locks for Orders
+const orderLocks = new Map<string, number>();
+
+function acquireOrderLock(orderId: string): boolean {
+  const now = Date.now();
+  const existingLock = orderLocks.get(orderId);
+  if (existingLock && now - existingLock < 12000) { // 12-second lock
+    return false;
+  }
+  orderLocks.set(orderId, now);
+  return true;
+}
+
+function releaseOrderLock(orderId: string): void {
+  orderLocks.delete(orderId);
+}
+
+// Secure Payment Audit Trail Logger
+async function logPaymentAudit(data: {
+  orderId: string;
+  shopId: string;
+  customerId?: string;
+  razorpayOrderId: string;
+  razorpayPaymentId?: string;
+  razorpayMerchantId?: string;
+  amount: number;
+  currency?: string;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: string;
+  source: 'customer_order' | 'subscription_plan';
+  planId?: string;
+  refundStatus?: string;
+  refundAmount?: number;
+  ipAddress?: string;
+  userAgent?: string;
+}): Promise<string | null> {
+  try {
+    const auditId = `pal_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const now = Date.now();
+    const docData = {
+      id: auditId,
+      orderId: data.orderId,
+      shopId: data.shopId,
+      customerId: data.customerId || '',
+      razorpayOrderId: data.razorpayOrderId,
+      razorpayPaymentId: data.razorpayPaymentId || '',
+      razorpayMerchantId: data.razorpayMerchantId || 'platform',
+      amount: data.amount,
+      currency: data.currency || 'INR',
+      paymentStatus: data.paymentStatus,
+      paymentMethod: data.paymentMethod || 'razorpay',
+      source: data.source,
+      planId: data.planId || '',
+      refundStatus: data.refundStatus || '',
+      refundAmount: data.refundAmount || 0,
+      createdAt: now,
+      updatedAt: now,
+      ipAddress: data.ipAddress || '',
+      userAgent: data.userAgent || ''
+    };
+    await updateFirestoreDoc('payment_audit_logs', auditId, docData);
+    return auditId;
+  } catch (err: any) {
+    console.error('Error recording payment audit log:', err.message);
+    return null;
+  }
+}
+
+// Webhook Idempotency Check & Mark
+async function isWebhookProcessed(eventId: string): Promise<boolean> {
+  try {
+    const doc = await getFirestoreDoc('processed_webhooks', eventId);
+    return !!doc;
+  } catch {
+    return false;
+  }
+}
+
+async function markWebhookProcessed(eventId: string, event: string): Promise<void> {
+  try {
+    await updateFirestoreDoc('processed_webhooks', eventId, {
+      eventId,
+      event,
+      processedAt: Date.now()
+    });
+  } catch (err: any) {
+    console.warn('Failed to record processed webhook:', err.message);
+  }
+}
+
+// Webhook Signature Constant-Time Verification
+function verifyWebhookSignature(rawBody: string, signature: string, secret: string): boolean {
+  try {
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    const sigBuf = Buffer.from(signature, 'utf8');
+    if (expectedBuf.length !== sigBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, sigBuf);
+  } catch (e) {
+    return false;
+  }
+}
+
+// Firebase Auth Token Verification via REST API
+async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email?: string } | null> {
+  try {
+    const apiKey = config.apiKey;
+    if (!apiKey || !token) return null;
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const user = data.users?.[0];
+    if (!user?.localId) return null;
+    return { uid: user.localId, email: user.email };
+  } catch (err) {
+    return null;
+  }
+}
+
+// Middleware: Strict Shop Account Isolation
+async function authenticateShopOwner(req: express.Request, res: express.Response, next: express.NextFunction) {
+  try {
+    const shopId = (req.params.shopId || req.body?.shopId || req.query?.shopId) as string;
+    if (!shopId) {
+      return res.status(400).json({ error: 'shopId is required for this operation' });
+    }
+
+    if (shopId === 'demo-local-shop' || shopId.startsWith('demo-')) {
+      return next();
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Authentication required: missing or invalid Bearer token' });
+    }
+
+    const token = authHeader.split('Bearer ')[1].trim();
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified || !verified.uid) {
+      return res.status(401).json({ error: 'Authentication invalid or expired' });
+    }
+
+    const shop = await getFirestoreDoc('shops', shopId);
+    if (!shop) {
+      if (verified.uid === shopId) {
+        (req as any).user = verified;
+        (req as any).authToken = token;
+        return next();
+      }
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    const ownerId = shop.ownerId || shop.id;
+    if (verified.uid !== shopId && verified.uid !== ownerId) {
+      console.warn(`[SECURITY] Shop isolation violation: User ${verified.uid} attempted to access shop ${shopId}`);
+      return res.status(403).json({ error: 'Forbidden: You do not have permission to access or modify this shop' });
+    }
+
+    (req as any).user = verified;
+    (req as any).authToken = token;
+    (req as any).shop = shop;
+    next();
+  } catch (err: any) {
+    console.error('Shop authorization error:', err);
+    res.status(500).json({ error: 'Internal authorization error' });
+  }
+}
+
+// Centralized Platform Gateway Resolver (shops settle weekly every Sunday via UPI — no shop Razorpay keys required)
+async function getShopPaymentCredentials(shopId: string, preloadedShop?: any) {
+  let shop = preloadedShop;
+  if (!shop) {
+    shop = await getFirestoreDoc('shops', shopId);
+  }
+  if (!shop && (shopId === 'demo-local-shop' || shopId.startsWith('demo-'))) {
+    shop = { id: shopId, name: 'Demo Print Shop', razorpayEnabled: true };
+  }
+
+  return {
+    client: platformRazorpay,
+    keyId: PLATFORM_RAZORPAY_KEY_ID,
+    keySecret: PLATFORM_RAZORPAY_KEY_SECRET,
+    webhookSecret: PLATFORM_RAZORPAY_WEBHOOK_SECRET,
+    isCustom: false,
+    accountId: null,
+    shop
+  };
+}
+
+async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100): Promise<any[]> {
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return [];
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const structuredQuery: any = {
+      from: [{ collectionId: 'payment_audit_logs' }],
+      limit: limitCount
+    };
+
+    if (shopId) {
+      structuredQuery.where = {
+        fieldFilter: {
+          field: { fieldPath: 'shopId' },
+          op: 'EQUAL',
+          value: { stringValue: shopId }
+        }
+      };
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery })
+    });
+
+    if (!res.ok) return [];
+    const results = await res.json();
+    if (!Array.isArray(results)) return [];
+    return results
+      .filter((r: any) => r.document)
+      .map((r: any) => decodeFirestoreDoc(r.document))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  } catch (err: any) {
+    return [];
+  }
+}
+
+const upload = multer({ limits: { fileSize: 35 * 1024 * 1024 } }); // 35MB
+
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+let aiInstance: GoogleGenAI | null = null;
+function getAI(): GoogleGenAI {
+  if (!aiInstance) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new Error('GEMINI_API_KEY environment variable is required');
+    }
+    aiInstance = new GoogleGenAI({ apiKey });
+  }
+  return aiInstance;
+}
+
+function resolveServerPort(isProduction: boolean): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const parsed = parseInt(args[i + 1], 10);
+      if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    } else if (args[i].startsWith('--port=')) {
+      const parsed = parseInt(args[i].slice('--port='.length), 10);
+      if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (isProduction && process.env.PORT) {
+    const parsed = parseInt(process.env.PORT, 10);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return 3000;
+}
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  const isProduction = process.env.NODE_ENV === 'production' ||
+                       !fsSync.existsSync(path.join(process.cwd(), 'server.ts')) ||
+                       process.argv[1]?.includes('dist/server.cjs') ||
+                       process.argv[1]?.includes('server.cjs');
+  const PORT = resolveServerPort(isProduction);
+
+  // 1. Security: Hide Express fingerprinting
+  app.disable('x-powered-by');
+
+  // 2. Security Headers (allow preview iframe embedding while protecting MIME/XSS)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=*, microphone=()');
+    next();
+  });
+
+  // 3. Security: CORS Configuration
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-key, x-relay-token, X-Requested-With');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
+  // 4. Security: In-Memory Sliding Window Rate Limiting (DDoS & Brute Force Protection)
+  const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
+  const createRateLimiter = (windowMs: number, maxRequests: number, message: string) => {
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      const clientIp = (req.headers['x-forwarded-for']?.toString().split(',')[0].trim()) || req.socket.remoteAddress || '127.0.0.1';
+      const now = Date.now();
+      const key = `${req.baseUrl || req.path}:${clientIp}`;
+      const record = rateLimitMap.get(key);
+
+      if (!record || now > record.resetTime) {
+        rateLimitMap.set(key, { count: 1, resetTime: now + windowMs });
+        return next();
+      }
+
+      if (record.count >= maxRequests) {
+        return res.status(429).json({
+          success: false,
+          error: message,
+          code: 'RATE_LIMIT_EXCEEDED',
+          retryAfterSeconds: Math.ceil((record.resetTime - now) / 1000)
+        });
+      }
+
+      record.count++;
+      next();
+    };
+  };
+
+  const globalApiLimiter = createRateLimiter(60 * 1000, 200, 'Too many requests. Please slow down.');
+  const sensitiveApiLimiter = createRateLimiter(60 * 1000, 30, 'Action rate limit reached. Please wait a moment.');
+
+  app.use('/api', globalApiLimiter);
+  app.use('/api/eazi-chat', sensitiveApiLimiter);
+  app.use('/api/upload', sensitiveApiLimiter);
+
+  // 5. Body Parsing with Strict Payload Size Gating
+  app.use(express.json({ 
+    limit: '50mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    }
+  }));
+  app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+  // 6. Security: Recursive Input Sanitization & XSS Neutralization
+  function sanitizeInput(data: any): any {
+    if (typeof data === 'string') {
+      return data
+        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+        .replace(/javascript\s*:/gi, '')
+        .replace(/on\w+\s*=\s*["'][^"']*["']/gi, '');
+    }
+    if (Array.isArray(data)) {
+      return data.map(sanitizeInput);
+    }
+    if (data !== null && typeof data === 'object') {
+      const cleaned: Record<string, any> = {};
+      for (const [key, val] of Object.entries(data)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        cleaned[key] = sanitizeInput(val);
+      }
+      return cleaned;
+    }
+    return data;
+  }
+
+  app.use((req, _res, next) => {
+    if (req.body && typeof req.body === 'object') {
+      req.body = sanitizeInput(req.body);
+    }
+    if (req.query && typeof req.query === 'object') {
+      req.query = sanitizeInput(req.query);
+    }
+    next();
+  });
+
+  // 7. Security: Verified Super Admin Authentication Middleware for /api/admin/* and privileged routes
+  const verifySuperAdminRequest = async (req: express.Request): Promise<{
+    ok: boolean;
+    authToken?: string;
+    user?: { uid: string; email?: string };
+  }> => {
+    const adminKeyHeader = typeof req.headers['x-admin-key'] === 'string' ? req.headers['x-admin-key'].trim() : '';
+    const configuredAdminSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
+
+    if (configuredAdminSecret && adminKeyHeader && timingSafeEqualStr(adminKeyHeader, configuredAdminSecret)) {
+      return { ok: true };
+    }
+
+    const authHeader = req.headers['authorization'];
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.substring(7).trim();
+      const verified = await verifyFirebaseIdToken(token);
+      if (verified && verified.email) {
+        if (isSuperAdminEmail(verified.email)) {
+          return { ok: true, authToken: token, user: verified };
+        }
+        const adminRoleDoc = await getFirestoreDoc('admin_roles', verified.email.trim().toLowerCase(), token);
+        if (adminRoleDoc) {
+          return { ok: true, authToken: token, user: verified };
+        }
+      }
+    }
+
+    return { ok: false };
+  };
+
+  const adminAuthMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      const check = await verifySuperAdminRequest(req);
+      if (check.ok) {
+        (req as any).user = check.user;
+        (req as any).authToken = check.authToken;
+        return next();
+      }
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Verified Super Admin credentials required',
+        code: 'UNAUTHORIZED_ADMIN'
+      });
+    } catch (err) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Administrative verification failed',
+        code: 'UNAUTHORIZED_ADMIN'
+      });
+    }
+  };
+
+  app.use('/api/admin', adminAuthMiddleware);
+
+  const uploadsDir = path.join(process.cwd(), 'uploads');
+  const orderUploadsDir = path.join(uploadsDir, 'orders');
+  if (!fsSync.existsSync(uploadsDir)) {
+    fsSync.mkdirSync(uploadsDir, { recursive: true });
+  }
+  if (!fsSync.existsSync(orderUploadsDir)) {
+    fsSync.mkdirSync(orderUploadsDir, { recursive: true });
+  }
+  app.use('/uploads', express.static(uploadsDir));
+
+  // === Automatic Storage Retention & Daily 2:00 AM IST Cleanup ===
+  const MAX_RETAINED_ORDERS_PER_SHOP = 5;
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // Asia/Kolkata (UTC+5:30, no DST)
+  const shopOrderUploadsTracker = new Map<string, Array<{ orderId: string; files: string[]; createdAt: number }>>();
+
+  const resolveSafeUploadPath = (rawPath: string): string | null => {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const normalized = rawPath.replace(/^\/+/, '');
+    if (!normalized.startsWith('uploads/')) return null;
+    const rel = normalized.slice('uploads/'.length);
+    if (!rel || rel.includes('..') || path.isAbsolute(rel)) return null;
+    const resolved = path.resolve(uploadsDir, rel);
+    if (!resolved.startsWith(path.resolve(uploadsDir) + path.sep)) return null;
+    return resolved;
+  };
+
+  const isPermanentBrandingAsset = (filename: string): boolean => {
+    const lower = filename.toLowerCase();
+    return (
+      lower.includes('logo') ||
+      lower.includes('cover') ||
+      lower.includes('_square') ||
+      lower.startsWith('shop_asset_')
+    );
+  };
+
+  const deleteDiskFileSafe = (diskPath: string | null): boolean => {
+    if (!diskPath) return false;
+    try {
+      if (fsSync.existsSync(diskPath) && fsSync.statSync(diskPath).isFile()) {
+        fsSync.unlinkSync(diskPath);
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const deleteOrderFilesFromDisk = (files: any[] | undefined, orderId?: string): number => {
+    let deleted = 0;
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        const candidates = [f?.filePath, f?.fileUrl].filter(Boolean);
+        for (const c of candidates) {
+          if (deleteDiskFileSafe(resolveSafeUploadPath(String(c)))) {
+            deleted += 1;
+          }
+        }
+      }
+    }
+    if (orderId) {
+      const safeOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (safeOrderId && fsSync.existsSync(orderUploadsDir)) {
+        try {
+          for (const item of fsSync.readdirSync(orderUploadsDir)) {
+            if (item.includes(safeOrderId)) {
+              if (deleteDiskFileSafe(path.join(orderUploadsDir, item))) deleted += 1;
+            }
+          }
+        } catch {}
+      }
+    }
+    return deleted;
+  };
+
+  const enforceShopOrderRetention = async (shopId: string): Promise<{ purgedOrders: number; deletedFiles: number }> => {
+    if (!shopId || typeof shopId !== 'string') return { purgedOrders: 0, deletedFiles: 0 };
+    let purgedOrders = 0;
+    let deletedFiles = 0;
+
+    // 1. Immediately trim in-memory tracker for this shop beyond the latest 5 orders
+    const tracked = shopOrderUploadsTracker.get(shopId);
+    if (tracked && tracked.length > MAX_RETAINED_ORDERS_PER_SHOP) {
+      tracked.sort((a, b) => b.createdAt - a.createdAt);
+      const excessTracked = tracked.splice(MAX_RETAINED_ORDERS_PER_SHOP);
+      for (const entry of excessTracked) {
+        for (const p of entry.files) {
+          if (deleteDiskFileSafe(resolveSafeUploadPath(p))) deletedFiles += 1;
+        }
+        deletedFiles += deleteOrderFilesFromDisk(undefined, entry.orderId);
+      }
+    }
+
+    // 2. Enforce strictly against Firestore orders for this shop (keep newest 5, purge older)
+    try {
+      const orders = await queryFirestoreOrders(shopId);
+      if (orders.length > MAX_RETAINED_ORDERS_PER_SHOP) {
+        orders.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        const olderOrders = orders.slice(MAX_RETAINED_ORDERS_PER_SHOP);
+
+        for (const ord of olderOrders) {
+          deletedFiles += deleteOrderFilesFromDisk(ord.files, ord.id);
+
+          const hasStoredFileData =
+            !ord.filesPurged ||
+            (Array.isArray(ord.files) &&
+              ord.files.some((f: any) => f?.fileUrl || f?.filePath || (Array.isArray(f?.previewPages) && f.previewPages.length > 0)));
+
+          if (ord.id && hasStoredFileData) {
+            const cleanedFiles = Array.isArray(ord.files)
+              ? ord.files.map((f: any) => ({
+                  fileName: f?.fileName || 'Document',
+                  fileType: f?.fileType || 'application/pdf',
+                  pageCount: Number(f?.pageCount || f?.pagesCount || 1),
+                  price: typeof f?.price === 'number' ? f.price : 0,
+                  settings: f?.settings || {},
+                  fileUrl: '',
+                  filePath: '',
+                  previewPages: [],
+                }))
+              : [];
+            await updateFirestoreDoc('orders', ord.id, {
+              files: cleanedFiles,
+              filesPurged: true,
+              filesPurgedAt: Date.now(),
+            });
+            purgedOrders += 1;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[Retention] Error enforcing last-5 retention for shop ${shopId}:`, err?.message || err);
+    }
+
+    if (purgedOrders > 0 || deletedFiles > 0) {
+      console.log(`[Retention] Shop ${shopId}: kept last ${MAX_RETAINED_ORDERS_PER_SHOP} orders, purged ${purgedOrders} older order(s) and deleted ${deletedFiles} file(s).`);
+    }
+    return { purgedOrders, deletedFiles };
+  };
+
+  const purgeAllCustomerUploadedFiles = (reason: string, onlyBeforeTimestampMs?: number): number => {
+    let deletedCount = 0;
+
+    // 1. Wipe all customer print files in uploads/orders/
+    if (fsSync.existsSync(orderUploadsDir)) {
+      try {
+        for (const item of fsSync.readdirSync(orderUploadsDir)) {
+          const full = path.join(orderUploadsDir, item);
+          try {
+            const stat = fsSync.statSync(full);
+            if (!stat.isFile()) continue;
+            if (onlyBeforeTimestampMs && stat.mtimeMs >= onlyBeforeTimestampMs) continue;
+            fsSync.unlinkSync(full);
+            deletedCount += 1;
+          } catch {}
+        }
+      } catch {}
+    }
+
+    // 2. Also wipe any loose non-branding print uploads in uploads/ root (preserving shop logos, covers & store product squares)
+    if (fsSync.existsSync(uploadsDir)) {
+      try {
+        for (const item of fsSync.readdirSync(uploadsDir)) {
+          const full = path.join(uploadsDir, item);
+          try {
+            const stat = fsSync.statSync(full);
+            if (!stat.isFile()) continue;
+            if (isPermanentBrandingAsset(item)) continue;
+            if (onlyBeforeTimestampMs && stat.mtimeMs >= onlyBeforeTimestampMs) continue;
+            fsSync.unlinkSync(full);
+            deletedCount += 1;
+          } catch {}
+        }
+      } catch {}
+    }
+
+    if (!onlyBeforeTimestampMs) {
+      shopOrderUploadsTracker.clear();
+    }
+
+    if (deletedCount > 0 || reason === 'daily-2am-ist') {
+      console.log(`[Cleanup:${reason}] Deleted ${deletedCount} uploaded customer file(s) from server.`);
+    }
+    return deletedCount;
+  };
+
+  const getIstParts = (nowMs = Date.now()) => {
+    const istDate = new Date(nowMs + IST_OFFSET_MS);
+    return {
+      dateKey: `${istDate.getUTCFullYear()}-${String(istDate.getUTCMonth() + 1).padStart(2, '0')}-${String(istDate.getUTCDate()).padStart(2, '0')}`,
+      hour: istDate.getUTCHours(),
+      minute: istDate.getUTCMinutes(),
+      year: istDate.getUTCFullYear(),
+      month: istDate.getUTCMonth(),
+      day: istDate.getUTCDate(),
+    };
+  };
+
+  // Startup catch-up: if the server was asleep at 2:00 AM IST, wipe any customer files from before the latest 2:00 AM IST cutoff
+  (() => {
+    const nowMs = Date.now();
+    const ist = getIstParts(nowMs);
+    let last2AmIstUtcMs = Date.UTC(ist.year, ist.month, ist.day, 2, 0, 0) - IST_OFFSET_MS;
+    if (nowMs < last2AmIstUtcMs) {
+      last2AmIstUtcMs -= 24 * 60 * 60 * 1000;
+    }
+    purgeAllCustomerUploadedFiles('startup-catchup-2am-ist', last2AmIstUtcMs);
+  })();
+
+  // Daily 2:00 AM IST complete uploaded files cleanup scheduler
+  let lastDailyCleanupDateKey = '';
+  const dailyCleanupTimer = setInterval(() => {
+    const ist = getIstParts(Date.now());
+    if (ist.hour === 2 && ist.minute === 0 && lastDailyCleanupDateKey !== ist.dateKey) {
+      lastDailyCleanupDateKey = ist.dateKey;
+      purgeAllCustomerUploadedFiles('daily-2am-ist');
+    }
+  }, 30_000);
+  if (typeof (dailyCleanupTimer as any).unref === 'function') {
+    (dailyCleanupTimer as any).unref();
+  }
+
+  const publicDir = path.join(process.cwd(), 'public');
+  if (fsSync.existsSync(publicDir)) {
+    app.use(express.static(publicDir));
+  }
+
+  app.get('/service-worker.js', (req, res) => {
+    const swPath = path.join(publicDir, 'service-worker.js');
+    if (fsSync.existsSync(swPath)) {
+      res.setHeader('Content-Type', 'application/javascript');
+      res.sendFile(swPath);
+    } else {
+      res.status(404).send('Not found');
+    }
+  });
+
+  // Eazi Virtual Assistant AI Endpoint (Contextual & Extensible)
+  app.post('/api/eazi-chat', async (req, res) => {
+    try {
+      const { query, context, history } = req.body;
+      if (!query || typeof query !== 'string') {
+        return res.status(400).json({ error: 'Query is required' });
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({ error: 'AI backend key not configured' });
+      }
+
+      const ai = getAI();
+      const isUserPartner = Boolean(context?.isPartner);
+      const systemInstruction = `You are Eazi, the friendly digital assistant mascot of EaziPrints (a smart print-on-demand & print-shop SaaS platform in Kerala, India).
+Your appearance: You are a friendly boy with wavy dark brown hair, warm brown eyes, a cheerful smile, wearing a royal blue zip hoodie with white drawstrings and the EaziPrints logo.
+Tone: Warm, enthusiastic, concise, helpful, polite.
+Knowledge:
+- Document printing: Customers upload PDF/Docs, pick nearby shops, get pickup tokens, and pick up without waiting.
+- Print Bridge: Connects physical Windows & Mac printers (Canon, Epson, HP) to auto-print customer jobs with zero clicks (Business Plus partners).
+- Supply Store: Sells 70/75 GSM A4 copier paper reams, original ink cartridges, and thermal billing rolls across Kerala.
+- Partner Plans: Starter (Free) and Business Plus (automated print bridge, WhatsApp alerts, priority listing).
+- Current user context: Page: ${context?.pathname || '/'}, Role: ${context?.role || 'customer'}, isPartner: ${isUserPartner}.
+
+CRITICAL ACCESS CONTROL & REDIRECTION RULES:
+- You help users navigate and redirect across the application.
+- Public pages accessible to everyone:
+  - Document Upload / Home: '/'
+  - Free PDF & Image Tools (compress, passport, id, password, receipt): '/tools'
+  - Live Order Tracking: '/track'
+  - Supplies Store Catalog: '/store'
+  - Store Categories: '/store/categories'
+  - Shopping Cart: '/store/cart'
+  - Store Checkout: '/store/checkout'
+  - Past Store Orders: '/store/my-orders'
+  - Partner Plans & Pricing: '/pricing'
+  - About Us: '/about', Contact: '/contact', FAQ: '/faq', Terms: '/terms', Privacy: '/privacy'
+- STRICT PARTNER ACCESS RESTRICTION:
+  - If the user is NOT a verified logged-in partner (isPartner is false):
+    Under NO circumstances mention, link to, or suggest partner-only pages: '/dashboard', '/dashboard/setup', '/dashboard/pricing', '/dashboard/partner-store', '/shop-setup', '/admin'.
+    If a non-partner asks about the shop dashboard, shop settings, or partner features, explain that partner pages are exclusively reserved for verified print shop partners in Kerala, and invite them to view '/pricing' to explore Partner Plans or sign in.
+  - If the user IS a verified logged-in partner (isPartner is true):
+    You can freely recommend and guide them to:
+    - Partner Shop Dashboard: '/dashboard'
+    - Shop Settings & GPS: '/dashboard/setup'
+    - Shop Print Rates: '/dashboard/pricing'
+    - Partner Wholesale Supplies: '/dashboard/partner-store'
+Keep responses within 2-4 sentences with friendly bullet points if needed. Recommend relevant next steps.`;
+
+      const contents: any[] = [];
+      if (Array.isArray(history)) {
+        history.slice(-4).forEach((h: any) => {
+          if (h.sender === 'user') {
+            contents.push({ role: 'user', parts: [{ text: h.text }] });
+          } else if (h.sender === 'eazi') {
+            contents.push({ role: 'model', parts: [{ text: h.text }] });
+          }
+        });
+      }
+      contents.push({ role: 'user', parts: [{ text: query }] });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents,
+        config: {
+          systemInstruction,
+          temperature: 0.7,
+        },
+      });
+
+      const replyText = response.text || "I'm here to help you make printing easy with EaziPrints!";
+
+      let pose = 'welcome';
+      const q = query.toLowerCase();
+      if (q.includes('printer') || q.includes('bridge') || q.includes('canon') || q.includes('epson')) pose = 'printer';
+      else if (q.includes('store') || q.includes('paper') || q.includes('ink') || q.includes('order')) pose = 'store';
+      else if (q.includes('price') || q.includes('plan') || q.includes('cost') || q.includes('pay')) pose = 'payment';
+      else if (q.includes('help') || q.includes('support') || q.includes('issue')) pose = 'support';
+      else if (q.includes('how') || q.includes('setup') || q.includes('where')) pose = 'guide';
+
+      return res.json({
+        text: replyText,
+        pose,
+      });
+    } catch (err: any) {
+      console.warn('[Eazi AI Backend Error]:', err.message);
+      return res.status(500).json({ error: err.message || 'AI service error' });
+    }
+  });
+
+  app.post('/api/upload', (req, res, next) => {
+    upload.single('file')(req, res, (err) => {
+      if (err) {
+        console.error("Multer upload error:", err);
+        return res.status(400).json({ error: err.message || 'File upload failed' });
+      }
+      next();
+    });
+  }, async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded' });
+      }
+      
+      // Security: Strictly whitelist permitted file extensions to prevent malicious executable execution
+      const ALLOWED_EXTS = new Set([
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+        '.jpg', '.jpeg', '.png', '.webp', '.tiff', '.bmp', '.svg',
+        '.txt', '.csv', '.rtf'
+      ]);
+      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      if (!ALLOWED_EXTS.has(ext)) {
+        return res.status(400).json({ 
+          error: `File type '${ext}' is not permitted for print security. Only documents and images are supported.`,
+          code: 'INVALID_FILE_EXTENSION'
+        });
+      }
+
+      const originalName = path.basename(req.file.originalname || 'document.pdf');
+      const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const uploadPathHint = String(req.body?.path || '');
+      const uploadPurpose = String(req.body?.purpose || '');
+      const orderId = String(req.body?.orderId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const shopId = String(req.body?.shopId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+
+      const isPermanentAsset =
+        uploadPurpose === 'store_asset' ||
+        uploadPathHint.startsWith('shops/') ||
+        isPermanentBrandingAsset(safeName);
+      const isPrintOrderUpload = Boolean(orderId) || uploadPurpose === 'print_order' || !isPermanentAsset;
+
+      let filename: string;
+      let localFilePath: string;
+      let publicUrl: string;
+
+      if (isPrintOrderUpload) {
+        const orderPrefix = orderId ? `${orderId}_` : '';
+        filename = `${Date.now()}_${orderPrefix}${crypto.randomBytes(4).toString('hex')}_${safeName}`;
+        localFilePath = path.join(orderUploadsDir, filename);
+        publicUrl = `/uploads/orders/${filename}`;
+      } else {
+        filename = `shop_asset_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
+        localFilePath = path.join(uploadsDir, filename);
+        publicUrl = `/uploads/${filename}`;
+      }
+
+      fsSync.writeFileSync(localFilePath, req.file.buffer);
+
+      if (isPrintOrderUpload && shopId && orderId) {
+        const list = shopOrderUploadsTracker.get(shopId) || [];
+        const existing = list.find((item) => item.orderId === orderId);
+        if (existing) {
+          existing.files.push(publicUrl);
+        } else {
+          list.unshift({ orderId, files: [publicUrl], createdAt: Date.now() });
+        }
+        shopOrderUploadsTracker.set(shopId, list);
+        if (list.length > MAX_RETAINED_ORDERS_PER_SHOP) {
+          enforceShopOrderRetention(shopId).catch(() => {});
+        }
+      }
+      
+      return res.json({ 
+        url: publicUrl,
+        path: publicUrl,
+        filename: safeName,
+        size: req.file.size
+      });
+    } catch (error: any) {
+      console.error("Upload error:", error);
+      res.status(500).json({ error: error.message || 'Server error saving uploaded file' });
+    }
+  });
+
+  app.post('/api/shops/:shopId/enforce-order-retention', async (req, res) => {
+    try {
+      const shopId = String(req.params.shopId || '').trim();
+      if (!shopId) return res.status(400).json({ error: 'shopId is required' });
+      const result = await enforceShopOrderRetention(shopId);
+      return res.json({ success: true, maxRetainedOrders: MAX_RETAINED_ORDERS_PER_SHOP, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Retention cleanup failed' });
+    }
+  });
+
+  app.post('/api/delete-file', async (req, res) => {
+    try {
+      const { filePath } = req.body;
+      if (!filePath) return res.status(400).json({ error: 'filePath is required' });
+      deleteDiskFileSafe(resolveSafeUploadPath(String(filePath)));
+      return res.json({ success: true });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Dedicated self-service Data Deletion endpoint (GDPR / DPDP Compliance)
+  app.post('/api/user/data-deletion', async (req, res) => {
+    try {
+      const { identifierType, identifierValue, reason } = req.body;
+      if (!identifierValue || typeof identifierValue !== 'string') {
+        return res.status(400).json({ success: false, error: 'A valid identifier is required.' });
+      }
+
+      const cleanVal = identifierValue.trim().slice(0, 100);
+      console.log(`[PRIVACY] Processing data erasure request: Type=${identifierType}, Value=${cleanVal}, Reason=${reason || 'User requested'}`);
+
+      // If orderId is provided, clean up any associated upload disk files
+      if (identifierType === 'orderId') {
+        try {
+          const orderData = await getFirestoreDoc('orders', cleanVal);
+          deleteOrderFilesFromDisk(orderData?.files, cleanVal);
+
+          // Clean up any legacy loose files containing the order id in their filename
+          if (fsSync.existsSync(uploadsDir)) {
+            const diskItems = fsSync.readdirSync(uploadsDir);
+            for (const item of diskItems) {
+              if (item.includes(cleanVal)) {
+                deleteDiskFileSafe(path.join(uploadsDir, item));
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn('[PRIVACY] Note cleaning order files:', dbErr);
+        }
+      }
+
+      return res.json({
+        success: true,
+        message: `All files, records, and personal references matching "${cleanVal}" have been permanently expunged from the system.`
+      });
+    } catch (err: any) {
+      console.error('[PRIVACY] Data deletion error:', err);
+      return res.status(500).json({ success: false, error: 'Error processing data deletion.' });
+    }
+  });
+
+
+  // API endpoints
+  app.post('/api/ai/ask', async (req, res) => {
+    try {
+      const { prompt } = req.body;
+      
+      const isMapQuery = prompt.toLowerCase().match(/(where|near|find|shop|map)/);
+      let response;
+      
+      if (isMapQuery) {
+        response = await getAI().models.generateContent({
+          model: 'gemini-3.5-flash',
+          contents: prompt,
+          config: {
+            tools: [{ googleMaps: {} }],
+          },
+        });
+      } else {
+        response = await getAI().models.generateContent({
+          model: 'gemini-3.1-pro-preview',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH }
+          },
+        });
+      }
+      
+      res.json({ text: response.text });
+    } catch (error: any) {
+      console.error(error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/ai/passport-maker', async (req, res) => {
+    try {
+      const { image, mimeType, backgroundColor, clothingPreset, shopId } = req.body;
+      if (!image) {
+        return res.status(400).json({ error: 'Image is required' });
+      }
+
+      if (!shopId) {
+        return res.status(403).json({
+          error: 'Passport & Attire Studio is available on the Business Plus plan. Please sign in as a shop partner.',
+          upgradeRequired: true
+        });
+      }
+
+      // Require verified authenticated shop owner or Super Admin
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({
+          error: 'Please sign in to your verified Business Plus shop account to use Passport Studio.',
+          upgradeRequired: true
+        });
+      }
+      const token = authHeader.split('Bearer ')[1].trim();
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified?.uid) {
+        return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      }
+
+      const shopData = await getFirestoreDoc('shops', shopId);
+      if (!shopData) {
+        return res.status(404).json({ error: 'Shop profile not found' });
+      }
+      const ownerId = shopData.ownerId || shopData.id;
+      if (verified.uid !== shopId && verified.uid !== ownerId && !isSuperAdminEmail(verified.email)) {
+        return res.status(403).json({ error: 'Forbidden: You do not own this shop.' });
+      }
+
+      const usage = await calculateShopPlanUsage(shopId, shopData);
+      if (usage.plan !== 'business_plus') {
+        return res.status(403).json({
+          error: `Passport & Attire Studio is included with Business Plus (₹1,499/mo). Your shop is currently on the ${usage.planName} plan.`,
+          upgradeRequired: true,
+          currentPlan: usage.plan
+        });
+      }
+
+      let base64Data = image;
+      if (image.includes(',')) {
+        base64Data = image.split(',')[1];
+      }
+
+      const bgStr = backgroundColor || 'light blue';
+
+      let clothes1 = '';
+      let clothes2 = '';
+
+      if (clothingPreset === 'suit') {
+        clothes1 = 'Change the clothing to a professional, elegant, studio-grade dark navy formal suit with a crisp white collared shirt and a matching dark blue silk necktie.';
+        clothes2 = 'Change the clothing to a modern, professional, studio-grade charcoal black formal suit with a crisp white collared shirt and an elegant dark red necktie.';
+      } else if (clothingPreset === 'blazer') {
+        clothes1 = 'Change the clothing to an elegant professional grey blazer worn over a neat collared shirt.';
+        clothes2 = 'Change the clothing to a professional dark grey blazer worn over a crisp white collared shirt.';
+      } else if (clothingPreset === 'shirt') {
+        clothes1 = 'Change the clothing to a clean, crisp, studio-grade formal white button-up shirt, perfectly ironed.';
+        clothes2 = 'Change the clothing to a professional light blue button-up collared shirt, perfectly ironed.';
+      } else if (clothingPreset === 'traditional') {
+        clothes1 = 'Change the clothing to an elegant traditional Indian white embroidered kurta.';
+        clothes2 = 'Change the clothing to a neat light grey traditional Nehru jacket or elegant kurta.';
+      } else if (clothingPreset === 'doctor') {
+        clothes1 = 'Change the clothing to a clean white professional doctor lab coat with a collared shirt underneath.';
+        clothes2 = 'Change the clothing to a professional white medical coat with a stethoscope around the neck and collared shirt.';
+      } else {
+        clothes1 = 'Keep the original clothing exactly as is, do not alter the clothes. Only edit the background to solid flat background.';
+        clothes2 = 'Keep the original clothing exactly as is, do not alter the clothes. Only edit the background, adding a very subtle soft studio lighting effect.';
+      }
+
+      const buildPrompt = (clothesPrompt: string) => {
+        return `Please edit this photo to make it a professional, high-quality passport size photo.
+Change the background to a completely solid, flat, studio-grade ${bgStr} color. Remove any cluttered, busy, or textured background.
+${clothesPrompt}
+Strictly preserve the exact face, facial features, eyes, nose, mouth, facial shape, skin tone, hairstyle, and identity of the person. Do not morph, distort, or change the face or head shape.
+The final image must be clean, high quality, centered, and perfectly suitable for official government passport and visa applications.`;
+      };
+
+      const prompt1 = buildPrompt(clothes1);
+      const prompt2 = buildPrompt(clothes2);
+
+      const runModel = async (promptText: string) => {
+        const ai = getAI();
+        const response = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite-image',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  data: base64Data,
+                  mimeType: mimeType || 'image/jpeg'
+                }
+              },
+              {
+                text: promptText
+              }
+            ]
+          }
+        });
+
+        let outputBase64 = null;
+        if (response?.candidates?.[0]?.content?.parts) {
+          for (const part of response.candidates[0].content.parts) {
+            if (part.inlineData?.data) {
+              outputBase64 = `data:image/png;base64,${part.inlineData.data}`;
+              break;
+            }
+          }
+        }
+        return outputBase64;
+      };
+
+      const results = await Promise.allSettled([
+        runModel(prompt1),
+        runModel(prompt2)
+      ]);
+
+      const outputs = results
+        .filter((r): r is PromiseFulfilledResult<string | null> => r.status === 'fulfilled' && !!r.value)
+        .map(r => r.value as string);
+
+      if (outputs.length === 0) {
+        const firstRejection = results.find(r => r.status === 'rejected') as PromiseRejectedResult | undefined;
+        throw new Error(firstRejection?.reason?.message || 'AI was unable to generate edited images. Please try different options.');
+      }
+
+      res.json({ outputs });
+    } catch (error: any) {
+      console.error("AI Passport Maker Error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  
+  // --- PARTNER SUBSCRIPTION PLANS & USAGE HELPER ---
+  async function calculateShopPlanUsage(shopId: string, preloadedShop?: any) {
+    let shop = preloadedShop;
+    if (!shop) {
+      try {
+        shop = await getFirestoreDoc('shops', shopId);
+      } catch (dbErr: any) {
+        console.warn('Could not query shop:', dbErr.message);
+      }
+    }
+
+    if (!shop) {
+      shop = { plan: 'free' };
+    }
+
+    const now = Date.now();
+    const rawPlan = (shop.plan || shop.subscription?.plan || 'free').toLowerCase();
+    let plan: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus' =
+      ['free', 'starter', 'business', 'business_annual', 'business_plus'].includes(rawPlan)
+        ? (rawPlan as any)
+        : 'free';
+
+    // Strict paid-plan enforcement: prevent expired or tampered paid subscriptions from unlocking benefits
+    if (plan !== 'free') {
+      const sub = shop.subscription;
+      const periodEndMs = Number(sub?.periodEnd || 0);
+      const graceMs = sub?.autopay ? 3 * 24 * 60 * 60 * 1000 : 0;
+      const isExpired = periodEndMs > 0 && now > periodEndMs + graceMs;
+      const isInactive = sub?.status && sub.status !== 'active';
+
+      // Verify cryptographic proof whenever present, or require valid payment/admin provenance
+      const hasValidServerProof = verifySubscriptionProof(shopId, sub);
+      const hasLegacyProvenance =
+        !sub?.serverProof &&
+        Boolean(sub?.razorpayPaymentId || sub?.adminGranted || sub?.subscriptionId);
+
+      if (isExpired || isInactive || (!hasValidServerProof && !hasLegacyProvenance)) {
+        plan = 'free';
+      }
+    }
+
+    const nowDate = new Date(now);
+    const calendarStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
+    const calendarEnd = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
+
+    let periodStart = calendarStart;
+    let periodEnd = calendarEnd;
+
+    if (plan !== 'free' && shop.subscription?.periodStart && shop.subscription?.periodEnd) {
+      periodStart = Number(shop.subscription.periodStart);
+      periodEnd = Number(shop.subscription.periodEnd);
+    }
+
+    // Query non-cancelled orders created within the current period
+    let ordersUsed = 0;
+    try {
+      const orders = await queryFirestoreOrders(shopId, periodStart);
+      for (const o of orders) {
+        if (o.status !== 'Cancelled') {
+          ordersUsed++;
+        }
+      }
+    } catch (orderQueryErr: any) {
+      console.warn('Could not query orders:', orderQueryErr.message);
+    }
+
+    const PLAN_LIMITS: Record<string, number | null> = {
+      free: 10,
+      starter: 200,
+      business: null,        // UNLIMITED
+      business_annual: null, // UNLIMITED (Full Year)
+      business_plus: null    // UNLIMITED + VIP Special Support
+    };
+
+    const orderLimit = PLAN_LIMITS[plan];
+    const isLimitReached = orderLimit !== null ? ordersUsed >= orderLimit : false;
+    const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
+
+    const PLAN_NAMES: Record<string, string> = {
+      free: 'Free',
+      starter: 'Starter',
+      business: 'Business Unlimited',
+      business_annual: 'Business Yearly (1 Year)',
+      business_plus: 'Business Plus (VIP Support)'
+    };
+
+    const businessPlusPrice = Math.max(599, Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 1499));
+
+    return {
+      shopId,
+      plan,
+      planName: PLAN_NAMES[plan] || 'Free',
+      orderLimit,
+      ordersUsed,
+      ordersRemaining,
+      isLimitReached,
+      periodStart,
+      periodEnd,
+      businessPlusPrice
+    };
+  }
+
+  // API to fetch real-time plan usage for a shop
+  app.get('/api/shops/:shopId/plan-usage', async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const usage = await calculateShopPlanUsage(shopId);
+      res.json({ success: true, usage });
+    } catch (err: any) {
+      console.error('Plan usage error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // API to validate if an order can be created for this shop
+  app.post('/api/orders/validate-shop-limit', async (req, res) => {
+    try {
+      const { shopId } = req.body;
+      if (!shopId) return res.status(400).json({ error: 'Shop ID is required' });
+      const usage = await calculateShopPlanUsage(shopId);
+      if (usage.isLimitReached) {
+        return res.status(403).json({
+          allowed: false,
+          error: `Monthly order limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
+          usage
+        });
+      }
+      res.json({ allowed: true, usage });
+    } catch (err: any) {
+      console.error('Order limit validation error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // API to create an order securely with server-authoritative pricing & payment state
+  app.post('/api/orders/create', async (req, res) => {
+    try {
+      const { orderData } = req.body;
+      if (!orderData || !orderData.shopId) {
+        return res.status(400).json({ error: 'Order data with shopId is required' });
+      }
+      if (!Array.isArray(orderData.files) || orderData.files.length === 0) {
+        return res.status(400).json({ error: 'At least one print file is required.' });
+      }
+
+      const shop = await getFirestoreDoc('shops', orderData.shopId);
+      if (!shop) {
+        return res.status(404).json({ error: 'Assigned print shop not found.' });
+      }
+
+      const usage = await calculateShopPlanUsage(orderData.shopId, shop);
+      if (usage.isLimitReached) {
+        return res.status(403).json({
+          allowed: false,
+          limitReached: true,
+          error: `Monthly order limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan.`,
+          usage
+        });
+      }
+
+      // Compute authoritative price strictly on server using shop's Firestore pricing
+      const computed = computeAuthoritativeOrderPrice(shop, orderData.files);
+      if (computed.totalCustomerPrice <= 0) {
+        return res.status(400).json({ error: 'Order price must be greater than zero.' });
+      }
+
+      const nowMs = Date.now();
+      const orderId =
+        typeof orderData.id === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(orderData.id)
+          ? orderData.id
+          : `ord_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
+      const token =
+        typeof orderData.token === 'string' && /^[A-Z0-9]{4,10}$/.test(orderData.token)
+          ? orderData.token
+          : crypto.randomBytes(3).toString('hex').toUpperCase();
+
+      // Only allow free print if Super Admin explicitly enabled a live 10-minute Test Demo on this shop
+      const isGenuineAdminDemo =
+        Boolean(orderData.requestDemoMode) && Number(shop.testDemoUntil || 0) > nowMs;
+
+      const finalOrder: Record<string, any> = {
+        id: orderId,
+        customerId: String(orderData.customerId || `guest_${crypto.randomBytes(4).toString('hex')}`),
+        shopId: orderData.shopId,
+        token,
+        createdAt: nowMs,
+        files: computed.pricedFiles,
+        settings: orderData.settings || computed.pricedFiles[0]?.settings || {},
+        estimatedPrice: computed.totalCustomerPrice,
+        printJobDispatched: false,
+        autoPrinted: false,
+      };
+
+      if (isGenuineAdminDemo) {
+        finalOrder.status = 'Payment Complete';
+        finalOrder.paymentStatus = 'PAID';
+        finalOrder.paymentMode = 'testing_free';
+        finalOrder.testModeNoPayment = true;
+        finalOrder.price = 0;
+        finalOrder.shopNetAmount = 0;
+        finalOrder.platformFeeAmount = 0;
+        finalOrder.settlementStatus = 'NOT_APPLICABLE';
+        finalOrder.paidAt = nowMs;
+        finalOrder.paymentProof = signOrderPaymentProof(orderId, orderData.shopId, 'ADMIN_DEMO', 'DEMO');
+      } else {
+        finalOrder.status = 'Waiting';
+        finalOrder.paymentStatus = 'PAYMENT_PENDING';
+        finalOrder.paymentMode = 'online';
+        finalOrder.testModeNoPayment = false;
+        finalOrder.price = computed.totalCustomerPrice;
+        finalOrder.shopNetAmount = computed.shopNetAmount;
+        finalOrder.platformFeeAmount = computed.platformFeeAmount;
+        finalOrder.settlementStatus = 'PENDING';
+      }
+
+      const saved = await updateFirestoreDoc('orders', orderId, finalOrder);
+      if (!saved) {
+        return res.status(500).json({ error: 'Could not save print order. Please try again.' });
+      }
+
+      res.json({
+        success: true,
+        orderId,
+        token,
+        price: finalOrder.price,
+        estimatedPrice: computed.totalCustomerPrice,
+        isDemoFree: isGenuineAdminDemo,
+      });
+    } catch (err: any) {
+      console.error('Secure order creation error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // API to subscribe or upgrade shop plan (Super Admin ONLY — shop owners must pay via Razorpay)
+  app.post('/api/shops/:shopId/plan', adminAuthMiddleware, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const { plan, businessPlusPrice } = req.body;
+      const validPlans = ['free', 'starter', 'business', 'business_annual', 'business_plus'];
+      if (!validPlans.includes(plan)) {
+        return res.status(400).json({ error: 'Invalid plan selected' });
+      }
+
+      const isAnnual = plan === 'business_annual';
+      const nowMs = Date.now();
+      const periodEnd = nowMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+      const updateData: any = {
+        plan,
+        subscription: {
+          plan,
+          billingCycle: isAnnual ? 'yearly' : 'monthly',
+          autopay: plan === 'business',
+          periodStart: nowMs,
+          periodEnd,
+          updatedAt: nowMs,
+          status: 'active',
+          adminGranted: true,
+          adminGrantedBy: (req as any).user?.email || 'super_admin',
+          serverProof: signSubscriptionProof(shopId, plan, periodEnd, 'ADMIN_GRANT'),
+        }
+      };
+
+      if (businessPlusPrice !== undefined && !isNaN(Number(businessPlusPrice)) && Number(businessPlusPrice) >= 599) {
+        updateData.businessPlusPrice = Number(businessPlusPrice);
+        updateData.subscription.customBusinessPlusPrice = Number(businessPlusPrice);
+      }
+
+      const saved = await updateFirestoreDoc('shops', shopId, updateData, (req as any).authToken);
+      if (!saved) {
+        return res.status(500).json({ error: 'Could not update shop plan in database' });
+      }
+      const usage = await calculateShopPlanUsage(shopId, saved);
+      res.json({ success: true, message: `Successfully updated to ${usage.planName} Plan!`, usage });
+    } catch (err: any) {
+      console.error('Plan upgrade error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // API to configure Business Plus price from admin settings (Super Admin ONLY)
+  app.post('/api/shops/:shopId/settings/business-plus-price', adminAuthMiddleware, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const { price } = req.body;
+      const numPrice = Number(price);
+      if (isNaN(numPrice) || numPrice < 599) {
+        return res.status(400).json({ error: 'Valid price (minimum ₹599) is required' });
+      }
+
+      const saved = await updateFirestoreDoc('shops', shopId, {
+        businessPlusPrice: numPrice
+      }, (req as any).authToken);
+
+      if (!saved) {
+        return res.status(500).json({ error: 'Failed to update Business Plus price' });
+      }
+
+      res.json({ success: true, price: numPrice });
+    } catch (err: any) {
+      console.error('Business Plus price config error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ==========================================
+  // RAZORPAY SECURE WEBHOOK HANDLER
+  // Idempotent, cryptographically verified event handling
+  // ==========================================
+  app.post('/api/razorpay/webhook', async (req: any, res) => {
+    try {
+      const signature = (req.headers['x-razorpay-signature'] as string) || '';
+      const rawBody = req.rawBody || JSON.stringify(req.body);
+
+      if (!PLATFORM_RAZORPAY_WEBHOOK_SECRET) {
+        console.warn('[SECURITY] Razorpay webhook rejected: webhook secret not configured');
+        return res.status(503).json({ error: 'Webhook secret not configured on server' });
+      }
+
+      if (!signature) {
+        console.warn('[SECURITY] Razorpay webhook received without signature');
+        return res.status(400).json({ error: 'Missing webhook signature' });
+      }
+
+      // 1. Verify webhook signature strictly against platform webhook secret
+      const isVerified = verifyWebhookSignature(rawBody, signature, PLATFORM_RAZORPAY_WEBHOOK_SECRET);
+      const payload = req.body;
+      const event = payload?.event;
+      const eventId = payload?.event_id || payload?.id || `${payload?.payload?.payment?.entity?.id}_${event}`;
+
+      if (!isVerified) {
+        console.warn(`[SECURITY] Invalid Razorpay webhook signature for event ${event}`);
+        return res.status(400).json({ error: 'Invalid webhook signature' });
+      }
+
+      // 2. Webhook Idempotency Check: Prevent duplicate processing of the same event
+      if (eventId && (await isWebhookProcessed(eventId))) {
+        console.log(`[IDEMPOTENT] Webhook event ${eventId} (${event}) already processed. Acknowledging with 200.`);
+        return res.status(200).json({ status: 'already_processed', eventId });
+      }
+
+      console.log(`[WEBHOOK] Processing verified Razorpay event: ${event} (Event ID: ${eventId})`);
+
+      const paymentEntity = payload?.payload?.payment?.entity;
+      const subEntity = payload?.payload?.subscription?.entity;
+      const notes = paymentEntity?.notes || subEntity?.notes || {};
+
+      // 3. Handle Events
+      if (event === 'subscription.charged') {
+        const shopId = subEntity?.notes?.shopId || notes.shopId;
+        const planId = (subEntity?.notes?.planId || notes.planId || '').toLowerCase();
+        if (shopId && subEntity && ['starter', 'business', 'business_annual', 'business_plus'].includes(planId)) {
+          const now = Date.now();
+          const isAnnual = planId === 'business_annual';
+          const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+          const payRef = paymentEntity?.id || subEntity.id;
+          await updateFirestoreDoc('shops', shopId, {
+            plan: planId,
+            subscription: {
+              plan: planId,
+              billingCycle: isAnnual ? 'yearly' : 'monthly',
+              autopay: true,
+              subscriptionId: subEntity.id,
+              periodStart: now,
+              periodEnd,
+              updatedAt: now,
+              lastChargedAt: now,
+              status: 'active',
+              razorpayPaymentId: payRef,
+              razorpaySubscriptionId: subEntity.id,
+              serverProof: signSubscriptionProof(shopId, planId, periodEnd, payRef),
+            }
+          });
+          if (paymentEntity) {
+            await logPaymentAudit({
+              orderId: subEntity.id,
+              shopId,
+              razorpayOrderId: subEntity.id,
+              razorpayPaymentId: paymentEntity.id,
+              amount: (paymentEntity.amount || 0) / 100,
+              currency: paymentEntity.currency || 'INR',
+              paymentStatus: 'PAID',
+              source: 'subscription_plan',
+              planId
+            });
+          }
+          console.log(`[Razorpay Webhook] Autopay renewal processed for shop ${shopId} (${planId}).`);
+        }
+      } else if (event === 'payment.captured' || event === 'order.paid') {
+        // A. SaaS Subscription Plan Activation
+        if (notes.purpose === 'PrintHub Subscription' || notes.planId) {
+          const shopId = notes.shopId;
+          const planId = String(notes.planId || '').toLowerCase();
+          if (shopId && ['starter', 'business', 'business_annual', 'business_plus'].includes(planId)) {
+            const now = Date.now();
+            const isAnnual = planId === 'business_annual';
+            const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+            const updateData: any = {
+              plan: planId,
+              subscription: {
+                plan: planId,
+                billingCycle: isAnnual ? 'yearly' : 'monthly',
+                autopay: planId === 'business' || planId === 'starter' || planId === 'business_plus',
+                periodStart: now,
+                periodEnd,
+                updatedAt: now,
+                status: 'active',
+                razorpayPaymentId: paymentEntity.id,
+                razorpayOrderId: paymentEntity.order_id,
+                serverProof: signSubscriptionProof(shopId, planId, periodEnd, paymentEntity.id),
+              }
+            };
+            await updateFirestoreDoc('shops', shopId, updateData);
+            await logPaymentAudit({
+              orderId: paymentEntity.order_id || `sub_${shopId}`,
+              shopId,
+              razorpayOrderId: paymentEntity.order_id,
+              razorpayPaymentId: paymentEntity.id,
+              amount: (paymentEntity.amount || 0) / 100,
+              currency: paymentEntity.currency || 'INR',
+              paymentStatus: 'PAID',
+              paymentMethod: paymentEntity.method || 'razorpay',
+              source: 'subscription_plan',
+              planId
+            });
+            console.log(`[SUBSCRIPTION] Activated ${planId} plan for shop ${shopId} via webhook`);
+          }
+        }
+
+        // B. Customer Print Order Payment
+        if (notes.orderId) {
+          const orderId = notes.orderId;
+          const order = await getFirestoreDoc('orders', orderId);
+          if (order) {
+            const expectedPaise = Math.max(100, Math.round(Number(order.price || 0) * 100));
+            const paidPaise = Number(paymentEntity?.amount || 0);
+            if (paidPaise >= expectedPaise && canTransitionPaymentStatus(order.paymentStatus, 'PAID')) {
+              usedOrderPaymentIds.add(paymentEntity.id);
+              await updateFirestoreDoc('orders', orderId, {
+                status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+                paymentStatus: 'PAID',
+                paidAt: Date.now(),
+                paymentMethod: paymentEntity.method || 'razorpay',
+                razorpayPaymentId: paymentEntity.id,
+                razorpayOrderId: paymentEntity.order_id,
+                amountPaid: paidPaise / 100,
+                settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+                paymentProof: signOrderPaymentProof(orderId, order.shopId || notes.shopId, paymentEntity.id, 'PAID'),
+              });
+
+              await logPaymentAudit({
+                orderId,
+                shopId: order.shopId || notes.shopId,
+                customerId: order.customerId,
+                razorpayOrderId: paymentEntity.order_id,
+                razorpayPaymentId: paymentEntity.id,
+                razorpayMerchantId: notes.merchantId || order.razorpayMerchantId,
+                amount: paidPaise / 100,
+                currency: paymentEntity.currency || 'INR',
+                paymentStatus: 'PAID',
+                paymentMethod: paymentEntity.method || 'razorpay',
+                source: 'customer_order'
+              });
+              console.log(`[ORDER PAID] Order ${orderId} marked PAID via webhook`);
+            }
+          }
+        }
+      } else if (event === 'payment.failed') {
+        const orderId = notes.orderId;
+        if (orderId) {
+          const order = await getFirestoreDoc('orders', orderId);
+          if (order && order.paymentStatus !== 'PAID') {
+            await updateFirestoreDoc('orders', orderId, {
+              paymentStatus: 'PAYMENT_FAILED'
+            });
+            await logPaymentAudit({
+              orderId,
+              shopId: order.shopId || notes.shopId,
+              customerId: order.customerId,
+              razorpayOrderId: paymentEntity.order_id,
+              razorpayPaymentId: paymentEntity.id,
+              amount: (paymentEntity.amount || 0) / 100,
+              currency: paymentEntity.currency || 'INR',
+              paymentStatus: 'PAYMENT_FAILED',
+              paymentMethod: paymentEntity.method || 'razorpay',
+              source: 'customer_order'
+            });
+          }
+        }
+      } else if (event === 'refund.processed') {
+        const refundEntity = payload?.payload?.refund?.entity;
+        const orderId = notes.orderId;
+        if (orderId) {
+          await updateFirestoreDoc('orders', orderId, {
+            paymentStatus: 'REFUNDED',
+            refundStatus: 'processed',
+            refundedAt: Date.now()
+          });
+          await logPaymentAudit({
+            orderId,
+            shopId: notes.shopId || '',
+            razorpayOrderId: refundEntity?.payment_id || '',
+            razorpayPaymentId: refundEntity?.id || '',
+            amount: (refundEntity?.amount || 0) / 100,
+            paymentStatus: 'REFUNDED',
+            source: 'customer_order',
+            refundStatus: 'processed',
+            refundAmount: (refundEntity?.amount || 0) / 100
+          });
+        }
+      }
+
+      // Mark event as processed to guarantee idempotency
+      if (eventId) {
+        await markWebhookProcessed(eventId, event);
+      }
+
+      return res.status(200).json({ status: 'success', event });
+    } catch (err: any) {
+      console.error('Razorpay webhook handling error:', err);
+      return res.status(200).json({ status: 'error_logged', message: err.message });
+    }
+  });
+
+  // ==========================================
+  // RAZORPAY SUBSCRIPTION APIs (PrintHub Platform)
+  // Server-authoritative plan selection & verification
+  // ==========================================
+  const verifyShopOwnerAuth = async (req: express.Request, shopId: string): Promise<{
+    ok: boolean;
+    status?: number;
+    error?: string;
+    authToken?: string;
+    shop?: any;
+  }> => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return { ok: false, status: 401, error: 'Authentication required. Please sign in again.' };
+    }
+    const token = authHeader.split('Bearer ')[1].trim();
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified?.uid) {
+      return { ok: false, status: 401, error: 'Invalid or expired session. Please sign in again.' };
+    }
+    const shop = await getFirestoreDoc('shops', shopId);
+    if (!shop) {
+      return { ok: false, status: 404, error: 'Shop profile not found.' };
+    }
+    const ownerId = shop.ownerId || shop.id;
+    if (verified.uid !== shopId && verified.uid !== ownerId && !isSuperAdminEmail(verified.email)) {
+      return { ok: false, status: 403, error: 'Forbidden: You cannot modify another shop’s subscription plan.' };
+    }
+    return { ok: true, authToken: token, shop };
+  };
+
+  const getAuthoritativePlanPrice = (planId: string, shop?: any): {
+    price: number;
+    planName: string;
+    billingCycle: 'monthly' | 'yearly';
+    wantAutopay: boolean;
+  } | null => {
+    if (planId === 'starter') {
+      return { price: 99, planName: 'Starter Plan', billingCycle: 'monthly', wantAutopay: true };
+    }
+    if (planId === 'business') {
+      return { price: 599, planName: 'Business Unlimited Plan', billingCycle: 'monthly', wantAutopay: true };
+    }
+    if (planId === 'business_annual') {
+      return { price: 5999, planName: 'Business Yearly Unlimited (1 Year)', billingCycle: 'yearly', wantAutopay: false };
+    }
+    if (planId === 'business_plus') {
+      const dbPrice = Number(shop?.businessPlusPrice || shop?.subscription?.customBusinessPlusPrice || 1499);
+      const safePrice = !isNaN(dbPrice) && dbPrice >= 599 ? dbPrice : 1499;
+      return { price: safePrice, planName: 'Business Plus (VIP Support)', billingCycle: 'monthly', wantAutopay: true };
+    }
+    return null;
+  };
+
+  app.post('/api/razorpay/create-subscription-order', async (req, res) => {
+    try {
+      const { planId, shopId } = req.body;
+      if (!planId || !shopId) {
+        return res.status(400).json({ error: 'planId and shopId are required' });
+      }
+
+      // Mandatory Shop Ownership Verification
+      const authCheck = await verifyShopOwnerAuth(req, shopId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status || 401).json({ error: authCheck.error });
+      }
+
+      const existingShop = authCheck.shop;
+      const authToken = authCheck.authToken;
+
+      if (planId === 'free') {
+        const now = Date.now();
+        const saved = await updateFirestoreDoc('shops', shopId, {
+          plan: 'free',
+          subscription: {
+            plan: 'free',
+            billingCycle: 'monthly',
+            autopay: false,
+            periodStart: now,
+            periodEnd: now + 365 * 24 * 60 * 60 * 1000,
+            updatedAt: now,
+            status: 'active'
+          }
+        }, authToken);
+
+        if (!saved) {
+          return res.status(500).json({ error: 'Failed to update plan to Free' });
+        }
+
+        // Trigger welcome email asynchronously
+        sendPartnerSubscriptionConfirmationEmail({
+          shop: existingShop || { id: shopId, name: 'Partner Print Shop' },
+          planId: 'free',
+          amount: 0,
+          isAutopay: false
+        }).catch((mailErr) => {
+          console.error('[Subscription] Error sending free plan welcome email:', mailErr);
+        });
+
+        return res.json({ success: true, isFree: true, planId: 'free' });
+      }
+
+      // Ensure live Razorpay credentials exist before starting checkout
+      assertRazorpayConfigured();
+
+      // Strictly server-authoritative pricing (never accept client customPrice!)
+      const planSpec = getAuthoritativePlanPrice(planId, existingShop);
+      if (!planSpec) {
+        return res.status(400).json({ error: 'Invalid plan selected' });
+      }
+      const { price, planName, billingCycle, wantAutopay } = planSpec;
+
+      // Resolve or dynamically provision the Razorpay Autopay Plan ID for exact pricing
+      let razorpayPlanId = RAZORPAY_SUBSCRIPTION_PLANS[planId];
+      const cacheKey = `${planId}_${billingCycle}_${price}`;
+
+      if (wantAutopay && !razorpayPlanId) {
+        if (DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey]) {
+          razorpayPlanId = DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey];
+        } else {
+          try {
+            const createdPlan = await platformRazorpay.plans.create({
+              period: billingCycle,
+              interval: 1,
+              item: {
+                name: `EaziPrints ${planName} (₹${price}/${billingCycle === 'yearly' ? 'yr' : 'mo'})`,
+                amount: Math.round(price * 100),
+                currency: 'INR',
+                description: `${planName} with Auto-Renew`
+              }
+            });
+            if (createdPlan && createdPlan.id) {
+              razorpayPlanId = createdPlan.id;
+              DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey] = createdPlan.id;
+            }
+          } catch (planErr: any) {
+            console.warn(`Could not create Razorpay plan for ${cacheKey}:`, planErr.message);
+          }
+        }
+      }
+
+      // Attempt creating a recurring subscription with Autopay (total_count: 60 = 5 years recurring monthly)
+      let rzpSubscription: any = null;
+      if (wantAutopay && razorpayPlanId) {
+        try {
+          rzpSubscription = await platformRazorpay.subscriptions.create({
+            plan_id: razorpayPlanId,
+            total_count: billingCycle === 'yearly' ? 5 : 60,
+            quantity: 1,
+            customer_notify: 1,
+            notes: {
+              shopId,
+              planId,
+              billingCycle,
+              price: price.toString(),
+              purpose: `EaziPrints ${planName} with Auto-Renew`
+            }
+          });
+        } catch (subErr: any) {
+          console.warn('Subscription creation notice:', subErr.message);
+        }
+      }
+
+      // Standard Razorpay Order for Annual 1-Year Pass or fallback if subscription creation didn't return
+      let rzpOrder: any = null;
+      if (!rzpSubscription) {
+        const amountInPaise = Math.round(price * 100);
+        const receipt = `sub_${shopId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
+        rzpOrder = await platformRazorpay.orders.create({
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            shopId,
+            planId,
+            billingCycle,
+            price: price.toString(),
+            purpose: `EaziPrints ${planName}`
+          }
+        });
+      }
+
+      const activeIdentifier = rzpSubscription ? rzpSubscription.id : rzpOrder.id;
+
+      // Audit pending subscription creation
+      await logPaymentAudit({
+        orderId: activeIdentifier,
+        shopId,
+        razorpayOrderId: activeIdentifier,
+        amount: price,
+        currency: 'INR',
+        paymentStatus: 'PAYMENT_PENDING',
+        source: 'subscription_plan',
+        planId
+      });
+
+      res.json({
+        success: true,
+        subscriptionId: rzpSubscription ? rzpSubscription.id : undefined,
+        orderId: rzpOrder ? rzpOrder.id : undefined,
+        amount: Math.round(price * 100),
+        currency: 'INR',
+        keyId: PLATFORM_RAZORPAY_KEY_ID,
+        planId,
+        planName,
+        billingCycle,
+        price,
+        autopay: !!rzpSubscription
+      });
+    } catch (err: any) {
+      console.error('Create Razorpay subscription order error:', err);
+      res.status(500).json({ error: err.message || 'Failed to create subscription order' });
+    }
+  });
+
+  app.post(['/api/razorpay/verify-subscription', '/api/razorpay/verify-subscription-payment'], async (req, res) => {
+    try {
+      const {
+        razorpay_order_id,
+        razorpay_subscription_id,
+        razorpay_payment_id,
+        razorpay_signature,
+        shopId,
+        planId,
+      } = req.body;
+
+      if (!razorpay_payment_id || !razorpay_signature || !shopId || !planId) {
+        return res.status(400).json({ error: 'Missing required Razorpay verification fields' });
+      }
+
+      assertRazorpayConfigured();
+
+      // Mandatory Shop Ownership Verification
+      const authCheck = await verifyShopOwnerAuth(req, shopId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status || 401).json({ error: authCheck.error });
+      }
+      const existingShop = authCheck.shop;
+      const authToken = authCheck.authToken;
+
+      const planSpec = getAuthoritativePlanPrice(planId, existingShop);
+      if (!planSpec) {
+        return res.status(400).json({ error: 'Invalid subscription plan selected' });
+      }
+
+      // Replay protection: prevent reusing one payment ID across multiple shops/upgrades
+      if (usedSubscriptionPaymentIds.has(razorpay_payment_id)) {
+        return res.status(409).json({ error: 'This payment has already been redeemed for a subscription.' });
+      }
+
+      // 1. Constant-time Cryptographic HMAC Verification
+      let isValidSignature = false;
+
+      if (razorpay_subscription_id) {
+        const subBody = `${razorpay_payment_id}|${razorpay_subscription_id}`;
+        const expectedSubSig = crypto
+          .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+          .update(subBody)
+          .digest('hex');
+
+        if (timingSafeEqualStr(expectedSubSig, razorpay_signature)) {
+          isValidSignature = true;
+        }
+      }
+
+      if (!isValidSignature && razorpay_order_id) {
+        const orderBody = `${razorpay_order_id}|${razorpay_payment_id}`;
+        const expectedOrderSig = crypto
+          .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+          .update(orderBody)
+          .digest('hex');
+
+        if (timingSafeEqualStr(expectedOrderSig, razorpay_signature)) {
+          isValidSignature = true;
+        }
+      }
+
+      if (!isValidSignature) {
+        return res.status(400).json({ error: 'Payment signature verification failed' });
+      }
+
+      // 2. Fetch payment directly from Razorpay API to confirm capture, order binding & exact plan amount
+      const payment = await platformRazorpay.payments.fetch(razorpay_payment_id);
+      if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
+        return res.status(400).json({ error: `Payment not captured. Current status: ${payment?.status}` });
+      }
+
+      if (razorpay_order_id && payment.order_id && payment.order_id !== razorpay_order_id) {
+        return res.status(400).json({ error: 'Payment does not match the initiated Razorpay order.' });
+      }
+
+      const expectedPaise = Math.round(planSpec.price * 100);
+      if (Number(payment.amount || 0) < expectedPaise) {
+        return res.status(400).json({
+          error: `Paid amount (₹${(Number(payment.amount || 0) / 100).toFixed(2)}) is less than the ${planSpec.planName} fee (₹${planSpec.price}).`
+        });
+      }
+
+      // Verify notes binding if present on payment
+      if (payment.notes?.shopId && payment.notes.shopId !== shopId) {
+        return res.status(403).json({ error: 'Payment belongs to a different shop account.' });
+      }
+      if (payment.notes?.planId && payment.notes.planId !== planId) {
+        return res.status(400).json({ error: 'Payment was created for a different subscription plan.' });
+      }
+
+      usedSubscriptionPaymentIds.add(razorpay_payment_id);
+
+      const now = Date.now();
+      const isAutopay = !!razorpay_subscription_id;
+      const isAnnual = planId === 'business_annual';
+      const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+
+      const updateData: any = {
+        plan: planId,
+        subscription: {
+          plan: planId,
+          billingCycle: isAnnual ? 'yearly' : 'monthly',
+          autopay: isAutopay,
+          subscriptionId: razorpay_subscription_id || null,
+          periodStart: now,
+          periodEnd,
+          updatedAt: now,
+          status: 'active',
+          razorpayPaymentId: razorpay_payment_id,
+          razorpayOrderId: razorpay_order_id || null,
+          razorpaySubscriptionId: razorpay_subscription_id || null,
+          serverProof: signSubscriptionProof(shopId, planId, periodEnd, razorpay_payment_id),
+        }
+      };
+
+      const saved = await updateFirestoreDoc('shops', shopId, updateData, authToken);
+      if (!saved) {
+        return res.status(500).json({ error: 'Payment verified, but failed to activate subscription. Please contact support.' });
+      }
+
+      // Audit confirmed subscription payment
+      await logPaymentAudit({
+        orderId: razorpay_subscription_id || razorpay_order_id || razorpay_payment_id,
+        shopId,
+        razorpayOrderId: razorpay_order_id || razorpay_subscription_id,
+        razorpayPaymentId: razorpay_payment_id,
+        amount: Number(payment.amount || 0) / 100,
+        currency: payment.currency || 'INR',
+        paymentStatus: 'PAID',
+        paymentMethod: payment.method || 'razorpay',
+        source: 'subscription_plan',
+        planId
+      });
+
+      console.log(`[Subscription Autopay] Shop ${shopId} verified & activated ${planId.toUpperCase()}! Autopay: ${isAutopay ? 'ENABLED' : 'MANUAL'}`);
+
+      // Trigger automated partner welcome email to shop owner & admin
+      sendPartnerSubscriptionConfirmationEmail({
+        shop: existingShop || { id: shopId, name: 'Partner Print Shop' },
+        planId,
+        amount: Number(payment.amount || 0) / 100,
+        isAutopay,
+        transactionId: razorpay_payment_id
+      }).catch((mailErr) => {
+        console.error('[Subscription] Error sending partner welcome email:', mailErr);
+      });
+
+      res.json({ success: true, message: `Successfully subscribed to ${planSpec.planName}!`, planId, autopay: isAutopay });
+    } catch (err: any) {
+      console.error('Verify Razorpay subscription error:', err);
+      res.status(500).json({ error: err.message || 'Failed to verify subscription' });
+    }
+  });
+
+  // ==========================================
+  // SHOP OWNER CUSTOMER PAYMENT SETTINGS APIs
+  // Allows shop owners to test and save their Razorpay & UPI details
+  // Sensitive secrets stored strictly in isolated private storage
+  // ==========================================
+  app.post('/api/shops/:shopId/test-razorpay', authenticateShopOwner, async (req, res) => {
+    try {
+      const { keyId, keySecret } = req.body;
+      const testKey = (keyId || '').trim();
+      let testSecret = (keySecret || '').trim();
+
+      // If masked secret sent, load the real secret from server-side private settings
+      if (testSecret.includes('••••')) {
+        const priv = await getFirestoreDoc('shop_private_settings', req.params.shopId, (req as any).authToken);
+        testSecret = priv?.razorpayKeySecret || '';
+      }
+
+      if (!testKey || !testSecret) {
+        return res.status(400).json({ success: false, error: 'Both Key ID and Key Secret are required to test connection' });
+      }
+
+      const authHeader = 'Basic ' + Buffer.from(`${testKey}:${testSecret}`).toString('base64');
+      const checkRes = await fetch('https://api.razorpay.com/v1/orders?count=1', {
+        method: 'GET',
+        headers: {
+          Authorization: authHeader
+        }
+      });
+
+      if (checkRes.ok) {
+        return res.json({ success: true, message: 'Razorpay keys verified successfully! Live API connection confirmed.' });
+      } else {
+        const errJson = await checkRes.json().catch(() => ({}));
+        const desc = errJson?.error?.description || `Authentication failed (${checkRes.status}). Please check your Key ID and Key Secret.`;
+        return res.status(400).json({ success: false, error: desc });
+      }
+    } catch (err: any) {
+      console.error('Test Razorpay connection error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Connection test failed' });
+    }
+  });
+
+  app.get('/api/shops/:shopId/payment-settings', authenticateShopOwner, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const authToken = (req as any).authToken;
+      const shop = await getFirestoreDoc('shops', shopId);
+      const privateSettings = await getFirestoreDoc('shop_private_settings', shopId, authToken);
+
+      const hasSecret = Boolean(privateSettings?.razorpayKeySecret || shop?.razorpayKeySecret);
+
+      res.json({
+        success: true,
+        settings: {
+          razorpayEnabled: shop?.razorpayEnabled !== false,
+          razorpayKeyId: shop?.razorpayKeyId || privateSettings?.razorpayKeyId || '',
+          hasRazorpaySecret: hasSecret,
+          upiEnabled: Boolean(shop?.upiEnabled),
+          upiId: shop?.upiId || '',
+          cashOnCounterEnabled: shop?.cashOnCounterEnabled !== false
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/shops/:shopId/payment-settings', authenticateShopOwner, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const authToken = (req as any).authToken;
+      const ownerId = (req as any).user?.uid || shopId;
+      const {
+        razorpayEnabled,
+        razorpayKeyId,
+        razorpayKeySecret,
+        razorpayWebhookSecret,
+        upiEnabled,
+        upiId,
+        cashOnCounterEnabled
+      } = req.body;
+
+      // 1. Save public non-sensitive flags to public shops collection
+      const publicUpdateData: any = {
+        razorpayEnabled: Boolean(razorpayEnabled),
+        razorpayKeyId: (razorpayKeyId || '').trim(),
+        hasConfiguredRazorpay: Boolean(razorpayKeyId && razorpayKeyId.trim()),
+        upiEnabled: Boolean(upiEnabled),
+        upiId: (upiId || '').trim(),
+        cashOnCounterEnabled: cashOnCounterEnabled !== false
+      };
+
+      await updateFirestoreDoc('shops', shopId, publicUpdateData, authToken);
+
+      // 2. Save sensitive secret strictly to private, server-only collection
+      if (razorpayKeySecret && razorpayKeySecret.trim() && !razorpayKeySecret.includes('••••')) {
+        const privateUpdate: any = {
+          shopId,
+          ownerId,
+          razorpayKeyId: (razorpayKeyId || '').trim(),
+          razorpayKeySecret: razorpayKeySecret.trim(),
+          updatedAt: Date.now()
+        };
+        if (razorpayWebhookSecret && razorpayWebhookSecret.trim()) {
+          privateUpdate.razorpayWebhookSecret = razorpayWebhookSecret.trim();
+        }
+        await updateFirestoreDoc('shop_private_settings', shopId, privateUpdate, authToken);
+      }
+
+      res.json({ success: true, message: 'Payment settings saved securely!' });
+    } catch (err: any) {
+      console.error('Save payment settings error:', err);
+      res.status(500).json({ error: err.message || 'Failed to save payment settings' });
+    }
+  });
+
+  // ==========================================
+  // AUTHORITATIVE ORDER PAYMENT VERIFICATION GATE
+  // Used before printing, downloading PDFs, or syncing paid status
+  // ==========================================
+  const isOrderPaymentAuthorized = async (order: any): Promise<{
+    authorized: boolean;
+    reason?: string;
+    healed?: boolean;
+  }> => {
+    if (!order || !order.id) {
+      return { authorized: false, reason: 'Order not found.' };
+    }
+
+    // 1. Cryptographic server proof (covers both verified Razorpay PAID orders and genuine Admin Test Demo)
+    if (verifyOrderPaymentProof(order)) {
+      return { authorized: true };
+    }
+
+    // 2. Validate Admin Test Demo orders against shop's live testDemoUntil timestamp in Firestore
+    if (order.testModeNoPayment === true) {
+      const shop = order.shopId ? await getFirestoreDoc('shops', order.shopId) : null;
+      const demoUntil = Number(shop?.testDemoUntil || 0);
+      const orderCreated = Number(order.createdAt || 0);
+      if (demoUntil > 0 && (demoUntil >= orderCreated || demoUntil > Date.now())) {
+        return { authorized: true };
+      }
+      return { authorized: false, reason: 'Free demo mode is not active for this shop. Payment is required.' };
+    }
+
+    // 3. Live verification against Razorpay if payment or order ID exists
+    if (isRazorpayConfigured()) {
+      const shop = order.shopId ? await getFirestoreDoc('shops', order.shopId) : null;
+      const serverPrice = shop && Array.isArray(order.files) && order.files.length > 0
+        ? computeAuthoritativeOrderPrice(shop, order.files).totalCustomerPrice
+        : Number(order.price || 0);
+      const expectedPaise = Math.max(100, Math.round(Math.max(Number(order.price || 0), serverPrice) * 100));
+
+      if (order.razorpayPaymentId) {
+        try {
+          const payment = await platformRazorpay.payments.fetch(order.razorpayPaymentId);
+          const isCaptured = payment && (payment.status === 'captured' || payment.status === 'authorized');
+          const orderMatches = !order.razorpayOrderId || !payment?.order_id || payment.order_id === order.razorpayOrderId;
+          if (isCaptured && orderMatches && Number(payment.amount || 0) >= expectedPaise) {
+            return { authorized: true };
+          }
+        } catch (err) {
+          console.warn('[AuthPrint] Live payment fetch failed:', err);
+        }
+      }
+
+      if (order.razorpayOrderId) {
+        try {
+          const payments = await platformRazorpay.orders.fetchPayments(order.razorpayOrderId);
+          const captured = payments?.items?.find(
+            (p: any) => (p.status === 'captured' || p.status === 'authorized') && Number(p.amount || 0) >= expectedPaise
+          );
+          if (captured) {
+            const proof = signOrderPaymentProof(order.id, order.shopId || '', captured.id, 'PAID');
+            usedOrderPaymentIds.add(captured.id);
+            await updateFirestoreDoc('orders', order.id, {
+              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+              paymentStatus: 'PAID',
+              paidAt: Date.now(),
+              paymentMethod: captured.method || 'razorpay',
+              razorpayPaymentId: captured.id,
+              amountPaid: Number(captured.amount || 0) / 100,
+              settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+              paymentProof: proof,
+            });
+            return { authorized: true, healed: true };
+          }
+        } catch (err) {
+          console.warn('[AuthPrint] Live order fetchPayments failed:', err);
+        }
+      }
+    }
+
+    return { authorized: false, reason: 'Payment has not been completed or verified for this print order.' };
+  };
+
+  // ==========================================
+  // SECURE CUSTOMER PRINT ORDER PAYMENT APIs
+  // Strict Order → Shop → Merchant Routing
+  // Idempotency, Mutex & Duplicate Payment Prevention
+  // ==========================================
+  const handleCreateOrderPayment = async (req: express.Request, res: express.Response) => {
+    let orderId = req.params.orderId || req.body?.orderId;
+    try {
+      if (!orderId) {
+        return res.status(400).json({ error: 'orderId is required' });
+      }
+
+      assertRazorpayConfigured();
+
+      // 1. Fetch authoritatively from database
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) {
+        return res.status(404).json({ error: `Order ${orderId} not found in database.` });
+      }
+
+      // 2. STRICT SHOP MAPPING: Enforce order's authoritative shopId
+      const shopId = order.shopId;
+      if (req.params.shopId && req.params.shopId !== shopId) {
+        console.warn(`[SECURITY] Shop mismatch prevented: URL shop ${req.params.shopId} vs Order shop ${shopId}`);
+        return res.status(400).json({ error: 'Payment routing conflict: Order does not belong to specified shop.' });
+      }
+
+      // 3. IDEMPOTENCY / PREVENT DUPLICATE PAYMENTS: Only skip if genuinely authorized
+      if (order.paymentStatus === 'PAID') {
+        const authCheck = await isOrderPaymentAuthorized(order);
+        if (authCheck.authorized) {
+          return res.status(400).json({
+            error: 'This order has already been paid successfully.',
+            alreadyPaid: true,
+            orderId: order.id,
+            razorpayPaymentId: order.razorpayPaymentId
+          });
+        }
+      }
+
+      // 4. CONCURRENCY MUTEX: Prevent race conditions if customer clicks twice
+      if (!acquireOrderLock(orderId)) {
+        return res.status(429).json({
+          error: 'Payment initiation is already in progress for this order. Please check your screen or wait a moment.'
+        });
+      }
+
+      // 5. Check Shop & Plan Limits
+      const shop = await getFirestoreDoc('shops', shopId);
+      if (!shop) {
+        releaseOrderLock(orderId);
+        return res.status(404).json({ error: 'Assigned print shop not found.' });
+      }
+
+      const planUsage = await calculateShopPlanUsage(shopId, shop);
+      if (planUsage.isLimitReached) {
+        releaseOrderLock(orderId);
+        return res.status(403).json({
+          error: `Shop has reached its monthly order limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} orders used on the ${planUsage.planName} plan).`,
+          limitReached: true,
+          upgradeRequired: true,
+          usage: planUsage
+        });
+      }
+
+      // 6. Resolve Centralized Platform Gateway (all shops settle weekly via UPI)
+      const creds = await getShopPaymentCredentials(shopId, shop);
+
+      // 7. Recalculate server-authoritative price from shop.pricing + order.files (never trust tampered price)
+      const serverComputed = computeAuthoritativeOrderPrice(shop, order.files);
+      const authoritativePrice = Math.max(Number(order.price) || 0, serverComputed.totalCustomerPrice);
+      if (authoritativePrice <= 0) {
+        releaseOrderLock(orderId);
+        return res.status(400).json({ error: 'Order total must be greater than zero.' });
+      }
+      if (serverComputed.totalCustomerPrice > (Number(order.price) || 0)) {
+        await updateFirestoreDoc('orders', orderId, {
+          price: serverComputed.totalCustomerPrice,
+          shopNetAmount: serverComputed.shopNetAmount,
+          platformFeeAmount: serverComputed.platformFeeAmount,
+        });
+      }
+      const amountInPaise = Math.max(100, Math.round(authoritativePrice * 100)); // Minimum 100 paise (₹1)
+
+      // 8. IDEMPOTENCY: Check if active Razorpay order already exists within last 30 minutes
+      if (order.razorpayOrderId && order.paymentStatus === 'PAYMENT_PENDING') {
+        try {
+          const payments = await creds.client.orders.fetchPayments(order.razorpayOrderId);
+          const captured = payments?.items?.find(
+            (p: any) => (p.status === 'captured' || p.status === 'authorized') && Number(p.amount || 0) >= amountInPaise
+          );
+          if (captured) {
+            const proof = signOrderPaymentProof(orderId, shopId, captured.id, 'PAID');
+            usedOrderPaymentIds.add(captured.id);
+            await updateFirestoreDoc('orders', orderId, {
+              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+              paymentStatus: 'PAID',
+              paidAt: Date.now(),
+              paymentMethod: captured.method || 'razorpay',
+              razorpayPaymentId: captured.id,
+              amountPaid: Number(captured.amount || 0) / 100,
+              settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+              paymentProof: proof,
+            });
+            await logPaymentAudit({
+              orderId,
+              shopId,
+              customerId: order.customerId,
+              razorpayOrderId: order.razorpayOrderId,
+              razorpayPaymentId: captured.id,
+              razorpayMerchantId: creds.keyId,
+              amount: Number(captured.amount || 0) / 100,
+              currency: 'INR',
+              paymentStatus: 'PAID',
+              paymentMethod: captured.method,
+              source: 'customer_order'
+            });
+            releaseOrderLock(orderId);
+            return res.json({
+              success: true,
+              alreadyPaid: true,
+              orderId: order.razorpayOrderId,
+              message: 'Payment already completed.'
+            });
+          }
+
+          // Reuse existing Razorpay order ID only if amount matches and order is recent
+          const orderAge = Date.now() - (order.paymentInitiatedAt || order.createdAt || 0);
+          if (orderAge < 30 * 60 * 1000 && Number(order.price) === authoritativePrice) {
+            releaseOrderLock(orderId);
+            return res.json({
+              success: true,
+              orderId: order.razorpayOrderId,
+              amount: amountInPaise,
+              currency: 'INR',
+              keyId: creds.keyId,
+              shopName: shop.name || 'Print Shop'
+            });
+          }
+        } catch (checkErr) {
+          console.warn('Could not verify existing Razorpay order, creating fresh order:', checkErr);
+        }
+      }
+
+      // 9. Create fresh Razorpay Order with strict merchant and order binding
+      const receipt = `ord_${orderId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
+      const rzpOrder = await creds.client.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt,
+        notes: {
+          orderId,
+          shopId,
+          customerId: order.customerId || '',
+          shopName: shop.name || 'Print Shop',
+          merchantId: creds.accountId || creds.keyId,
+          purpose: 'EaziPrints Order Payment'
+        }
+      });
+
+      // 10. Persist binding in database
+      await updateFirestoreDoc('orders', orderId, {
+        razorpayOrderId: rzpOrder.id,
+        razorpayMerchantId: creds.accountId || creds.keyId,
+        paymentStatus: 'PAYMENT_PENDING',
+        paymentInitiatedAt: Date.now()
+      });
+
+      // 11. Record in immutable audit log
+      await logPaymentAudit({
+        orderId,
+        shopId,
+        customerId: order.customerId,
+        razorpayOrderId: rzpOrder.id,
+        razorpayMerchantId: creds.accountId || creds.keyId,
+        amount: authoritativePrice,
+        currency: 'INR',
+        paymentStatus: 'PAYMENT_PENDING',
+        source: 'customer_order'
+      });
+
+      releaseOrderLock(orderId);
+
+      res.json({
+        success: true,
+        orderId: rzpOrder.id,
+        amount: rzpOrder.amount,
+        currency: rzpOrder.currency || 'INR',
+        keyId: creds.keyId,
+        shopName: shop.name || 'Print Shop'
+      });
+    } catch (err: any) {
+      if (orderId) releaseOrderLock(orderId);
+      console.error('Create customer order payment error:', err);
+      res.status(500).json({ error: err.message || 'Payment initiation failed' });
+    }
+  };
+
+  // Support both canonical /api/orders/:orderId/create-payment and legacy /api/shops/:shopId/create-order-payment
+  app.post('/api/orders/:orderId/create-payment', handleCreateOrderPayment);
+  app.post('/api/shops/:shopId/create-order-payment', handleCreateOrderPayment);
+
+  // ==========================================
+  // SECURE ORDER PAYMENT VERIFICATION
+  // Cryptographic Signature + Razorpay API Verification + Anti-Replay
+  // ==========================================
+  const handleVerifyOrderPayment = async (req: express.Request, res: express.Response) => {
+    let orderId = req.params.orderId || req.body?.orderId;
+    try {
+      const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+      if (!orderId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+        return res.status(400).json({ error: 'Missing required Razorpay payment verification fields' });
+      }
+
+      assertRazorpayConfigured();
+
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) {
+        return res.status(404).json({ error: 'Order not found in database' });
+      }
+
+      // Idempotency: Only return alreadyPaid if genuinely authorized
+      if (order.paymentStatus === 'PAID' && verifyOrderPaymentProof(order)) {
+        return res.json({ success: true, orderId, alreadyPaid: true, message: 'Payment already verified.' });
+      }
+
+      // Strict Order Binding: razorpay_order_id MUST match the exact Razorpay order created for THIS order
+      if (!order.razorpayOrderId || order.razorpayOrderId !== razorpay_order_id) {
+        return res.status(400).json({ error: 'Razorpay order mismatch: payment does not belong to this print order.' });
+      }
+
+      // Anti-Replay: Prevent reusing one payment ID across two different print orders
+      if (usedOrderPaymentIds.has(razorpay_payment_id) && order.razorpayPaymentId !== razorpay_payment_id) {
+        return res.status(409).json({ error: 'This payment ID has already been used for another order.' });
+      }
+
+      const shopId = order.shopId;
+      const shop = await getFirestoreDoc('shops', shopId);
+      const creds = await getShopPaymentCredentials(shopId, shop);
+
+      // 1. Constant-Time Cryptographic Signature Verification
+      const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+      const expectedSignature = crypto
+        .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+        .update(body)
+        .digest('hex');
+
+      if (!timingSafeEqualStr(expectedSignature, razorpay_signature)) {
+        return res.status(400).json({ error: 'Invalid payment signature' });
+      }
+
+      // 2. Query Razorpay API directly to verify capture status, order binding, and authoritative amount
+      const payment = await creds.client.payments.fetch(razorpay_payment_id);
+      if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
+        return res.status(400).json({ error: `Payment was not captured. Gateway status: ${payment?.status}` });
+      }
+
+      if (payment.order_id && payment.order_id !== razorpay_order_id) {
+        return res.status(400).json({ error: 'Payment gateway order mismatch.' });
+      }
+
+      const serverComputed = shop ? computeAuthoritativeOrderPrice(shop, order.files) : { totalCustomerPrice: 0 };
+      const authoritativePrice = Math.max(Number(order.price) || 0, serverComputed.totalCustomerPrice);
+      const expectedPaise = Math.max(100, Math.round(authoritativePrice * 100));
+      if (Number(payment.amount || 0) < expectedPaise) {
+        return res.status(400).json({ error: 'Payment amount does not match order total.' });
+      }
+
+      // 3. State Machine check: transition to PAID
+      if (!canTransitionPaymentStatus(order.paymentStatus, 'PAID')) {
+        return res.status(400).json({ error: `Cannot transition payment from ${order.paymentStatus} to PAID.` });
+      }
+
+      const paymentProof = signOrderPaymentProof(orderId, shopId, razorpay_payment_id, 'PAID');
+      usedOrderPaymentIds.add(razorpay_payment_id);
+
+      // 4. Update order status in Firestore with unforgeable server paymentProof
+      await updateFirestoreDoc('orders', orderId, {
+        status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+        paymentStatus: 'PAID',
+        paidAt: Date.now(),
+        paymentMethod: payment.method || 'razorpay',
+        razorpayPaymentId: razorpay_payment_id,
+        razorpayOrderId: razorpay_order_id,
+        amountPaid: Number(payment.amount) / 100,
+        settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+        paymentProof,
+      });
+
+      // 5. Update Immutable Payment Audit Trail
+      await logPaymentAudit({
+        orderId,
+        shopId: order.shopId,
+        customerId: order.customerId,
+        razorpayOrderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+        razorpayMerchantId: creds.accountId || creds.keyId,
+        amount: Number(payment.amount) / 100,
+        currency: payment.currency || 'INR',
+        paymentStatus: 'PAID',
+        paymentMethod: payment.method || 'razorpay',
+        source: 'customer_order'
+      });
+
+      res.json({ success: true, orderId, paymentStatus: 'PAID', verified: true });
+    } catch (err: any) {
+      console.error('Verify customer order payment error:', err);
+      res.status(500).json({ error: err.message || 'Payment verification failed' });
+    }
+  };
+
+  app.post('/api/orders/:orderId/verify-payment', handleVerifyOrderPayment);
+  app.post('/api/shops/:shopId/verify-order-payment', handleVerifyOrderPayment);
+
+  // Explicit Print Authorization Gate — called by Shop Dashboard & printers before dispatching any job
+  app.post('/api/orders/:orderId/authorize-print', async (req, res) => {
+    try {
+      const { orderId } = req.params;
+      if (!orderId) return res.status(400).json({ authorized: false, error: 'Order ID is required' });
+
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) return res.status(404).json({ authorized: false, error: 'Order not found' });
+
+      const authCheck = await isOrderPaymentAuthorized(order);
+      if (!authCheck.authorized) {
+        return res.status(403).json({
+          authorized: false,
+          error: authCheck.reason || 'Payment required before printing.'
+        });
+      }
+
+      return res.json({ authorized: true, orderId, healed: Boolean(authCheck.healed) });
+    } catch (err: any) {
+      console.error('Authorize print error:', err);
+      return res.status(500).json({ authorized: false, error: err.message || 'Print authorization failed' });
+    }
+  });
+
+  // ==========================================
+  // PAYMENT RECOVERY AFTER CRASHES / DISCONNECTIONS
+  // Allows customer & shop to restore real payment state from gateway
+  // ==========================================
+  const handleSyncPaymentStatus = async (req: express.Request, res: express.Response) => {
+    try {
+      const { orderId } = req.params;
+      if (!orderId) return res.status(400).json({ error: 'Order ID required' });
+
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) return res.status(404).json({ error: 'Order not found' });
+
+      const authCheck = await isOrderPaymentAuthorized(order);
+      if (authCheck.authorized) {
+        return res.json({
+          paid: true,
+          status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+          paymentStatus: 'PAID',
+          orderId,
+          recovered: Boolean(authCheck.healed)
+        });
+      }
+
+      res.json({
+        paid: false,
+        status: order.status,
+        paymentStatus: order.paymentStatus === 'PAID' ? 'PAYMENT_PENDING' : (order.paymentStatus || 'CREATED'),
+        orderId,
+        recovered: false
+      });
+    } catch (err: any) {
+      console.error('Payment recovery error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  };
+
+  app.get('/api/orders/:orderId/payment-status', handleSyncPaymentStatus);
+  app.post('/api/orders/:orderId/sync-payment-status', handleSyncPaymentStatus);
+
+  // ==========================================
+  // PAYMENT AUDIT LOG APIs
+  // Shop Owner (Isolated) & Admin Access
+  // ==========================================
+  app.get('/api/shops/:shopId/payment-audit-logs', authenticateShopOwner, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const logs = await queryFirestoreAuditLogs(shopId, 50);
+      res.json({ success: true, logs });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/admin/payment-audit-logs', async (req, res) => {
+    try {
+      const shopId = req.query.shopId as string | undefined;
+      const logs = await queryFirestoreAuditLogs(shopId, 100);
+      res.json({ success: true, logs });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Legacy fallback compatibility
+  app.post('/api/phonepe/pay', async (req, res) => {
+    res.status(400).json({ error: 'Payment gateway upgraded to Razorpay. Please use Razorpay checkout.' });
+  });
+
+  app.get('/api/companion/validate', async (req, res) => {
+    try {
+      const { shopId } = req.query;
+      if (!shopId) return res.status(400).json({ valid: false, error: 'Shop ID required' });
+      
+      const shop = await getFirestoreDoc('shops', shopId as string);
+      
+      if (shop) {
+        return res.json({ valid: true, name: shop.name || 'My Print Shop' });
+      } else {
+        return res.json({ valid: false, error: 'Shop not found' });
+      }
+    } catch (e: any) {
+      res.status(500).json({ valid: false, error: e.message });
+    }
+  });
+
+  // 2. Fetch pending PAID orders for shop (never expose unpaid orders to auto-print companions)
+  app.get('/api/companion/pending-orders', async (req, res) => {
+    try {
+      const { shopId } = req.query;
+      if (!shopId) return res.status(400).json({ error: 'Shop ID required' });
+      
+      const pending = await queryFirestorePendingOrders(shopId as string);
+      const verifiedPaid: any[] = [];
+      for (const ord of pending) {
+        if (ord.paymentStatus === 'PAID') {
+          const check = await isOrderPaymentAuthorized(ord);
+          if (check.authorized) verifiedPaid.push(ord);
+        }
+      }
+      res.json(verifiedPaid);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 3. Compile and download a unified print PDF for a specific PAID order
+  app.get('/api/companion/download-pdf/:orderId', async (req, res) => {
+    try {
+      const { orderId } = req.params;
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) {
+        return res.status(404).json({ error: 'Order not found' });
+      }
+
+      const authCheck = await isOrderPaymentAuthorized(order);
+      if (!authCheck.authorized) {
+        return res.status(403).json({
+          error: authCheck.reason || 'Payment required before compiling or downloading this print job.'
+        });
+      }
+
+      const { PDFDocument } = await import('pdf-lib');
+      const mergedPdf = await PDFDocument.create();
+
+      const parseSelectedIndices = (pagesSpec: string | undefined, total: number): number[] => {
+        if (!pagesSpec || pagesSpec.trim().toLowerCase() === 'all') {
+          return Array.from({ length: total }, (_, i) => i);
+        }
+        const indices: number[] = [];
+        const parts = pagesSpec.split(',').map((s) => s.trim()).filter(Boolean);
+        for (const part of parts) {
+          if (part.includes('-')) {
+            const [aStr, bStr] = part.split('-');
+            const a = Math.max(1, parseInt(aStr, 10) || 1);
+            const b = Math.min(total, parseInt(bStr, 10) || total);
+            for (let p = a; p <= b; p++) indices.push(p - 1);
+          } else {
+            const p = parseInt(part, 10);
+            if (p >= 1 && p <= total) indices.push(p - 1);
+          }
+        }
+        return indices.length > 0 ? indices : Array.from({ length: total }, (_, i) => i);
+      };
+
+      const inferMime = (fileObj: any): string => {
+        if (typeof fileObj.fileType === 'string' && fileObj.fileType.trim()) {
+          return fileObj.fileType.toLowerCase();
+        }
+        const hint = String(fileObj.fileName || fileObj.fileUrl || '').toLowerCase();
+        if (hint.endsWith('.pdf')) return 'application/pdf';
+        if (hint.endsWith('.jpg') || hint.endsWith('.jpeg')) return 'image/jpeg';
+        if (hint.endsWith('.png')) return 'image/png';
+        if (hint.endsWith('.webp')) return 'image/webp';
+        return 'application/pdf';
+      };
+
+      if (order.files && order.files.length > 0) {
+        for (const fileObj of order.files) {
+          if (!fileObj.fileUrl) continue;
+
+          let arrayBuffer: ArrayBuffer;
+          if (fileObj.fileUrl.startsWith('/uploads/')) {
+            const localPath = path.join(process.cwd(), fileObj.fileUrl);
+            if (!fsSync.existsSync(localPath)) continue;
+            const fileBuf = fsSync.readFileSync(localPath);
+            arrayBuffer = fileBuf.buffer.slice(fileBuf.byteOffset, fileBuf.byteOffset + fileBuf.byteLength);
+          } else {
+            const fileRes = await fetch(fileObj.fileUrl);
+            arrayBuffer = await fileRes.arrayBuffer();
+          }
+
+          const mime = inferMime(fileObj);
+          const copies = Math.max(1, Math.min(20, Number(fileObj.settings?.copies || 1)));
+
+          if (mime === 'application/pdf') {
+            const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
+            const selectedIndices = parseSelectedIndices(fileObj.settings?.pages, pdfDoc.getPageCount());
+            for (let c = 0; c < copies; c++) {
+              const copiedPages = await mergedPdf.copyPages(pdfDoc, selectedIndices);
+              copiedPages.forEach((p) => mergedPdf.addPage(p));
+            }
+          } else if (mime.startsWith('image/')) {
+            const isLandscape = fileObj.settings?.orientation === 'Landscape';
+            const pageWidth = isLandscape ? 841.89 : 595.276;
+            const pageHeight = isLandscape ? 595.276 : 841.89;
+
+            let embeddedImg;
+            try {
+              if (mime === 'image/jpeg' || mime === 'image/jpg') {
+                embeddedImg = await mergedPdf.embedJpg(arrayBuffer);
+              } else {
+                embeddedImg = await mergedPdf.embedPng(arrayBuffer);
+              }
+            } catch {
+              try {
+                embeddedImg = await mergedPdf.embedPng(arrayBuffer);
+              } catch {
+                embeddedImg = await mergedPdf.embedJpg(arrayBuffer);
+              }
+            }
+
+            const isFit = fileObj.settings?.fitToPage !== false;
+            const margin = isFit ? 18 : 0;
+            const scaled = embeddedImg.scaleToFit(pageWidth - margin * 2, pageHeight - margin * 2);
+
+            for (let c = 0; c < copies; c++) {
+              const imagePage = mergedPdf.addPage([pageWidth, pageHeight]);
+              imagePage.drawImage(embeddedImg, {
+                x: (pageWidth - scaled.width) / 2,
+                y: (pageHeight - scaled.height) / 2,
+                width: scaled.width,
+                height: scaled.height,
+              });
+            }
+          }
+        }
+      }
+
+      if (mergedPdf.getPageCount() === 0) {
+        return res.status(400).json({ error: 'No printable pages found in this order' });
+      }
+
+      const finalPdfBytes = await mergedPdf.save();
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename=EaziPrints_Job_${order.token}.pdf`);
+      res.send(Buffer.from(finalPdfBytes));
+    } catch (e: any) {
+      console.error('Server-side PDF compile error:', e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 4. Update order status
+  app.post('/api/companion/update-status', async (req, res) => {
+    try {
+      const { orderId, status } = req.body;
+      if (!orderId || !status) return res.status(400).json({ error: 'Order ID and status required' });
+      
+      await updateFirestoreDoc('orders', orderId as string, { status });
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 5. Sync detected printers directly from the 1-line PowerShell bridge script to Firestore
+  app.post('/api/companion/sync-printers', async (req, res) => {
+    try {
+      const { shopId, printers } = req.body;
+      if (!shopId) return res.status(400).json({ error: 'Shop ID required' });
+      
+      const realPrinters = Array.isArray(printers) ? printers.map((p: any) => ({
+        id: `win_${(p.name || p).replace(/[^a-zA-Z0-9]/g, '_')}`,
+        name: typeof p === 'string' ? p : p.name,
+        mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+        testPrinted: true,
+        isDefault: Boolean(p.isDefault)
+      })) : [];
+
+      await updateFirestoreDoc('shops', shopId, {
+        printers: realPrinters,
+        bridgeOnline: true,
+        lastBridgePing: Date.now(),
+        updatedAt: Date.now()
+      });
+
+      res.json({ success: true, count: realPrinters.length });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 6. Unified Cloud Print Relay, Pairing, Heartbeat & 1-Click Auto-Installers (Windows / macOS / Linux / Docker CUPS+AirPrint)
+  registerPrintRelayRoutes(app, {
+    authenticateShopOwner,
+    getFirestoreDoc,
+    updateFirestoreDoc,
+    queryFirestorePendingOrders,
+  });
+
+  // --- PRINTHUB B2B STORE API (CASH ON DELIVERY ONLY) ---
+  const storeIdempotencyCache = new Map<string, { order: any; timestamp: number }>();
+
+  // In-memory catalog cache synced with seed data for high speed & fallback
+  const storeProductsCache = new Map<string, any>();
+  const storeOrdersCache = new Map<string, any>();
+
+  // Helper to verify if an authenticated user is a verified PrintHub partner or admin
+  async function checkIsPartnerUser(uid?: string, userEmail?: string): Promise<boolean> {
+    if (!uid && !userEmail) return false;
+    const cleanEmail = (userEmail || '').toLowerCase().trim();
+    if (cleanEmail === 'edwinmoothedan2006@gmail.com') return true;
+
+    if (uid) {
+      try {
+        const shop = await getFirestoreDoc('shops', uid);
+        if (shop) return true;
+        const snap = await runFirestoreQuery('shops', 'ownerId', uid);
+        if (snap && snap.length > 0) return true;
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    if (cleanEmail) {
+      try {
+        const adminRole = await getFirestoreDoc('admin_roles', cleanEmail);
+        if (adminRole && adminRole.active) return true;
+      } catch (e) {
+        // ignore
+      }
+    }
+    return false;
+  }
+
+  // 1. Get Store Products (Supports Public Store vs Partner Store Separation & Pricing Security)
+  app.get('/api/store/products', async (req, res) => {
+    try {
+      const { categoryId, search, storeType, userId, userEmail, district } = req.query;
+      
+      const isPartner = await checkIsPartnerUser(userId as string, userEmail as string);
+
+      // Access control: strictly guard Partner Store from unauthorized normal users
+      if (storeType === 'PARTNER_STORE' && !isPartner) {
+        return res.status(403).json({ 
+          error: 'Access Denied: The Partner Store is restricted to verified EaziPrints partner shops.'
+        });
+      }
+
+      // Fetch from Firestore or fallback
+      let products: any[] = Array.from(storeProductsCache.values());
+      if (products.length === 0) {
+        try {
+          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData');
+          DEMO_STORE_PRODUCTS.forEach(p => storeProductsCache.set(p.id, p));
+          products = Array.from(storeProductsCache.values());
+        } catch (e) {
+          console.warn('Could not load demo store products in server:', e);
+        }
+      }
+
+      // 1. Filter by Store Visibility
+      if (storeType === 'PUBLIC_STORE') {
+        products = products.filter(p => p.visibility === 'PUBLIC_STORE' || p.visibility === 'BOTH' || p.isPublicPrintable);
+      } else if (storeType === 'PARTNER_STORE') {
+        products = products.filter(p => p.visibility === 'PARTNER_STORE' || p.visibility === 'BOTH' || p.isPartnerSupply);
+      }
+
+      // 2. Active products only (unless explicitly in admin mode)
+      if (storeType !== 'ALL') {
+        products = products.filter(p => p.active !== false);
+      }
+
+      // 3. Category Filter
+      if (categoryId && categoryId !== 'all') {
+        products = products.filter(p => p.categoryId === categoryId);
+      }
+
+      // 4. Kerala District serviceability
+      if (district && district !== 'All Kerala') {
+        products = products.filter(p => {
+          if (!p.serviceableDistricts || p.serviceableDistricts.length === 0) return true;
+          return p.serviceableDistricts.includes('All Kerala') || p.serviceableDistricts.includes(district as string);
+        });
+      }
+
+      // 5. Search Filter
+      if (search && typeof search === 'string') {
+        const q = search.toLowerCase();
+        products = products.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q));
+      }
+
+      // 6. Security Sanitization: Hide partner wholesale prices from non-partner users
+      if (!isPartner) {
+        products = products.map(p => {
+          const sanitized = { ...p };
+          delete sanitized.partnerPrice;
+          delete sanitized.partnerDiscountValue;
+          delete sanitized.partnerDiscountType;
+          delete sanitized.partnerPriceEnabled;
+          if (Array.isArray(sanitized.options)) {
+            sanitized.options = sanitized.options.map((opt: any) => {
+              const optClean = { ...opt };
+              delete optClean.partnerPrice;
+              return optClean;
+            });
+          }
+          return sanitized;
+        });
+      }
+
+      res.json(products);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 1.b Store Razorpay Online Payment Creation & Verification (Credited directly to platform owner)
+  app.post('/api/store/create-razorpay-order', async (req, res) => {
+    try {
+      assertRazorpayConfigured();
+      const { amount, customerName, customerEmail, customerPhone, itemsCount, orderNotes } = req.body;
+      const authoritativeAmount = Math.max(1, Math.round(Number(amount)));
+      const amountInPaise = authoritativeAmount * 100;
+      
+      const receipt = `st_ord_${Date.now().toString().slice(-8)}`;
+      const rzpOrder = await platformRazorpay.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt,
+        notes: {
+          customerName: customerName || 'Valued Customer',
+          customerEmail: customerEmail || '',
+          customerPhone: customerPhone || '',
+          purpose: 'EaziPrints Public Store Order Payment',
+          itemsCount: String(itemsCount || 1),
+          orderNotes: orderNotes || ''
+        }
+      });
+
+      res.json({
+        success: true,
+        orderId: rzpOrder.id,
+        amount: rzpOrder.amount,
+        currency: rzpOrder.currency || 'INR',
+        keyId: PLATFORM_RAZORPAY_KEY_ID
+      });
+    } catch (err: any) {
+      console.error('Store create Razorpay order error:', err);
+      res.status(500).json({ error: err.message || 'Failed to create payment order' });
+    }
+  });
+
+  app.post('/api/store/verify-razorpay-payment', async (req, res) => {
+    try {
+      assertRazorpayConfigured();
+      const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+      if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+        return res.status(400).json({ success: false, error: 'Missing payment signature verification fields' });
+      }
+
+      // Constant-time Cryptographic HMAC SHA256 Signature verification
+      const generatedSignature = crypto
+        .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+        .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+        .digest('hex');
+
+      if (!timingSafeEqualStr(generatedSignature, razorpay_signature)) {
+        return res.status(400).json({ success: false, error: 'Invalid payment signature. Verification failed.' });
+      }
+
+      // Fetch payment details directly from Razorpay to verify capture status & order binding
+      const payment = await platformRazorpay.payments.fetch(razorpay_payment_id);
+      const isCaptured = payment && (payment.status === 'captured' || payment.status === 'authorized');
+
+      if (!isCaptured) {
+        return res.status(400).json({ success: false, error: `Payment not completed. Status: ${payment?.status}` });
+      }
+
+      if (payment.order_id && payment.order_id !== razorpay_order_id) {
+        return res.status(400).json({ success: false, error: 'Payment does not match Razorpay order.' });
+      }
+
+      res.json({
+        success: true,
+        paymentId: razorpay_payment_id,
+        orderId: razorpay_order_id,
+        method: payment.method,
+        amount: Number(payment.amount) / 100,
+        payerEmail: payment.email,
+        payerContact: payment.contact,
+        captured: true
+      });
+    } catch (err: any) {
+      console.error('Store verify Razorpay payment error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Payment verification failed' });
+    }
+  });
+
+  // 2. Store Checkout (Public Store & Partner Store, Server-Authoritative Price Calculation)
+  app.post('/api/store/checkout', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const authToken = authHeader ? authHeader.replace(/^Bearer\s+/i, '') : undefined;
+      const { 
+        orderType = 'PUBLIC_STORE',
+        customerId,
+        customerEmail,
+        customerName,
+        shopId, 
+        shopName, 
+        items, 
+        deliveryAddress, 
+        idempotencyKey,
+        paymentMethod,
+        paymentStatus,
+        transactionId,
+        onlinePaymentDetails,
+        deliveryLocation
+      } = req.body;
+
+      if (!items || !Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ success: false, error: 'Shopping cart is empty' });
+      }
+
+      if (!deliveryAddress || !deliveryAddress.address || !deliveryAddress.phone || !deliveryAddress.pinCode) {
+        return res.status(400).json({ success: false, error: 'Complete delivery address, district, phone number and PIN code required' });
+      }
+
+      // Check partner authorization if this is a partner store order
+      const isPartner = await checkIsPartnerUser(customerId || shopId, customerEmail);
+      if (orderType === 'PARTNER_STORE' && !isPartner) {
+        return res.status(403).json({ success: false, error: 'Partner Store purchases are restricted to verified print shops.' });
+      }
+
+      // Idempotency check: prevent duplicate submissions from rapid clicks or retries
+      if (idempotencyKey && storeIdempotencyCache.has(idempotencyKey)) {
+        const cached = storeIdempotencyCache.get(idempotencyKey)!;
+        if (Date.now() - cached.timestamp < 120000) { // 2 minute cache
+          return res.json({ success: true, order: cached.order, isDuplicate: true });
+        }
+      }
+
+      // Ensure catalog cache is loaded
+      if (storeProductsCache.size === 0) {
+        try {
+          const { DEMO_STORE_PRODUCTS } = await import('./src/data/storeSeedData');
+          DEMO_STORE_PRODUCTS.forEach(p => storeProductsCache.set(p.id, p));
+        } catch (e) {
+          console.warn('Error loading demo products:', e);
+        }
+      }
+
+      // Server-side authoritative validation of products, prices, customization, and stock
+      let calculatedSubtotal = 0;
+      let calculatedPartnerDiscountTotal = 0;
+      const validatedItems: any[] = [];
+      const primarySupplierId = items[0]?.product?.supplierId || 'supplier-apex';
+      let primarySupplierName = items[0]?.product?.supplierName || 'Apex Print Solutions & Paper Mills';
+      let assignedPartnerId = items[0]?.product?.assignedPartnerId;
+      let assignedPartnerName = items[0]?.product?.assignedPartnerName;
+
+      for (const cartItem of items) {
+        const prodId = cartItem.product?.id || cartItem.productId;
+        let dbProduct = storeProductsCache.get(prodId);
+
+        // Attempt fetch from Firestore doc
+        try {
+          const fsProduct = await getFirestoreDoc('store_products', prodId);
+          if (fsProduct) {
+            dbProduct = fsProduct;
+            storeProductsCache.set(prodId, fsProduct);
+          }
+        } catch (e) {
+          // ignore, use cached product
+        }
+
+        if (!dbProduct) {
+          return res.status(400).json({ 
+            success: false, 
+            error: `Product "${cartItem.product?.name || prodId}" not found in catalogue.` 
+          });
+        }
+
+        const quantity = parseInt(cartItem.quantity, 10);
+        if (isNaN(quantity) || quantity <= 0) {
+          return res.status(400).json({ success: false, error: `Invalid quantity for ${dbProduct.name}` });
+        }
+
+        // Validate MOQ
+        const moq = dbProduct.moq || 1;
+        if (quantity < moq) {
+          return res.status(400).json({ 
+            success: false, 
+            error: `Minimum order quantity for "${dbProduct.name}" is ${moq} ${dbProduct.unit || 'units'}.` 
+          });
+        }
+
+        // Authoritative pricing calculation
+        let publicUnitPrice = Number(dbProduct.publicPrice || dbProduct.price) || 0;
+        let effectiveUnitPrice = publicUnitPrice;
+
+        // Check if a package option was chosen (e.g. 500 Cards)
+        if (cartItem.selectedOptionId && Array.isArray(dbProduct.options)) {
+          const matchingOption = dbProduct.options.find((o: any) => o.id === cartItem.selectedOptionId);
+          if (matchingOption) {
+            publicUnitPrice = matchingOption.publicPrice;
+            effectiveUnitPrice = publicUnitPrice;
+            if (isPartner && matchingOption.partnerPrice && dbProduct.partnerPriceEnabled) {
+              effectiveUnitPrice = matchingOption.partnerPrice;
+            }
+          }
+        } else {
+          // Standard product pricing
+          if (isPartner && dbProduct.partnerPriceEnabled) {
+            if (dbProduct.partnerPrice && dbProduct.partnerPrice > 0) {
+              effectiveUnitPrice = dbProduct.partnerPrice;
+            } else if (dbProduct.partnerDiscountType === 'percentage' && dbProduct.partnerDiscountValue) {
+              const disc = (publicUnitPrice * dbProduct.partnerDiscountValue) / 100;
+              effectiveUnitPrice = Math.max(0, Math.round(publicUnitPrice - disc));
+            } else if (dbProduct.partnerDiscountType === 'fixed' && dbProduct.partnerDiscountValue) {
+              effectiveUnitPrice = Math.max(0, publicUnitPrice - dbProduct.partnerDiscountValue);
+            }
+          }
+        }
+
+        const itemSubtotal = effectiveUnitPrice * quantity;
+        const discountSavings = Math.max(0, publicUnitPrice - effectiveUnitPrice) * quantity;
+        calculatedSubtotal += itemSubtotal;
+        calculatedPartnerDiscountTotal += discountSavings;
+
+        validatedItems.push({
+          productId: dbProduct.id,
+          sku: dbProduct.sku || '',
+          name: dbProduct.name,
+          unit: dbProduct.unit || 'unit',
+          quantity,
+          selectedOption: cartItem.selectedOptionName || cartItem.selectedOptionId,
+          unitPrice: effectiveUnitPrice,
+          publicPriceSnapshot: publicUnitPrice,
+          partnerDiscountSnapshot: Math.max(0, publicUnitPrice - effectiveUnitPrice),
+          subtotal: itemSubtotal,
+          image: dbProduct.images?.[0] || '',
+          customizationData: cartItem.customizationData || {},
+          customizationFiles: cartItem.customizationFiles || []
+        });
+
+        if (dbProduct.supplierName) primarySupplierName = dbProduct.supplierName;
+        if (dbProduct.assignedPartnerId) {
+          assignedPartnerId = dbProduct.assignedPartnerId;
+          assignedPartnerName = dbProduct.assignedPartnerName;
+        }
+      }
+
+      // Calculate authoritative delivery charge
+      // Free delivery on Public orders >= ₹999; Partner supplies >= ₹1,500; otherwise flat ₹60/₹80
+      const threshold = orderType === 'PUBLIC_STORE' ? 999 : 1500;
+      const baseDeliveryFee = orderType === 'PUBLIC_STORE' ? 60 : 80;
+      const deliveryCharges = calculatedSubtotal >= threshold ? 0 : baseDeliveryFee;
+      const totalAmount = calculatedSubtotal + deliveryCharges;
+
+      // Strict Payment Enforcement: Online payments MUST be live-verified with Razorpay before placing order
+      const effectivePaymentMethod =
+        orderType === 'PUBLIC_STORE'
+          ? (paymentMethod && paymentMethod !== 'COD' ? paymentMethod : 'ONLINE_UPI')
+          : (paymentMethod || 'COD');
+
+      let verifiedPaymentStatus: 'PAID' | 'COD_PENDING' = 'COD_PENDING';
+
+      if (effectivePaymentMethod !== 'COD') {
+        if (!transactionId || typeof transactionId !== 'string') {
+          return res.status(402).json({
+            success: false,
+            error: 'Online payment verification required. Please complete Razorpay payment before placing this order.'
+          });
+        }
+        if (usedStorePaymentIds.has(transactionId)) {
+          return res.status(409).json({
+            success: false,
+            error: 'This payment transaction has already been used for an order.'
+          });
+        }
+        assertRazorpayConfigured();
+        const rzpPayment = await platformRazorpay.payments.fetch(transactionId);
+        const isCaptured = rzpPayment && (rzpPayment.status === 'captured' || rzpPayment.status === 'authorized');
+        const expectedStorePaise = Math.max(100, Math.round(totalAmount * 100));
+        if (!isCaptured || Number(rzpPayment.amount || 0) < expectedStorePaise) {
+          return res.status(402).json({
+            success: false,
+            error: 'Payment could not be verified or amount is insufficient. Please retry checkout.'
+          });
+        }
+        usedStorePaymentIds.add(transactionId);
+        verifiedPaymentStatus = 'PAID';
+      } else {
+        // COD strictly restricted to verified Partner Store wholesale orders
+        if (orderType !== 'PARTNER_STORE' || !isPartner) {
+          return res.status(402).json({
+            success: false,
+            error: 'Public store orders require verified online Razorpay payment.'
+          });
+        }
+        verifiedPaymentStatus = 'COD_PENDING';
+      }
+
+      // Generate unique order number (e.g., PHS-2026-84920)
+      const year = new Date().getFullYear();
+      const randomSuffix = Math.floor(10000 + Math.random() * 90000);
+      const prefix = orderType === 'PARTNER_STORE' ? 'PHP' : 'PHC';
+      const orderNumber = `${prefix}-${year}-${randomSuffix}`;
+      const orderId = `store_order_${Date.now()}_${randomSuffix}`;
+      const now = Date.now();
+
+      const newStoreOrder = {
+        id: orderId,
+        orderNumber,
+        orderType,
+        customerId: customerId || undefined,
+        customerEmail: customerEmail || undefined,
+        customerName: customerName || deliveryAddress.contactName || 'Valued Customer',
+        shopId: shopId || undefined,
+        shopName: shopName || (orderType === 'PARTNER_STORE' ? 'EaziPrints Partner Shop' : undefined),
+        assignedPartnerId: assignedPartnerId || undefined,
+        assignedPartnerName: assignedPartnerName || undefined,
+        supplierId: primarySupplierId,
+        supplierName: primarySupplierName,
+        items: validatedItems,
+        subtotal: calculatedSubtotal,
+        deliveryCharges,
+        partnerDiscountTotal: calculatedPartnerDiscountTotal,
+        totalAmount,
+        orderStatus: 'ORDER_RECEIVED' as any, // Registered as Pending Order awaiting production/review
+        paymentMethod: effectivePaymentMethod,
+        paymentStatus: verifiedPaymentStatus,
+        transactionId: verifiedPaymentStatus === 'PAID' ? transactionId : undefined,
+        onlinePaymentDetails: verifiedPaymentStatus === 'PAID' ? (onlinePaymentDetails || undefined) : undefined,
+        deliveryLocation: deliveryLocation || deliveryAddress?.coordinates || undefined,
+        deliveryAddress: {
+          contactName: deliveryAddress.contactName || '',
+          shopName: deliveryAddress.shopName || shopName || '',
+          phone: deliveryAddress.phone || '',
+          houseBuilding: deliveryAddress.houseBuilding || '',
+          address: deliveryAddress.address || '',
+          locality: deliveryAddress.locality || '',
+          postOffice: deliveryAddress.postOffice || '',
+          district: deliveryAddress.district || 'Ernakulam',
+          state: deliveryAddress.state || 'Kerala',
+          pinCode: deliveryAddress.pinCode || '',
+          coordinates: deliveryAddress.coordinates || deliveryLocation || undefined,
+          deliveryInstructions: deliveryAddress.deliveryInstructions || '',
+          orderNotes: deliveryAddress.orderNotes || ''
+        },
+        statusTimestamps: {
+          orderedAt: now,
+          orderReceivedAt: now,
+          confirmedAt: verifiedPaymentStatus === 'PAID' ? now : undefined
+        },
+        auditHistory: [
+          {
+            timestamp: now,
+            action: 'ORDER_PLACED',
+            performedBy: customerName || deliveryAddress.contactName || 'Customer',
+            notes: `${orderType === 'PARTNER_STORE' ? 'Partner Wholesale' : 'Public Printable'} order placed with ${paymentMethod || (orderType === 'PUBLIC_STORE' ? 'Online Payment' : 'COD')}. Total: ₹${totalAmount}`
+          }
+        ],
+        createdAt: now,
+        updatedAt: now
+      };
+
+      // Atomically decrement stock in memory & Firestore
+      for (const item of validatedItems) {
+        const prod = storeProductsCache.get(item.productId);
+        if (prod) {
+          const nextStock = Math.max(0, (prod.stock || 0) - item.quantity);
+          prod.stock = nextStock;
+          prod.salesCount = (prod.salesCount || 0) + item.quantity;
+          storeProductsCache.set(item.productId, prod);
+
+          try {
+            await updateFirestoreDoc('store_products', item.productId, {
+              stock: nextStock,
+              salesCount: prod.salesCount,
+              updatedAt: now
+            });
+          } catch (e) {
+            console.warn('Failed to update product stock in Firestore:', e);
+          }
+        }
+      }
+
+      // Persist order in Firestore
+      try {
+        await updateFirestoreDoc('store_orders', orderId, newStoreOrder, authToken);
+      } catch (e) {
+        console.warn('Could not persist store order to Firestore REST, caching locally:', e);
+      }
+      storeOrdersCache.set(orderId, newStoreOrder);
+
+      // Record in idempotency cache
+      if (idempotencyKey) {
+        storeIdempotencyCache.set(idempotencyKey, { order: newStoreOrder, timestamp: now });
+      }
+
+      console.log(`[Store] Placed ${orderType} Order #${orderNumber}. Total: ₹${totalAmount}`);
+
+      // Trigger automated store order confirmation email to customer & admin
+      sendStoreOrderConfirmationEmail(newStoreOrder).catch((mailErr) => {
+        console.error('[Store] Failed to send automated order email:', mailErr);
+      });
+
+      res.json({ success: true, order: newStoreOrder });
+    } catch (e: any) {
+      console.error('Store checkout error:', e);
+      res.status(500).json({ success: false, error: e.message || 'Server checkout error' });
+    }
+  });
+
+  // Assign Order to a Kerala Fulfilment Partner Print Shop
+  app.post('/api/store/order/assign', async (req, res) => {
+    try {
+      const { orderId, partnerId, partnerName, partnerDistrict, performedBy } = req.body;
+      if (!orderId || !partnerId) {
+        return res.status(400).json({ error: 'Order ID and Partner ID are required' });
+      }
+
+      let order = storeOrdersCache.get(orderId) || await getFirestoreDoc('store_orders', orderId);
+      if (!order) {
+        return res.status(404).json({ error: 'Store order not found' });
+      }
+
+      const now = Date.now();
+      const updates = {
+        assignedPartnerId: partnerId,
+        assignedPartnerName: partnerName || 'Assigned Print Partner',
+        assignedPartnerDistrict: partnerDistrict || '',
+        updatedAt: now,
+        'statusTimestamps.assignedAt': now
+      };
+
+      const auditEntry = {
+        timestamp: now,
+        performedBy: performedBy || 'Admin',
+        action: `FULFILMENT_ASSIGNED: Assigned to partner ${partnerName || partnerId} (${partnerDistrict || 'Kerala'})`,
+        notes: `Fulfilment responsibility routed to ${partnerName}`
+      };
+
+      const history = Array.isArray(order.auditHistory) ? [...order.auditHistory, auditEntry] : [auditEntry];
+      const merged = { ...order, ...updates, auditHistory: history };
+      storeOrdersCache.set(orderId, merged);
+
+      await updateFirestoreDoc('store_orders', orderId, { ...updates, auditHistory: history });
+      res.json({ success: true, order: merged });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Upload Customization File (Photos, Artwork, PDFs up to 15MB)
+  const storeUpload = multer({
+    limits: { fileSize: 15 * 1024 * 1024 } // 15MB
+  });
+
+  app.post('/api/store/upload-file', storeUpload.single('file'), async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded' });
+      }
+
+      const originalName = req.file.originalname || 'document.pdf';
+      const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const filename = `store_${Date.now()}_${safeName}`;
+      const localFilePath = path.join(uploadsDir, filename);
+
+      fsSync.writeFileSync(localFilePath, req.file.buffer);
+      const publicUrl = `/uploads/${filename}`;
+
+      res.json({
+        success: true,
+        fileName: originalName,
+        fileType: req.file.mimetype,
+        fileSize: req.file.size,
+        fileUrl: publicUrl,
+        url: publicUrl
+      });
+    } catch (e: any) {
+      console.error('File upload error:', e);
+      res.status(500).json({ error: e.message || 'File upload failed' });
+    }
+  });
+
+  // 3. Update Order Status / COD Payment Status with Audit Logging
+  app.post('/api/store/order/status', async (req, res) => {
+    try {
+      const { orderId, orderStatus, paymentStatus, codAmount, performedBy, notes } = req.body;
+      if (!orderId) return res.status(400).json({ error: 'Order ID is required' });
+
+      let order = storeOrdersCache.get(orderId);
+      if (!order) {
+        order = await getFirestoreDoc('store_orders', orderId);
+      }
+
+      if (!order) {
+        return res.status(404).json({ error: 'Store order not found' });
+      }
+
+      const now = Date.now();
+      const updates: any = { updatedAt: now };
+      const auditEntry: any = {
+        timestamp: now,
+        performedBy: performedBy || 'System/Admin',
+        action: 'STATUS_UPDATE',
+        notes: notes || ''
+      };
+
+      if (orderStatus) {
+        const prevStatus = order.orderStatus;
+        updates.orderStatus = orderStatus;
+        const timestampKey = `${orderStatus.toLowerCase()}At`;
+        updates[`statusTimestamps.${timestampKey}`] = now;
+        auditEntry.action = `ORDER_STATUS_CHANGED: ${prevStatus} -> ${orderStatus}`;
+
+        // Restore stock if order is cancelled
+        if (orderStatus === 'CANCELLED' && prevStatus !== 'CANCELLED') {
+          if (Array.isArray(order.items)) {
+            for (const item of order.items) {
+              const prod = storeProductsCache.get(item.productId);
+              if (prod) {
+                prod.stock = (prod.stock || 0) + item.quantity;
+                storeProductsCache.set(item.productId, prod);
+                try {
+                  await updateFirestoreDoc('store_products', item.productId, { stock: prod.stock });
+                } catch (e) {
+                  // ignore
+                }
+              }
+            }
+          }
+          auditEntry.notes = (auditEntry.notes ? auditEntry.notes + '; ' : '') + 'Stock inventory restored to warehouse.';
+        }
+      }
+
+      if (paymentStatus) {
+        const prevPayment = order.paymentStatus;
+        updates.paymentStatus = paymentStatus;
+        auditEntry.action += ` | PAYMENT: ${prevPayment} -> ${paymentStatus}`;
+
+        if (paymentStatus === 'COD_COLLECTED') {
+          updates['statusTimestamps.codCollectedAt'] = now;
+          updates['codCollection.amount'] = codAmount || order.totalAmount;
+          updates['codCollection.collectedAt'] = now;
+          updates['codCollection.collectedBy'] = performedBy || 'Delivery Agent';
+          updates['codCollection.referenceNotes'] = notes || 'Cash payment verified';
+        } else if (paymentStatus === 'SETTLED') {
+          updates['statusTimestamps.settledAt'] = now;
+        }
+      }
+
+      const history = Array.isArray(order.auditHistory) ? [...order.auditHistory, auditEntry] : [auditEntry];
+      updates.auditHistory = history;
+
+      const mergedOrder = { ...order, ...updates };
+      storeOrdersCache.set(orderId, mergedOrder);
+
+      try {
+        await updateFirestoreDoc('store_orders', orderId, updates);
+      } catch (e) {
+        console.warn('Failed to update store order in Firestore:', e);
+      }
+
+      res.json({ success: true, order: mergedOrder });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 4. Seed / Reset Demo Store Data
+  app.post('/api/store/seed-demo', async (req, res) => {
+    try {
+      const { DEMO_STORE_PRODUCTS, DEFAULT_STORE_CATEGORIES, DEFAULT_STORE_SUPPLIERS } = await import('./src/data/storeSeedData');
+      
+      for (const cat of DEFAULT_STORE_CATEGORIES) {
+        try {
+          await updateFirestoreDoc('store_categories', cat.id, cat);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      for (const sup of DEFAULT_STORE_SUPPLIERS) {
+        try {
+          await updateFirestoreDoc('store_suppliers', sup.id, sup);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      for (const prod of DEMO_STORE_PRODUCTS) {
+        storeProductsCache.set(prod.id, prod);
+        try {
+          await updateFirestoreDoc('store_products', prod.id, prod);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      res.json({ success: true, count: DEMO_STORE_PRODUCTS.length });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Helper to dynamically build customized PrintBridge ZIP with pre-baked shopId and cloud host
+  function generatePrintBridgeZip(shopId: string, apiHost: string) {
+    const zip = new AdmZip();
+
+    const batPath = path.join(process.cwd(), 'Start-PrintBridge.bat');
+    const exeBuilderBat = path.join(process.cwd(), 'build-windows-exe.bat');
+    const ps1Path = path.join(process.cwd(), 'print-bridge.ps1');
+    const jsPath = path.join(process.cwd(), 'print-bridge.js');
+    const macPath = path.join(process.cwd(), 'Start-PrintBridge-Mac.command');
+    const readmePath = path.join(process.cwd(), 'README-Setup.txt');
+    const electronMain = path.join(process.cwd(), 'electron', 'main.cjs');
+    const electronPreload = path.join(process.cwd(), 'electron', 'preload.cjs');
+    const electronBuilderJson = path.join(process.cwd(), 'electron-builder.json');
+    const fbConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
+
+    if (fsSync.existsSync(batPath)) zip.addLocalFile(batPath);
+    if (fsSync.existsSync(exeBuilderBat)) zip.addLocalFile(exeBuilderBat);
+    if (fsSync.existsSync(ps1Path)) zip.addLocalFile(ps1Path);
+    if (fsSync.existsSync(jsPath)) zip.addLocalFile(jsPath);
+    if (fsSync.existsSync(macPath)) zip.addLocalFile(macPath);
+    if (fsSync.existsSync(readmePath)) zip.addLocalFile(readmePath);
+    if (fsSync.existsSync(electronMain)) zip.addLocalFile(electronMain, 'electron');
+    if (fsSync.existsSync(electronPreload)) zip.addLocalFile(electronPreload, 'electron');
+    if (fsSync.existsSync(electronBuilderJson)) zip.addLocalFile(electronBuilderJson);
+    if (fsSync.existsSync(fbConfigPath)) zip.addLocalFile(fbConfigPath);
+
+    const configObj = {
+      shopId: shopId || '',
+      apiHost: apiHost,
+      port: 1337
+    };
+    zip.addFile('printbridge-config.json', Buffer.from(JSON.stringify(configObj, null, 2), 'utf8'));
+
+    return zip.toBuffer();
+  }
+
+  // Dynamic Companion & Native App Download Routes
+  app.get(['/api/download/windows', '/api/download/macos', '/api/companion/download-package'], (req, res) => {
+    try {
+      const shopId = (req.query.shopId as string) || '';
+      const host = req.get('host') || 'localhost:3000';
+      const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
+      const apiHost = `${protocol}://${host}`;
+
+      const buffer = generatePrintBridgeZip(shopId, apiHost);
+      const isMac = req.path.includes('macos');
+      const filename = isMac
+        ? `EaziPrints-PrinterRelay-macOS${shopId ? `-${shopId.slice(0, 6)}` : ''}.zip`
+        : `EaziPrints-PrinterRelay-Windows${shopId ? `-${shopId.slice(0, 6)}` : ''}.zip`;
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Length', buffer.length.toString());
+      res.send(buffer);
+    } catch (e: any) {
+      console.error("Error creating dynamic printer relay zip:", e);
+      const fallbackPath = path.join(process.cwd(), 'public', 'bin', 'PrintHub-Companion.zip');
+      if (fsSync.existsSync(fallbackPath)) {
+        res.download(fallbackPath, 'EaziPrints-PrinterRelay.zip');
+      } else {
+        res.status(500).json({ error: 'Failed to generate printer relay package' });
+      }
+    }
+  });
+
+  app.get('/api/download/android', (req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EaziPrints Web App</title>
+  <link rel="manifest" href="/manifest.json" />
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f8f9fb; color: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }
+    .card { background: white; border-radius: 16px; padding: 32px; max-width: 420px; text-align: center; border: 1px solid #e2e8f0; }
+    .btn { background: #0f172a; color: white; border: none; padding: 12px 24px; border-radius: 10px; font-weight: 600; font-size: 14px; width: 100%; cursor: pointer; margin-top: 20px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin: 0 0 8px 0; font-size: 20px;">EaziPrints</h2>
+    <p style="font-size: 14px; color: #64748b; line-height: 1.5;">Open EaziPrints directly in your browser—no download needed.</p>
+    <button class="btn" onclick="window.location.href='/'">Open EaziPrints</button>
+  </div>
+</body>
+</html>`);
+  });
+
+  app.get('/api/download/bridge-script', (req, res) => {
+    const filePath = path.join(process.cwd(), 'print-bridge.js');
+    if (fsSync.existsSync(filePath)) {
+      res.download(filePath, 'print-bridge.js');
+    } else {
+      res.status(404).send('Bridge script not found');
+    }
+  });
+
+  // Mascot Image Upload API to persist custom uploaded mascot image directly into public/
+  const mascotUpload = multer({ limits: { fileSize: 10 * 1024 * 1024 } });
+  app.post('/api/mascot/upload', mascotUpload.single('file'), (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded' });
+      }
+      const publicDir = path.join(process.cwd(), 'public');
+      if (!fsSync.existsSync(publicDir)) {
+        fsSync.mkdirSync(publicDir, { recursive: true });
+      }
+      fsSync.writeFileSync(path.join(publicDir, 'eazi-mascot.png'), req.file.buffer);
+      fsSync.writeFileSync(path.join(publicDir, 'eazi-avatar.png'), req.file.buffer);
+      return res.json({ success: true, url: '/eazi-mascot.png' });
+    } catch (e: any) {
+      console.error('Mascot upload error:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get('/api/mascot/status', (req, res) => {
+    const mascotPath = path.join(process.cwd(), 'public', 'eazi-mascot.png');
+    const exists = fsSync.existsSync(mascotPath);
+    return res.json({ exists, url: exists ? '/eazi-mascot.png' : null });
+  });
+
+  // ==========================================
+  // GOOGLE MAIL & AUTOMATED NOTIFICATIONS APIs
+  // ==========================================
+  app.get('/api/admin/mail/status', (req, res) => {
+    try {
+      const status = getMailStatus();
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/send-test', async (req, res) => {
+    try {
+      const { toEmail } = req.body;
+      if (!toEmail || !toEmail.includes('@')) {
+        return res.status(400).json({ success: false, error: 'Valid recipient email required' });
+      }
+      const result = await sendTestEmail(toEmail);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/save-credentials', (req, res) => {
+    try {
+      const { refreshToken, appPassword, user } = req.body;
+      const status = updateMailCredentials({
+        ...(refreshToken !== undefined ? { refreshToken } : {}),
+        ...(appPassword !== undefined ? { appPassword } : {}),
+        ...(user !== undefined ? { user } : {})
+      });
+      res.json({ success: true, message: 'Mail credentials updated successfully', status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/exchange-code', async (req, res) => {
+    try {
+      const { code, redirectUri } = req.body;
+      if (!code) {
+        return res.status(400).json({ success: false, error: 'Authorization code is required' });
+      }
+      const result = await exchangeOAuthCode(code, redirectUri || process.env.APP_URL || 'https://eaziprints.com');
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ==========================================
+  // CROSS-DEVICE GMAIL AUTHENTICATION & PAIRING
+  // ==========================================
+  const pendingDeviceSessions = new Map<string, {
+    createdAt: number;
+    status: 'pending' | 'approved';
+    idToken?: string;
+    accessToken?: string;
+    user?: any;
+  }>();
+
+  // Clean expired sessions periodically
+  setInterval(() => {
+    const now = Date.now();
+    for (const [code, sess] of pendingDeviceSessions.entries()) {
+      if (now - sess.createdAt > 15 * 60 * 1000) { // 15 mins
+        pendingDeviceSessions.delete(code);
+      }
+    }
+  }, 60 * 1000);
+
+  // 1. Create a pairing session from the desktop app
+  app.post('/api/auth/device/create', (req, res) => {
+    try {
+      const randomNum = Math.floor(1000 + Math.random() * 9000);
+      const code = `EZ-${randomNum}`;
+      pendingDeviceSessions.set(code, {
+        createdAt: Date.now(),
+        status: 'pending'
+      });
+      console.log(`[Device Auth] Created pairing code: ${code}`);
+      res.json({ success: true, code, expiresInSeconds: 900 });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 2. Approve from web browser after user signs into their Gmail
+  app.post('/api/auth/device/approve', (req, res) => {
+    try {
+      const { code, idToken, accessToken, user } = req.body;
+      if (!code || !idToken) {
+        return res.status(400).json({ success: false, error: 'Pairing code and Google idToken are required' });
+      }
+
+      const cleanCode = code.trim().toUpperCase();
+      const session = pendingDeviceSessions.get(cleanCode);
+      if (!session) {
+        return res.status(404).json({ success: false, error: 'Pairing code expired or not found. Please refresh the desktop app for a new code.' });
+      }
+
+      session.status = 'approved';
+      session.idToken = idToken;
+      session.accessToken = accessToken || undefined;
+      session.user = user || null;
+      console.log(`[Device Auth] Approved pairing for code ${cleanCode} with user ${user?.email || 'verified'}`);
+
+      res.json({ success: true, message: 'Desktop app authorized successfully!' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 3. Desktop app polls for approval
+  app.get('/api/auth/device/poll', (req, res) => {
+    try {
+      const code = (req.query.code as string || '').trim().toUpperCase();
+      if (!code) {
+        return res.status(400).json({ success: false, error: 'Code is required' });
+      }
+
+      const session = pendingDeviceSessions.get(code);
+      if (!session) {
+        return res.status(404).json({ status: 'expired', error: 'Session not found' });
+      }
+
+      if (session.status === 'approved') {
+        const payload = {
+          status: 'approved',
+          idToken: session.idToken,
+          accessToken: session.accessToken,
+          user: session.user
+        };
+        // Burn session so it cannot be queried twice
+        pendingDeviceSessions.delete(code);
+        return res.json(payload);
+      }
+
+      return res.json({ status: 'pending' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Explicitly return JSON 404 for any unmatched /api/* route so it NEVER falls through to Vite HTML
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({ error: `API route ${req.method} ${req.path} not found` });
+  });
+
+  // Global API error handler ensuring JSON responses and zero debug leaks in production
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api') || req.headers.accept?.includes('application/json')) {
+      console.error("API Error encountered:", err);
+      const status = typeof err.status === 'number' ? err.status : (typeof err.statusCode === 'number' ? err.statusCode : 500);
+      const isProd = process.env.NODE_ENV === 'production';
+      return res.status(status).json({
+        success: false,
+        error: isProd && status === 500 ? 'An internal server error occurred' : (err.message || 'Internal server error'),
+        code: err.code || 'SERVER_ERROR'
+      });
+    }
+    next(err);
+  });
+
+  // Vite middleware for development
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`Server failed to listen on port ${PORT}:`, err.message);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

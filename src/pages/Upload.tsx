@@ -1,0 +1,889 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+import { PrintSettings, Shop } from '../types';
+import {
+  UploadCloud,
+  File as FileIcon,
+  ChevronRight,
+  X,
+  Loader2,
+  Shield,
+  Plus,
+  Minus,
+  AlertCircle,
+  LayoutGrid,
+} from 'lucide-react';
+import { getPdfPageCount, parsePageRange } from '../utils';
+import { IDCardPrintWorkflow } from '../components/IDCardPrintWorkflow';
+import { CollagePrintWorkflow } from '../components/CollagePrintWorkflow';
+import {
+  TESTING_SKIP_PAYMENT,
+  getTestDemoRemainingMs,
+  formatDemoCountdown,
+} from '../utils/printDispatch';
+import { applyPlatformPriceDistribution } from '../utils/pricingAdjustment';
+import {
+  PdfSheetPreview,
+  FilePreviewModal,
+  FilePreviewSource,
+  isPdfFile,
+} from '../components/FilePreviewModal';
+
+export type UploadFile = {
+  id: string;
+  file: File;
+  pagesCount: number;
+  settings: PrintSettings;
+  previewUrl?: string;
+  isIdCard?: boolean;
+  isCollage?: boolean;
+};
+
+export function Upload() {
+  const { shopId } = useParams();
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  const [shop, setShop] = useState<Shop | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [processingFiles, setProcessingFiles] = useState(false);
+  const [activeTab, setActiveTab] = useState<'upload' | 'idcard' | 'collage'>('upload');
+  const [copiesInputs, setCopiesInputs] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!shop?.testDemoUntil || shop.testDemoUntil <= Date.now()) return;
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [shop?.testDemoUntil]);
+
+  const demoRemainingMs = getTestDemoRemainingMs(shop, nowTick);
+  const isFreeDemoActive = TESTING_SKIP_PAYMENT || demoRemainingMs > 0;
+
+  const [uploadFiles, setUploadFiles] = useState<UploadFile[]>(() => {
+    if (location.state && location.state.uploadFiles) {
+      return location.state.uploadFiles.map((f: any) => {
+        let previewUrl: string | undefined = f.previewUrl;
+        if (!previewUrl && f.file && f.file.type.startsWith('image/')) {
+          previewUrl = URL.createObjectURL(f.file);
+        }
+        return {
+          id: Math.random().toString(36).substring(7),
+          file: f.file,
+          pagesCount: f.pagesCount,
+          settings: {
+            fitToPage: true,
+            scaleOption: 'fit',
+            ...f.settings,
+          },
+          previewUrl,
+          isIdCard: f.isIdCard || f.settings?.isIdCard || false,
+          isCollage: f.isCollage || f.settings?.isCollage || false,
+        };
+      });
+    }
+    return [];
+  });
+
+  const defaultSettings: PrintSettings = {
+    color: 'Black & White',
+    paperSize: 'A4',
+    paperType: 'Plain',
+    orientation: 'Portrait',
+    sides: 'Single',
+    copies: 1,
+    pages: 'All',
+    fitToPage: true,
+    scaleOption: 'fit',
+  };
+
+  const filesRef = useRef<UploadFile[]>([]);
+  useEffect(() => {
+    filesRef.current = uploadFiles;
+  }, [uploadFiles]);
+
+  useEffect(() => {
+    return () => {
+      filesRef.current.forEach((f) => {
+        if (f.previewUrl && !f.previewUrl.startsWith('data:')) {
+          URL.revokeObjectURL(f.previewUrl);
+        }
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    async function loadShop() {
+      if (!shopId) return;
+      if (shopId === 'demo-local-shop') {
+        setShop({
+          id: 'demo-local-shop',
+          name: 'Demo Print Shop',
+          address: '123 Main Street',
+          ownerId: 'demo',
+          rating: 4.8,
+          isOpen: true,
+          pricing: {
+            bwBase: 2,
+            bwDoubleSide: 3,
+            colorBase: 10,
+            colorDoubleSide: 15,
+          },
+        });
+        setLoading(false);
+        return;
+      }
+      try {
+        const docSnap = await getDoc(doc(db, 'shops', shopId));
+        if (docSnap.exists()) {
+          setShop({ id: docSnap.id, ...docSnap.data() } as Shop);
+        } else {
+          setError('Shop not found.');
+        }
+      } catch {
+        setError('Could not load shop details.');
+      } finally {
+        setLoading(false);
+      }
+    }
+    loadShop();
+  }, [shopId]);
+
+  const handleFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setError(null);
+    if (!e.target.files) return;
+
+    const selectedFiles = Array.from(e.target.files) as File[];
+    const validFiles: File[] = [];
+    const MAX_SIZE = 30 * 1024 * 1024;
+    const allowedTypes = [
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'image/jpeg',
+      'image/png',
+      'image/webp',
+    ];
+
+    const allowedExts = ['.pdf', '.doc', '.docx', '.jpg', '.jpeg', '.png', '.webp'];
+
+    for (const file of selectedFiles) {
+      const lowerName = file.name.toLowerCase();
+      const hasAllowedExt = allowedExts.some((ext) => lowerName.endsWith(ext));
+      if (!allowedTypes.includes(file.type) && !hasAllowedExt) {
+        setError(`Unsupported file: ${file.name}`);
+        continue;
+      }
+      if (file.size > MAX_SIZE) {
+        setError(`${file.name} is over 30 MB.`);
+        continue;
+      }
+      if (file.size === 0) {
+        setError(`${file.name} is empty.`);
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (validFiles.length === 0) {
+      e.target.value = '';
+      return;
+    }
+
+    setProcessingFiles(true);
+    const newUploads: UploadFile[] = [];
+    for (const file of validFiles) {
+      const pagesCount = await getPdfPageCount(file);
+      let previewUrl: string | undefined;
+      if (file.type.startsWith('image/')) {
+        previewUrl = URL.createObjectURL(file);
+      }
+      newUploads.push({
+        id: Math.random().toString(36).substring(7),
+        file,
+        pagesCount,
+        settings: { ...defaultSettings },
+        previewUrl,
+      });
+    }
+    setUploadFiles((prev) => [...prev, ...newUploads]);
+    setProcessingFiles(false);
+    e.target.value = '';
+  };
+
+  const removeFile = (id: string) => {
+    setUploadFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl && !target.previewUrl.startsWith('data:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((f) => f.id !== id);
+    });
+    setCopiesInputs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const updateFileSettings = (id: string, updates: Partial<PrintSettings>) => {
+    setUploadFiles((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, settings: { ...f.settings, ...updates } } : f))
+    );
+  };
+
+  const getCopiesDisplay = (fileId: string, currentCopies: number): string =>
+    copiesInputs[fileId] !== undefined ? copiesInputs[fileId] : String(currentCopies || 1);
+
+  const handleCopiesChange = (fileId: string, text: string) => {
+    const clean = text.replace(/[^0-9]/g, '');
+    setCopiesInputs((prev) => ({ ...prev, [fileId]: clean }));
+    if (clean !== '') {
+      const val = parseInt(clean, 10);
+      if (!isNaN(val) && val >= 1) updateFileSettings(fileId, { copies: val });
+    }
+  };
+
+  const handleCopiesBlur = (fileId: string, fallback = 1) => {
+    const raw = copiesInputs[fileId];
+    if (raw === undefined) return;
+    const parsed = parseInt(raw, 10);
+    const finalVal = isNaN(parsed) || parsed < 1 ? fallback : parsed;
+    setCopiesInputs((prev) => ({ ...prev, [fileId]: String(finalVal) }));
+    updateFileSettings(fileId, { copies: finalVal });
+  };
+
+  const stepCopies = (fileId: string, currentCopies: number, delta: number) => {
+    const next = Math.max(1, currentCopies + delta);
+    setCopiesInputs((prev) => ({ ...prev, [fileId]: String(next) }));
+    updateFileSettings(fileId, { copies: next });
+  };
+
+  const getOddPages = (total: number) => {
+    const odds: number[] = [];
+    for (let i = 1; i <= Math.min(total, 50); i += 2) odds.push(i);
+    return odds.join(', ');
+  };
+
+  const getEvenPages = (total: number) => {
+    const evens: number[] = [];
+    for (let i = 2; i <= Math.min(total, 50); i += 2) evens.push(i);
+    return evens.length > 0 ? evens.join(', ') : '2';
+  };
+
+  const handleIDCardComplete = (
+    file: File,
+    previewUrl: string,
+    settings: Partial<PrintSettings>
+  ) => {
+    setUploadFiles((prev) => [
+      ...prev,
+      {
+        id: Math.random().toString(36).substring(7),
+        file,
+        pagesCount: 1,
+        settings: {
+          ...defaultSettings,
+          color: 'Color',
+          isIdCard: true,
+          ...settings,
+        },
+        previewUrl,
+        isIdCard: true,
+      },
+    ]);
+    setActiveTab('upload');
+  };
+
+  const handleCollageComplete = async (
+    file: File,
+    previewUrl: string,
+    settings: Partial<PrintSettings>
+  ) => {
+    let pagesCount = 1;
+    try {
+      pagesCount = await getPdfPageCount(file);
+    } catch {}
+    setUploadFiles((prev) => [
+      ...prev,
+      {
+        id: Math.random().toString(36).substring(7),
+        file,
+        pagesCount,
+        settings: {
+          ...defaultSettings,
+          color: 'Color',
+          paperType: 'Glossy',
+          isCollage: true,
+          ...settings,
+        },
+        previewUrl,
+        isCollage: true,
+      },
+    ]);
+    setActiveTab('upload');
+  };
+
+  const calculateFilePrice = (uf: UploadFile) => {
+    if (!shop) return 0;
+    const pricing = shop.pricing || {
+      bwBase: 2,
+      bwDoubleSide: 3,
+      colorBase: 10,
+      colorDoubleSide: 15,
+    };
+    const { settings, pagesCount } = uf;
+    let pagesToPrint = pagesCount;
+    if (settings.pages && settings.pages.toLowerCase() !== 'all') {
+      pagesToPrint = parsePageRange(settings.pages, pagesCount);
+    }
+
+    const isColor = settings.color === 'Color';
+    const isDouble = settings.sides === 'Double';
+
+    const totalMatchingPages = uploadFiles
+      .filter((f) => (f.settings.color === 'Color') === isColor)
+      .reduce((acc, f) => {
+        let p = f.pagesCount;
+        if (f.settings.pages && f.settings.pages.toLowerCase() !== 'all') {
+          p = parsePageRange(f.settings.pages, f.pagesCount);
+        }
+        return acc + p * f.settings.copies;
+      }, 0);
+
+    let sheetPrice = 0;
+    if (isColor) {
+      const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
+      const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
+      const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+      sheetPrice = isDouble ? pricing.colorDoubleSide || base * 1.5 : base;
+    } else {
+      const p1 = pricing.bwPage1 ?? pricing.bwBase ?? 5;
+      const p2 = pricing.bwPage2To15 ?? pricing.bwBase ?? 3;
+      const p16 = pricing.bwPage16Plus ?? pricing.bwBase ?? 2;
+      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+      sheetPrice = isDouble ? pricing.bwDoubleSide || base * 1.5 : base;
+    }
+
+    const sheets = isDouble ? Math.ceil(pagesToPrint / 2) : pagesToPrint;
+    return sheetPrice * sheets * settings.copies;
+  };
+
+  const rawFilePrices = uploadFiles.map((uf) => calculateFilePrice(uf));
+  const priceDistribution = applyPlatformPriceDistribution(rawFilePrices);
+
+  const handleContinue = () => {
+    if (uploadFiles.length === 0) return;
+    setError(null);
+
+    const filesForReview = uploadFiles.map((uf, idx) => ({
+      file: uf.file,
+      fileName: uf.file.name,
+      fileSize: uf.file.size,
+      fileType: uf.file.type || 'application/octet-stream',
+      pagesCount: uf.pagesCount,
+      settings: uf.settings,
+      price: priceDistribution.adjustedFilePrices[idx] ?? calculateFilePrice(uf),
+      shopPrice: priceDistribution.rawFilePrices[idx] ?? calculateFilePrice(uf),
+      fileUrl: '',
+      filePath: '',
+      isIdCard: uf.isIdCard,
+    }));
+
+    navigate(`/shop/${shopId}/review`, {
+      state: {
+        uploadFiles: filesForReview,
+        price: priceDistribution.customerTotal,
+        shopNetAmount: priceDistribution.shopNetTotal,
+        platformFeeAmount: priceDistribution.platformFee,
+      },
+    });
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center p-16">
+        <Loader2 className="animate-spin text-indigo-600 w-8 h-8" />
+      </div>
+    );
+  }
+
+  if (!shop) {
+    return (
+      <div className="max-w-md mx-auto mt-12 p-8 bg-white rounded-2xl border border-slate-200 text-center space-y-4">
+        <h2 className="text-lg font-bold text-slate-900">Shop Not Found</h2>
+        <p className="text-slate-500 text-sm">{error || 'Please check the QR code or shop link.'}</p>
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer"
+        >
+          Go Home
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-6 pb-16">
+      <FilePreviewModal
+        source={previewSource}
+        onClose={() => setPreviewSource(null)}
+      />
+      {/* Shop Header + Single Mode Selector */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 notranslate" translate="no">
+            {shop.name}
+          </h1>
+          {shop.address && (
+            <p className="text-xs text-slate-500 mt-0.5">{shop.address}</p>
+          )}
+        </div>
+
+        <div className="flex items-center p-1 bg-slate-100 rounded-xl gap-1 w-full sm:w-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('upload')}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+              activeTab === 'upload'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileIcon className="w-3.5 h-3.5" />
+            <span>Documents</span>
+            {uploadFiles.length > 0 && (
+              <span className="ml-0.5 text-[11px] font-bold text-indigo-600">
+                ({uploadFiles.length})
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('idcard')}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+              activeTab === 'idcard'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5" />
+            <span>ID Card</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('collage')}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+              activeTab === 'collage'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span>Collage</span>
+          </button>
+        </div>
+      </div>
+
+      {/* ID Card Mode */}
+      {activeTab === 'idcard' && (
+        <IDCardPrintWorkflow
+          onComplete={handleIDCardComplete}
+          onCancel={() => setActiveTab('upload')}
+        />
+      )}
+
+      {/* Collage Mode */}
+      {activeTab === 'collage' && (
+        <CollagePrintWorkflow
+          shop={shop}
+          onComplete={handleCollageComplete}
+          onCancel={() => setActiveTab('upload')}
+        />
+      )}
+
+      {/* Standard Document Mode */}
+      {activeTab === 'upload' && (
+        <div className="space-y-5">
+          {/* Clean Drop Zone */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-5">
+            <label
+              className={`border-2 border-dashed ${
+                processingFiles
+                  ? 'border-indigo-400 bg-indigo-50/40'
+                  : 'border-slate-300 bg-slate-50/50 hover:border-indigo-400 hover:bg-indigo-50/20'
+              } rounded-xl p-8 flex flex-col items-center justify-center cursor-pointer transition`}
+            >
+              {processingFiles ? (
+                <Loader2 className="w-8 h-8 text-indigo-600 animate-spin mb-2" />
+              ) : (
+                <UploadCloud className="w-8 h-8 text-indigo-600 mb-2" />
+              )}
+              <span className="font-semibold text-slate-900 text-sm">
+                {processingFiles ? 'Preparing files...' : 'Drop files here or click to browse'}
+              </span>
+              <span className="text-xs text-slate-500 mt-1">
+                PDF, JPG, PNG · up to 30 MB
+              </span>
+              <input
+                type="file"
+                multiple
+                className="hidden"
+                onChange={handleFiles}
+                accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp"
+                disabled={processingFiles}
+              />
+            </label>
+
+            {error && (
+              <div className="mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-xl text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Uploaded Files & Settings */}
+          {uploadFiles.length > 0 && (
+            <div className="space-y-4">
+              {uploadFiles.map((uf, fileIdx) => (
+                <div
+                  key={uf.id}
+                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
+                >
+                  {/* File Header */}
+                  <div className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-100 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">
+                        {uf.file.name}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                        {(uf.file.size / 1024 / 1024).toFixed(2)} MB · {uf.pagesCount}{' '}
+                        {uf.pagesCount === 1 ? 'page' : 'pages'}
+                        {uf.isIdCard ? ' · ID Card' : ''}
+                        {uf.isCollage ? ' · Collage' : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-sm font-bold text-slate-900 tabular-nums">
+                        ₹{(priceDistribution.adjustedFilePrices[fileIdx] ?? 0).toFixed(2)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeFile(uf.id)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                        title="Remove"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Body: Compact Preview + Clean Controls */}
+                  <div className="p-5 flex flex-col md:flex-row gap-5">
+                    {/* Live Sheet Preview (Photos + PDFs) */}
+                    <div className="w-full md:w-48 shrink-0 flex flex-col items-center justify-center bg-slate-50 rounded-xl p-4">
+                      {uf.previewUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewSource({
+                              file: uf.file,
+                              fileName: uf.file.name,
+                              fileType: uf.file.type,
+                              settings: uf.settings,
+                            })
+                          }
+                          className={`bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer ${
+                            uf.settings.orientation === 'Landscape' ? 'w-36 h-24' : 'w-26 h-36'
+                          }`}
+                          style={{
+                            filter:
+                              uf.settings.color === 'Black & White' ? 'grayscale(100%)' : 'none',
+                          }}
+                          title="Click to zoom preview"
+                        >
+                          <img
+                            src={uf.previewUrl}
+                            alt="Preview"
+                            className={
+                              uf.settings.fitToPage !== false
+                                ? 'max-w-full max-h-full object-contain p-1.5'
+                                : 'w-full h-full object-cover'
+                            }
+                          />
+                        </button>
+                      ) : isPdfFile(uf.file.name, uf.file.type) ? (
+                        <PdfSheetPreview
+                          file={uf.file}
+                          settings={uf.settings}
+                          totalPages={uf.pagesCount}
+                          onOpenFullPreview={() =>
+                            setPreviewSource({
+                              file: uf.file,
+                              fileName: uf.file.name,
+                              fileType: uf.file.type,
+                              settings: uf.settings,
+                            })
+                          }
+                        />
+                      ) : (
+                        <div
+                          className={`bg-white border border-slate-300 shadow-xs overflow-hidden flex flex-col items-center justify-center transition-all p-2.5 text-center ${
+                            uf.settings.orientation === 'Landscape' ? 'w-36 h-24' : 'w-26 h-36'
+                          }`}
+                        >
+                          <FileIcon className="w-6 h-6 text-slate-400 mb-1" />
+                          <span className="text-[10px] font-medium text-slate-500">
+                            {uf.pagesCount}p
+                          </span>
+                        </div>
+                      )}
+                      <span className="text-[11px] text-slate-500 mt-2 text-center">
+                        {uf.settings.color === 'Color' ? 'Color' : 'B&W'} · {uf.settings.orientation}
+                      </span>
+                    </div>
+
+                    {/* Settings Grid */}
+                    <div className="flex-1 space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {/* Color */}
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Color
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                            {(['Black & White', 'Color'] as const).map((mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => updateFileSettings(uf.id, { color: mode })}
+                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                  uf.settings.color === mode
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {mode === 'Black & White' ? 'B&W' : 'Color'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Orientation */}
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Orientation
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                            {(['Portrait', 'Landscape'] as const).map((ori) => (
+                              <button
+                                key={ori}
+                                type="button"
+                                onClick={() => updateFileSettings(uf.id, { orientation: ori })}
+                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                  uf.settings.orientation === ori
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {ori}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Sides */}
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Sides
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                            {(['Single', 'Double'] as const).map((side) => (
+                              <button
+                                key={side}
+                                type="button"
+                                onClick={() => updateFileSettings(uf.id, { sides: side })}
+                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                  uf.settings.sides === side
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {side}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {/* Fit / Scale */}
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Scaling
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateFileSettings(uf.id, { fitToPage: true, scaleOption: 'fit' })
+                              }
+                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                uf.settings.fitToPage !== false
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Fit to Page
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateFileSettings(uf.id, {
+                                  fitToPage: false,
+                                  scaleOption: 'actual',
+                                })
+                              }
+                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                uf.settings.fitToPage === false
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Actual Size
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Copies */}
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Copies
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => stepCopies(uf.id, uf.settings.copies, -1)}
+                              className="w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              className="w-full h-9 text-center bg-slate-50 border border-slate-200 rounded-lg text-sm font-semibold tabular-nums focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
+                              value={getCopiesDisplay(uf.id, uf.settings.copies)}
+                              onChange={(e) => handleCopiesChange(uf.id, e.target.value)}
+                              onBlur={() => handleCopiesBlur(uf.id, uf.settings.copies || 1)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => stepCopies(uf.id, uf.settings.copies, 1)}
+                              className="w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Pages */}
+                      {uf.pagesCount > 1 && (
+                        <div className="pt-2 border-t border-slate-100">
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Pages
+                          </label>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              placeholder="All or 1-3, 5"
+                              className="flex-1 h-9 bg-slate-50 border border-slate-200 rounded-lg px-3 text-xs font-medium focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
+                              value={uf.settings.pages}
+                              onChange={(e) =>
+                                updateFileSettings(uf.id, { pages: e.target.value })
+                              }
+                            />
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {[
+                                { label: `All (${uf.pagesCount})`, val: 'All' },
+                                { label: 'Page 1', val: '1' },
+                                { label: 'Odd', val: getOddPages(uf.pagesCount) },
+                                { label: 'Even', val: getEvenPages(uf.pagesCount) },
+                              ].map((opt) => (
+                                <button
+                                  key={opt.label}
+                                  type="button"
+                                  onClick={() => updateFileSettings(uf.id, { pages: opt.val })}
+                                  className={`px-2.5 h-9 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                    uf.settings.pages === opt.val
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              {/* Clean Bottom Summary Bar */}
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div>
+                  <span className="text-xs text-slate-500">
+                    {uploadFiles.length} {uploadFiles.length === 1 ? 'file' : 'files'}
+                    {isFreeDemoActive
+                      ? demoRemainingMs > 0
+                        ? ` · Free Demo (${formatDemoCountdown(demoRemainingMs)} left)`
+                        : ' · Test Mode (Free)'
+                      : ''}
+                  </span>
+                  <div className="flex items-baseline gap-2 mt-0.5">
+                    {isFreeDemoActive ? (
+                      <>
+                        <span className="text-2xl font-bold text-slate-900 tabular-nums">
+                          ₹0.00
+                        </span>
+                        <span className="text-sm text-slate-400 line-through tabular-nums">
+                          ₹{priceDistribution.customerTotal.toFixed(2)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-2xl font-bold text-slate-900 tabular-nums">
+                        ₹{priceDistribution.customerTotal.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleContinue}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white px-6 py-3 rounded-xl font-semibold text-sm transition cursor-pointer whitespace-nowrap"
+                >
+                  <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,2167 @@
+import toast from 'react-hot-toast';
+import { User } from 'firebase/auth';
+import React, { useEffect, useState, useRef } from 'react';
+import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc } from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType, signInWithGoogle, logOut } from '../firebase';
+import { PrintOrder, Shop, UserProfile, SubscriptionPlanId, PARTNER_PLANS } from '../types';
+import { 
+  Loader2, QrCode, Printer, Check, Settings, FileText, Store, Clock, Eye, 
+  CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw
+} from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { isShopCurrentlyOpen } from '../utils';
+import { parseResponseJson } from '../utils/api';
+import { PrintBridgeModal } from '../components/PrintBridgeModal';
+import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
+import { FilePreviewModal, FilePreviewSource } from '../components/FilePreviewModal';
+import { ShopSettlementsPanel } from '../components/ShopSettlementsPanel';
+import { getOrderSettlementBreakdown } from '../utils/pricingAdjustment';
+import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames } from '../components/WindowsPrinterManager';
+import {
+  LOCAL_AGENT_URL,
+  AGENT_VERSION,
+  getOrCreateLocalAgentToken,
+  getRelayDocId,
+  buildWindowsCmdInstaller,
+  triggerFileDownload,
+} from '../utils/printerConnectorScripts';
+import { dispatchExistingOrderToPrinter } from '../utils/printDispatch';
+import { PartnerPlansDashboardView } from '../components/PartnerPlansDashboardView';
+import { playOrderAlertSound, showOrderNotification } from '../utils/notificationService';
+
+// Silent In-Browser Print Helper via hidden iframe
+function printPdfInBrowser(blobUrl: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.src = blobUrl;
+      document.body.appendChild(iframe);
+
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+          resolve(true);
+        } catch (_) {
+          resolve(false);
+        } finally {
+          setTimeout(() => {
+            try { document.body.removeChild(iframe); } catch (_) {}
+          }, 30000);
+        }
+      };
+      iframe.onerror = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+// In-Browser Test Sheet Generator via hidden iframe
+function printTestPageInBrowser(printerName: string) {
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentWindow?.document;
+  if (!doc) return;
+
+  doc.open();
+  doc.write(`
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <title>EaziPrints Test Page - ${printerName}</title>
+        <style>
+          @page { size: A4; margin: 15mm; }
+          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #0f172a; margin: 0; padding: 20px; }
+          .header { border-bottom: 3px solid #4f46e5; padding-bottom: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+          .title { font-size: 22px; font-weight: 800; color: #1e1b4b; }
+          .badge { background: #dcfce7; color: #166534; padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: bold; border: 1px solid #86efac; }
+          .box { border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; margin-bottom: 20px; background: #f8fafc; }
+          .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 13px; }
+          .label { color: #64748b; font-weight: 600; font-size: 11px; text-transform: uppercase; }
+          .val { font-weight: 700; color: #0f172a; margin-top: 2px; }
+          .test-pattern { border: 2px dashed #94a3b8; height: 120px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: bold; color: #475569; letter-spacing: 2px; margin-bottom: 20px; }
+          .c-bars { display: flex; height: 20px; border-radius: 4px; overflow: hidden; margin-top: 10px; }
+          .c-cyan { flex: 1; background: #06b6d4; }
+          .c-magenta { flex: 1; background: #ec4899; }
+          .c-yellow { flex: 1; background: #eab308; }
+          .c-black { flex: 1; background: #0f172a; }
+          .footer { margin-top: 30px; font-size: 11px; color: #94a3b8; text-align: center; border-top: 1px solid #e2e8f0; padding-top: 12px; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <div>
+            <div class="title">EaziPrints Printer Test Sheet</div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Counter Printer Alignment &amp; Connection Check</div>
+          </div>
+          <div class="badge">CONNECTED</div>
+        </div>
+        <div class="box">
+          <div class="grid">
+            <div>
+              <div class="label">Target Printer</div>
+              <div class="val">${printerName}</div>
+            </div>
+            <div>
+              <div class="label">Timestamp</div>
+              <div class="val">${new Date().toLocaleString()}</div>
+            </div>
+            <div>
+              <div class="label">Print Spooler Mode</div>
+              <div class="val">Hardware Auto-Spool (Continuous Active)</div>
+            </div>
+            <div>
+              <div class="label">Connection Health</div>
+              <div class="val" style="color: #16a34a;">PASS - Ready to print customer orders</div>
+            </div>
+          </div>
+        </div>
+        <div class="test-pattern">
+          [ EAZIPRINTS HARDWARE ALIGNMENT TEST OK ]
+        </div>
+        <div style="margin-bottom: 6px; font-size: 11px; font-weight: bold; color: #64748b; text-transform: uppercase;">Color & Grayscale Calibration:</div>
+        <div class="c-bars">
+          <div class="c-cyan"></div>
+          <div class="c-magenta"></div>
+          <div class="c-yellow"></div>
+          <div class="c-black"></div>
+        </div>
+        <div class="footer">
+          EaziPrints Technologies • Hardware Auto-Spooler Active • Ready for Live Counter Jobs
+        </div>
+      </body>
+    </html>
+  `);
+  doc.close();
+
+  setTimeout(() => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch (_) {}
+    setTimeout(() => {
+      try { document.body.removeChild(iframe); } catch (_) {}
+    }, 30000);
+  }, 400);
+}
+
+const DEFAULT_PRICING = {
+  bwBase: 2,
+  bwDoubleSide: 3,
+  bwPage1: 5,
+  bwPage2To15: 3,
+  bwPage16Plus: 2,
+  colorBase: 10,
+  colorDoubleSide: 15,
+  colorPage1: 15,
+  colorPage2To15: 10,
+  colorPage16Plus: 8,
+};
+
+type OrderFilter = 'all' | 'waiting' | 'processing' | 'ready' | 'completed';
+
+export function ShopDashboard({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
+  const navigate = useNavigate();
+  const [shop, setShop] = useState<Shop | null>(null);
+  const [orders, setOrders] = useState<PrintOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [pricing, setPricing] = useState(DEFAULT_PRICING);
+  const [shopStatus, setShopStatus] = useState<'Open' | 'Closed'>('Closed');
+  const [showQRModal, setShowQRModal] = useState(false);
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+  const [dashboardPreview, setDashboardPreview] = useState<{
+    source: FilePreviewSource;
+    order: PrintOrder;
+  } | null>(null);
+  const [compilingOrderId, setCompilingOrderId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'overview' | 'companion' | 'payments' | 'pricing' | 'settings' | 'plans'>('overview');
+  const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
+  const [partnerSigningIn, setPartnerSigningIn] = useState(false);
+
+  // Form states for Settings / Edit Profile
+  const [editName, setEditName] = useState('');
+  const [editAddress, setEditAddress] = useState('');
+  const [editDistrict, setEditDistrict] = useState('Ernakulam');
+  const [editPinCode, setEditPinCode] = useState('');
+  const [editLocation, setEditLocation] = useState<{ lat: number; lng: number } | undefined>(undefined);
+  const [editMapLink, setEditMapLink] = useState('');
+  const [editLogo, setEditLogo] = useState<string | null>(null);
+  const [editCover, setEditCover] = useState<string | null>(null);
+  const [editServices, setEditServices] = useState<string[]>([]);
+  const [editPaperSizes, setEditPaperSizes] = useState<string[]>([]);
+  const [editPrinters, setEditPrinters] = useState<{ id: string, name: string, mappedServices: string[], testPrinted: boolean }[]>(() => {
+    try {
+      const saved = localStorage.getItem('eaziprints_saved_printers');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((p: any) => !isFakeMockPrinter(p.name || p))
+            .map((p: any) => ({
+              id: p.id || `prn_${(p.name || p).replace(/[^a-zA-Z0-9]/g, '_')}`,
+              name: p.name || p,
+              mappedServices: p.mappedServices || ['Black & White Printing', 'Color Printing'],
+              testPrinted: Boolean(p.testPrinted)
+            }));
+        }
+      }
+      return [];
+    } catch (_) {
+      return [];
+    }
+  });
+  const [editOpeningHours, setEditOpeningHours] = useState({ open: '09:00', close: '18:00' });
+  const [editWorkingDays, setEditWorkingDays] = useState<string[]>([]);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [isBridgeOnline, setIsBridgeOnline] = useState<boolean>(() => {
+    return Boolean((window as any).electronAPI?.isElectron);
+  });
+  const [agentVersion, setAgentVersion] = useState<string | null>(null);
+  const [lastAgentError, setLastAgentError] = useState<string>('');
+  const lastHandledOrderDoneRef = useRef<string>('');
+  const [showBridgeModal, setShowBridgeModal] = useState<boolean>(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const coverInputRef = useRef<HTMLInputElement>(null);
+
+  // Auto-Print: Defaults to true once set up, stays connected and active until user explicitly toggles it off
+  const [autoPrintEnabled, setAutoPrintEnabled] = useState<boolean>(() => {
+    return localStorage.getItem('autoPrintEnabled') !== 'false';
+  });
+  const autoPrintRef = useRef(autoPrintEnabled);
+  useEffect(() => {
+    autoPrintRef.current = autoPrintEnabled;
+  }, [autoPrintEnabled]);
+
+  const [autoPrintedCount, setAutoPrintedCount] = useState<number>(() => {
+    try {
+      return Number(localStorage.getItem('eaziprints_autoprint_count') || 0);
+    } catch (_) {
+      return 0;
+    }
+  });
+
+  const printedOrderIdsRef = useRef<Set<string>>(
+    new Set(
+      (() => {
+        try {
+          const saved = localStorage.getItem('eaziprints_printed_orders');
+          return saved ? JSON.parse(saved) : [];
+        } catch (_) {
+          return [];
+        }
+      })()
+    )
+  );
+
+  const toggleAutoPrint = (val: boolean) => {
+    setAutoPrintEnabled(val);
+    localStorage.setItem('autoPrintEnabled', val ? 'true' : 'false');
+    if (user?.uid) {
+      setDoc(doc(db, 'shops', user.uid), { autoPrintEnabled: val, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+    }
+    if (val) {
+      toast.success('Auto-print enabled for incoming orders.');
+    } else {
+      toast('Auto-print paused.');
+    }
+  };
+
+  const updateStatus = async (orderId: string, status: string) => {
+    try {
+      await updateDoc(doc(db, 'orders', orderId), {
+        status,
+        updatedAt: new Date()
+      });
+      toast.success(`Order #${orderId.slice(0, 5)} updated to "${status}"`);
+    } catch (e: any) {
+      toast.error('Failed to update order status');
+    }
+  };
+
+  const toggleShopOpenStatus = async () => {
+    if (!shop || !user) return;
+    try {
+      const nextState = !shop.isOpen;
+      await updateDoc(doc(db, 'shops', user.uid), {
+        isOpen: nextState
+      });
+      toast.success(nextState ? 'Store is now OPEN and accepting customer orders!' : 'Store is paused / closed.');
+    } catch (e: any) {
+      toast.error('Failed to update shop status');
+    }
+  };
+
+  const compilePdfHelper = async (order: PrintOrder) => {
+    try {
+      const res = await fetch(`/api/companion/download-pdf/${order.id}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      return { blob };
+    } catch (err) {
+      console.error('Error compiling PDF helper:', err);
+      return null;
+    }
+  };
+
+  const compilePrintJob = async (order: PrintOrder) => {
+    if (!order.id) return;
+    setCompilingOrderId(order.id);
+    const toastId = toast.loading(`Compiling unified print job for #${order.token}...`);
+    try {
+      const res = await fetch(`/api/companion/download-pdf/${order.id}`);
+      if (!res.ok) {
+        throw new Error(`Failed to compile print job (Status ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `EaziPrints_Job_${order.token}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success(`Print document ready!`, { id: toastId });
+    } catch (err: any) {
+      console.error('compilePrintJob error:', err);
+      toast.error(`Compile failed: ${err.message || err}`, { id: toastId });
+    } finally {
+      setCompilingOrderId(null);
+    }
+  };
+
+  const getRoutedPrinter = (order: PrintOrder) => {
+    const list = editPrinters.length > 0 ? editPrinters : (shop?.printers || []);
+    if (!list || list.length === 0) return null;
+    const requiredService = order.settings?.color === 'Color' ? 'Color Printing' : 'Black & White Printing';
+    return list.find(p => p.mappedServices?.includes(requiredService) || p.mappedServices?.includes('Photo Printing')) || list[0];
+  };
+
+  // Live Auto-Print Engine: Dispatches customer print orders directly to connected physical printer (Local + Cloud Sync)
+  const triggerLiveAutoPrint = async (order: PrintOrder, forceManual = false) => {
+    if (!order.id) return;
+    if (!forceManual && (printedOrderIdsRef.current.has(order.id) || (order as any).printJobDispatched)) return;
+
+    // Server-verified payment gate: NEVER print an order unless payment (or active Admin Test Demo) is verified
+    try {
+      const authRes = await fetch(`/api/orders/${encodeURIComponent(order.id)}/authorize-print`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const authData = await authRes.json().catch(() => ({ authorized: false }));
+      if (!authRes.ok || !authData.authorized) {
+        if (forceManual) {
+          toast.error(authData.error || 'Payment not verified for this order. Printing blocked.');
+        }
+        return;
+      }
+    } catch (authErr) {
+      if (forceManual) {
+        toast.error('Could not verify payment status. Please try again.');
+      }
+      return;
+    }
+
+    printedOrderIdsRef.current.add(order.id);
+    try {
+      localStorage.setItem('eaziprints_printed_orders', JSON.stringify(Array.from(printedOrderIdsRef.current)));
+    } catch (_) {}
+
+    const targetPrinterObj = getRoutedPrinter(order);
+    const targetPrinter = targetPrinterObj?.name || '';
+    const displayPrinter = targetPrinter || 'Connected Printer';
+    const toastId = toast.loading(`Sending order #${order.token} to ${displayPrinter}...`);
+
+    try {
+      const dispatch = await dispatchExistingOrderToPrinter(
+        order,
+        shop?.id || user?.uid || '',
+        targetPrinter || undefined
+      );
+
+      if (!dispatch.ok) {
+        // Fallback to browser iframe print if agent is completely offline
+        const compiled = await compilePdfHelper(order);
+        if (compiled?.blob) {
+          const blobUrl = URL.createObjectURL(compiled.blob);
+          await printPdfInBrowser(blobUrl);
+        } else {
+          throw new Error(dispatch.message);
+        }
+      }
+
+      playOrderAlertSound();
+      showOrderNotification({
+        title: `Order #${order.token} Dispatched`,
+        body: `Sent to ${dispatch.printerName || displayPrinter}`,
+        orderNumber: order.token,
+        amount: order.price ?? order.amount ?? 0
+      });
+
+      if (dispatch.channel === 'local' || !dispatch.ok) {
+        await updateDoc(doc(db, 'orders', order.id), {
+          status: 'Printing Started',
+          autoPrinted: true,
+          printJobDispatched: true,
+          printedAt: Date.now(),
+          printedOnPrinter: dispatch.printerName || displayPrinter,
+          updatedAt: Date.now()
+        }).catch(() => {});
+
+        setAutoPrintedCount(prev => {
+          const next = prev + 1;
+          try { localStorage.setItem('eaziprints_autoprint_count', String(next)); } catch (_) {}
+          return next;
+        });
+
+        toast.success(`Order #${order.token} printing on ${dispatch.printerName || displayPrinter}.`, { id: toastId });
+      } else if (dispatch.needsAgentUpdate) {
+        toast(dispatch.message, { id: toastId, duration: 7000 });
+      } else {
+        toast.success(`Order #${order.token} sent to ${dispatch.printerName || displayPrinter}.`, { id: toastId });
+      }
+    } catch (err: any) {
+      console.error('Auto-print error:', err);
+      toast.error(`Print failed for #${order.token}: ${err?.message || 'Check printer connection'}`, { id: toastId });
+    }
+  };
+
+  const handleQuickDownloadConnectorUpdate = async () => {
+    if (!shop?.id) return;
+    const token = getOrCreateLocalAgentToken(shop.id);
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const cmd = await buildWindowsCmdInstaller({ shopId: shop.id, agentToken: token, origin });
+    triggerFileDownload(`EaziPrints-Printer-Connector-v${AGENT_VERSION}.cmd`, cmd);
+    toast.success(`Downloaded Connector v${AGENT_VERSION}! Double-click it to finish updating.`);
+  };
+
+  useEffect(() => {
+    if (authLoading) return;
+    if (!user) {
+      setLoading(false);
+      setShop(null);
+      setOrders([]);
+      return;
+    }
+    
+    setLoading(true);
+    
+    // Subscribe to shop details
+    const shopRef = doc(db, 'shops', user.uid);
+    const unsubscribeShop = onSnapshot(shopRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const shopData = { id: docSnap.id, ...docSnap.data() } as Shop;
+        setShop(shopData);
+        if (shopData.pricing) {
+          setPricing(shopData.pricing);
+        }
+        setShopStatus(isShopCurrentlyOpen(shopData) ? 'Open' : 'Closed');
+      } else {
+        const isOwner = user.email?.toLowerCase() === 'edwinmoothedan2006@gmail.com';
+        if (isOwner) {
+          console.log('[ShopDashboard] Auto-initializing primary partner shop for owner:', user.email);
+          const initialShop = {
+            name: 'EaziPrints Partner Hub',
+            address: 'City Center Hub',
+            district: 'Ernakulam',
+            pinCode: '682001',
+            location: { lat: 9.9312, lng: 76.2673 },
+            status: 'approved',
+            isOpen: true,
+            ownerId: user.uid,
+            rating: 5.0,
+            services: ['Black & White Printing', 'Color Printing', 'Photo Printing', 'Spiral Binding'],
+            paperSizes: ['A4', 'A3', 'Legal', 'Photo Paper'],
+            printers: [],
+            pricing: DEFAULT_PRICING,
+            subscription: {
+              plan: 'business_plus',
+              periodStart: Date.now(),
+              periodEnd: Date.now() + 365 * 24 * 60 * 60 * 1000,
+              businessPlusPrice: 1499
+            },
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            openingHours: { open: '08:00', close: '22:00' },
+            workingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+          };
+          setDoc(shopRef, initialShop, { merge: true }).catch(console.warn);
+        } else {
+          setShop(null);
+        }
+      }
+      setLoading(false);
+    }, (err) => {
+      console.warn("Could not load shop details from Firestore:", err?.message || err);
+      setLoading(false);
+    });
+
+    // Subscribe to orders for this shop
+    const qOrders = query(collection(db, 'orders'), where('shopId', '==', user.uid));
+    const unsubscribeOrders = onSnapshot(qOrders, (snap) => {
+      const loadedOrders: PrintOrder[] = [];
+      snap.forEach((docSnap) => {
+        loadedOrders.push({ id: docSnap.id, ...docSnap.data() } as PrintOrder);
+      });
+      loadedOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setOrders(loadedOrders);
+
+      // LIVE AUTO-PRINT TRIGGER: Strictly print ONLY verified PAID orders (never unpaid 'Waiting' orders)
+      if (autoPrintRef.current) {
+        loadedOrders.forEach((ord) => {
+          const isPaid = ord.paymentStatus === 'PAID' && ord.status !== 'Waiting';
+          const notYetPrinted = !ord.autoPrinted && !(ord as any).printJobDispatched && !printedOrderIdsRef.current.has(ord.id!);
+          const isActive = ord.status !== 'Completed' && ord.status !== 'Cancelled';
+
+          if (isPaid && notYetPrinted && isActive) {
+            triggerLiveAutoPrint(ord, false);
+          }
+        });
+      }
+    }, (err) => {
+      console.warn("Could not load orders from Firestore:", err?.message || err);
+    });
+
+    return () => {
+      unsubscribeShop();
+      unsubscribeOrders();
+    };
+  }, [user, authLoading]);
+
+  // Real-Time Firestore Relay Sync + Local Agent Check
+  useEffect(() => {
+    if (!shop?.id) return;
+    const relayDocId = getRelayDocId(shop.id);
+    const unsub = onSnapshot(
+      doc(db, 'device_sessions', relayDocId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as any;
+        const lastPing = Number(data?.lastPing || 0);
+        const online = lastPing > 0 && Date.now() - lastPing < 65_000;
+        setIsBridgeOnline(online);
+        if (data?.version) setAgentVersion(String(data.version));
+        setLastAgentError(String(data?.lastOrderError || ''));
+
+        if (data?.lastOrderDoneId && data.lastOrderDoneId !== lastHandledOrderDoneRef.current) {
+          const isInitial = lastHandledOrderDoneRef.current === '';
+          lastHandledOrderDoneRef.current = String(data.lastOrderDoneId);
+          if (!isInitial) {
+            if (data?.lastOrderError) {
+              toast.error(String(data.lastOrderError), { duration: 7000 });
+            } else if (data?.lastOrderMessage) {
+              toast.success(String(data.lastOrderMessage));
+              setAutoPrintedCount((prev) => {
+                const next = prev + 1;
+                try { localStorage.setItem('eaziprints_autoprint_count', String(next)); } catch (_) {}
+                return next;
+              });
+            }
+          }
+        }
+
+        if (online) {
+          const deletedSet = new Set(loadDeletedPrinterNames(shop.id));
+          let parsed: any[] = [];
+          try {
+            if (typeof data.printersJson === 'string') {
+              const p = JSON.parse(data.printersJson);
+              parsed = Array.isArray(p) ? p : p ? [p] : [];
+            }
+          } catch {}
+          const cleaned = parsed
+            .filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()))
+            .map((p: any) => ({
+              id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+              name: p.name,
+              mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+              testPrinted: true,
+            }));
+          if (cleaned.length > 0) {
+            setEditPrinters((prev) => {
+              const prevNames = prev.map((x) => x.name).join('|');
+              const nextNames = cleaned.map((x: any) => x.name).join('|');
+              return prevNames === nextNames ? prev : cleaned;
+            });
+          }
+        }
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [shop?.id]);
+
+  // Live Local Agent (127.0.0.1:17777) + Electron Check
+  useEffect(() => {
+    let isMounted = true;
+    const pollLocalHardware = async () => {
+      const deletedSet = new Set(loadDeletedPrinterNames(shop?.id || ''));
+
+      // 1. Check Self-Contained Local Printer Agent (127.0.0.1:17777)
+      try {
+        const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(1500) });
+        if (res.ok && isMounted) {
+          const data = await res.json();
+          if (data?.ok) {
+            setIsBridgeOnline(true);
+            if (data.version) setAgentVersion(String(data.version));
+            if (data.lastOrderError) setLastAgentError(String(data.lastOrderError));
+            const cleaned = (data.printers || [])
+              .filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()))
+              .map((p: any) => ({
+                id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+                name: p.name,
+                mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+                testPrinted: true,
+              }));
+            if (cleaned.length > 0) {
+              setEditPrinters((prev) => {
+                const prevNames = prev.map((x) => x.name).join('|');
+                const nextNames = cleaned.map((x: any) => x.name).join('|');
+                return prevNames === nextNames ? prev : cleaned;
+              });
+            }
+            return;
+          }
+        }
+      } catch (_) {}
+
+      // 2. Check Native Electron Spooler if running inside desktop app
+      const electronAPI = (window as any).electronAPI;
+      if (electronAPI?.getWindowsPrinters) {
+        try {
+          const res = await electronAPI.getWindowsPrinters();
+          if (res?.success && res.printers && isMounted) {
+            const real = res.printers.filter((p: any) => !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
+            if (real.length > 0) {
+              handlePrintersImportedDashboard(real, false);
+            }
+            setIsBridgeOnline(true);
+            return;
+          }
+        } catch (_) {}
+      }
+    };
+
+    pollLocalHardware();
+    const interval = setInterval(pollLocalHardware, 10000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, [user, shop?.id]);
+
+  useEffect(() => {
+    if (shop) {
+      setEditName(shop.name || '');
+      setEditAddress(shop.address || '');
+      setEditDistrict(shop.district || 'Ernakulam');
+      setEditPinCode(shop.pinCode || '');
+      setEditLocation(shop.location || { lat: 9.9312, lng: 76.2673 });
+      setEditMapLink(shop.mapLink || (shop.location ? `https://www.google.com/maps?q=${shop.location.lat},${shop.location.lng}` : ''));
+      setEditLogo(shop.logo || null);
+      setEditCover(shop.coverImage || null);
+      setEditServices(shop.services || ['Black & White Printing', 'Color Printing']);
+      if (shop.printers && shop.printers.length > 0) {
+        const cleaned = shop.printers.filter(p => !isFakeMockPrinter(p.name));
+        setEditPrinters(cleaned);
+        if (cleaned.length !== shop.printers.length) {
+          setDoc(doc(db, 'shops', shop.id), { printers: cleaned, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+          try {
+            localStorage.setItem('eaziprints_saved_printers', JSON.stringify(cleaned));
+          } catch (_) {}
+        }
+      } else {
+        setEditPrinters([]);
+      }
+      setEditOpeningHours(shop.openingHours || { open: '09:00', close: '18:00' });
+      setEditWorkingDays(shop.workingDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
+    }
+  }, [shop]);
+
+  const handlePrintersImportedDashboard = (imported: Array<{ name: string; isDefault?: boolean }>, showToast = true) => {
+    const realImported = imported.filter(p => !isFakeMockPrinter(p.name));
+    if (realImported.length === 0) return;
+
+    const newPrinters = realImported.map((p) => ({
+      id: `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+      name: p.name,
+      mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+      testPrinted: true
+    }));
+    setEditPrinters(prev => {
+      const existingNames = new Set(prev.map(p => p.name.toLowerCase()));
+      const filtered = newPrinters.filter(np => !existingNames.has(np.name.toLowerCase()));
+      const combined = [...prev, ...filtered].filter(p => !isFakeMockPrinter(p.name));
+      try {
+        localStorage.setItem('eaziprints_saved_printers', JSON.stringify(combined));
+      } catch (_) {}
+      if (user?.uid) {
+        setDoc(doc(db, 'shops', user.uid), { printers: combined, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+      }
+      return combined;
+    });
+    setIsBridgeOnline(true);
+    if (showToast) {
+      toast.success(`Connected ${newPrinters.length} printer(s)! Hardware Spooler active.`);
+    }
+  };
+
+  const scanLocalPrintersDashboard = async () => {
+    setIsScanning(true);
+    const toastId = toast.loading("Checking live printer connection...");
+    const deletedSet = new Set(loadDeletedPrinterNames(shop?.id || ''));
+
+    // 1. Check Self-Contained Local Agent (127.0.0.1:17777)
+    try {
+      const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(1800) });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok) {
+          setIsBridgeOnline(true);
+          const real = (data.printers || []).filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
+          if (real.length > 0) {
+            handlePrintersImportedDashboard(real, false);
+            toast.success(`Printer Ready! Found ${real.length} physical printer${real.length === 1 ? '' : 's'}.`, { id: toastId });
+            setIsScanning(false);
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2. Check Direct Cloud Relay Sync in Firestore (works inside cross-origin preview iframes)
+    if (shop?.id) {
+      try {
+        const snap = await getDoc(doc(db, 'device_sessions', getRelayDocId(shop.id)));
+        if (snap.exists()) {
+          const data = snap.data() as any;
+          const lastPing = Number(data?.lastPing || 0);
+          if (lastPing > 0 && Date.now() - lastPing < 65_000) {
+            setIsBridgeOnline(true);
+            let parsed: any[] = [];
+            try {
+              parsed = JSON.parse(String(data?.printersJson || '[]'));
+            } catch (_) {}
+            const real = parsed.filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
+            if (real.length > 0) {
+              handlePrintersImportedDashboard(real, false);
+              toast.success(`Printer Ready! Connected (${real.length} physical printer${real.length === 1 ? '' : 's'}).`, { id: toastId });
+              setIsScanning(false);
+              return;
+            }
+            toast.success('Connector is online! Plug in a physical USB or Wi-Fi printer.', { id: toastId });
+            setIsScanning(false);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Check Legacy Cloud Print Relay (/api/relay/status)
+    if (user && shop?.id) {
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch(`/api/relay/status?shopId=${encodeURIComponent(shop.id)}`, {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setIsBridgeOnline(Boolean(data.online));
+          const real = (data.printers || []).filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
+          if (data.online && real.length > 0) {
+            handlePrintersImportedDashboard(real, false);
+            toast.success(`Live Relay connected (${real.length} physical printer${real.length === 1 ? '' : 's'})!`, { id: toastId });
+            setIsScanning(false);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Native Electron Windows Spooler detection
+    if (window.electronAPI?.getWindowsPrinters) {
+      try {
+        const res = await window.electronAPI.getWindowsPrinters();
+        if (res.success && res.printers) {
+          const real = res.printers.filter(p => !isFakeMockPrinter(p.name));
+          if (real.length > 0) {
+            handlePrintersImportedDashboard(real, true);
+            setIsBridgeOnline(true);
+            toast.success(`Found ${real.length} connected Windows printer(s)!`, { id: toastId });
+            setIsScanning(false);
+            return;
+          }
+        }
+      } catch (e: any) {
+        console.warn('Native printer scan error:', e);
+      }
+    }
+
+    // 3. Fallback to local PrintBridge port 1337
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      const response = await fetch('http://127.0.0.1:1337/printers', { signal: controller.signal });
+      clearTimeout(timeoutId);
+      
+      const contentType = response.headers.get('content-type') || '';
+      if (response.ok && contentType.includes('application/json')) {
+        const data = await response.json();
+        const list = Array.isArray(data) ? data : data.printers || [];
+        const real = list.filter((p: any) => !isFakeMockPrinter(typeof p === 'string' ? p : p.name));
+        if (real.length > 0) {
+          handlePrintersImportedDashboard(real);
+          setIsBridgeOnline(true);
+          toast.success(`Found ${real.length} printer(s)!`, { id: toastId });
+          setIsScanning(false);
+          return;
+        }
+      }
+    } catch (_) {}
+
+    // Never inject fake mock printers — guide user to 1-click setup instead
+    toast('No active printer connector detected yet. Opening printer setup.', { id: toastId });
+    setShowBridgeModal(true);
+    setIsScanning(false);
+  };
+
+  const addPrinterDashboard = () => {
+    const name = window.prompt("Enter your connected physical printer model name (e.g. Canon G2010, EPSON L3210, HP LaserJet 1020):");
+    if (!name || !name.trim()) return;
+    const trimmed = name.trim();
+    if (isFakeMockPrinter(trimmed)) {
+      toast.error("Please enter a real physical printer model name.");
+      return;
+    }
+    const newPrn = {
+      id: `prn_${Date.now()}_${Math.random().toString(36).substring(7)}`,
+      name: trimmed,
+      mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+      testPrinted: false
+    };
+    const updated = [...editPrinters, newPrn];
+    setEditPrinters(updated);
+    try {
+      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(updated));
+      localStorage.setItem('eaziprints_bridge_online', 'true');
+      setIsBridgeOnline(true);
+    } catch (_) {}
+    if (shop?.id) {
+      setDoc(doc(db, 'shops', shop.id), { printers: updated, updatedAt: Date.now() }, { merge: true })
+        .then(() => toast.success(`Added connected printer "${trimmed}"!`))
+        .catch((e) => console.error("Error updating printers:", e));
+    } else {
+      toast.success(`Added connected printer "${trimmed}"!`);
+    }
+  };
+
+  const removePrinterDashboard = (id: string) => {
+    const printerToRemove = editPrinters.find(p => p.id === id);
+    const updated = editPrinters.filter(p => p.id !== id);
+    setEditPrinters(updated);
+    try {
+      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(updated));
+      if (updated.length === 0) {
+        localStorage.removeItem('eaziprints_bridge_online');
+        setIsBridgeOnline(false);
+      }
+    } catch (_) {}
+    if (shop?.id) {
+      setDoc(doc(db, 'shops', shop.id), { printers: updated, updatedAt: Date.now() }, { merge: true })
+        .then(() => toast.success(`Deleted "${printerToRemove?.name || 'printer'}" and synced!`))
+        .catch((e) => console.error("Error updating printers in Firestore:", e));
+    } else {
+      toast.success('Printer removed');
+    }
+  };
+
+  const updatePrinterDashboard = (id: string, updates: any) => {
+    setEditPrinters(editPrinters.map(p => p.id === id ? { ...p, ...updates } : p));
+  };
+
+  const testPrintDashboard = async (id: string) => {
+    const printer = editPrinters.find(p => p.id === id) || editPrinters[0];
+    updatePrinterDashboard(id, { testPrinted: true });
+    const toastId = toast.loading(`Sending test page to ${printer?.name || 'printer'}...`);
+
+    // 1. Direct Local Agent Test Print (127.0.0.1:17777 — Instant, Zero Popups!)
+    try {
+      const localToken = getOrCreateLocalAgentToken(shop?.id || 'shop');
+      const lRes = await fetch(`${LOCAL_AGENT_URL}/test-print`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-EaziPrints-Token': localToken,
+        },
+        body: JSON.stringify({ printerName: printer?.name || '' }),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (lRes.ok) {
+        toast.success(`Test page printed on ${printer?.name || 'your printer'}! Check tray.`, { id: toastId });
+        return;
+      }
+    } catch (_) {}
+
+    // 2. Cloud Firestore Relay Test Print (Works inside preview iframes & across any network!)
+    if (shop?.id && isBridgeOnline) {
+      try {
+        const localToken = getOrCreateLocalAgentToken(shop.id);
+        await setDoc(
+          doc(db, 'device_sessions', getRelayDocId(shop.id)),
+          {
+            testJobJson: JSON.stringify({
+              id: `t_${Date.now()}`,
+              printerName: printer?.name || '',
+              token: localToken,
+              requestedAt: Date.now(),
+            }),
+          },
+          { merge: true }
+        );
+        toast.success(`Test page dispatched to ${printer?.name || 'your printer'}! Printing in ~3 seconds.`, { id: toastId });
+        return;
+      } catch (_) {}
+    }
+
+    // 2. Native Electron printTestPage
+    if (window.electronAPI?.printTestPage && printer?.name) {
+      try {
+        const res = await window.electronAPI.printTestPage(printer.name);
+        if (res.success) {
+          toast.success(`Test page printed on ${printer.name}! Check tray.`, { id: toastId });
+          return;
+        }
+      } catch (err: any) {
+        console.warn('Electron test print note:', err);
+      }
+    }
+
+    // 3. Fallback to local PrintBridge
+    try {
+      const res = await fetch(`http://127.0.0.1:1337/test-print?printer=${encodeURIComponent(printer?.name || '')}`);
+      if (res.ok) {
+        toast.success("Test sheet dispatched to printer!", { id: toastId });
+        return;
+      }
+    } catch (_) {}
+
+    // 4. In-Browser Print Dialog Fallback
+    try {
+      printTestPageInBrowser(printer?.name || 'Physical Printer');
+      toast.success(`Browser print dialog opened for ${printer?.name || 'printer'}.`, { id: toastId });
+    } catch (err: any) {
+      toast.error("Printer test dispatch failed. Check printer connection.", { id: toastId });
+    }
+  };
+
+  const handleCoverUploadDashboard = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !user || !shop) return;
+    const toastId = toast.loading("Uploading cover banner...");
+    try {
+      const imageCompression = (await import('browser-image-compression')).default;
+      const compressedFile = await imageCompression(file, { maxSizeMB: 0.25, maxWidthOrHeight: 900 });
+      const formData = new FormData();
+      formData.append('file', compressedFile, 'cover.jpg');
+      formData.append('path', `shops/${shop.id}/cover_${Date.now()}.jpg`);
+      const res = await fetch('/api/upload', { method: 'POST', body: formData });
+      const data = await parseResponseJson(res, 'Cover upload failed');
+      setEditCover(data.url);
+      toast.success("Cover saved!", { id: toastId });
+    } catch (err: any) {
+      toast.error(`Upload failed: ${err.message || err}`, { id: toastId });
+    }
+  };
+
+  const handleLogoUploadDashboard = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !user || !shop) return;
+    const toastId = toast.loading("Uploading logo...");
+    try {
+      const imageCompression = (await import('browser-image-compression')).default;
+      const compressedFile = await imageCompression(file, { maxSizeMB: 0.15, maxWidthOrHeight: 512 });
+      const formData = new FormData();
+      formData.append('file', compressedFile, 'logo.jpg');
+      formData.append('path', `shops/${shop.id}/logo_${Date.now()}.jpg`);
+      const res = await fetch('/api/upload', { method: 'POST', body: formData });
+      const data = await parseResponseJson(res, 'Logo upload failed');
+      setEditLogo(data.url);
+      toast.success("Logo saved!", { id: toastId });
+    } catch (err: any) {
+      toast.error(`Upload failed: ${err.message || err}`, { id: toastId });
+    }
+  };
+
+  const saveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shop) return;
+    setSavingSettings(true);
+    const toastId = toast.loading("Saving changes...");
+    
+    try {
+      const loc = editLocation || { lat: 9.9312, lng: 76.2673 };
+      const shopData = {
+        name: editName,
+        address: editAddress,
+        district: editDistrict,
+        pinCode: editPinCode,
+        location: loc,
+        mapLink: editMapLink || `https://www.google.com/maps?q=${loc.lat},${loc.lng}`,
+        logo: editLogo,
+        coverImage: editCover,
+        services: editServices,
+        paperSizes: editPaperSizes,
+        printers: editPrinters,
+        openingHours: editOpeningHours,
+        workingDays: editWorkingDays,
+        razorpayKeyId: shop?.razorpayKeyId || '',
+        razorpayEnabled: shop?.razorpayEnabled !== false,
+        upiId: shop?.upiId || '',
+        upiEnabled: Boolean(shop?.upiEnabled),
+        updatedAt: Date.now()
+      };
+      
+      await setDoc(doc(db, 'shops', shop.id), shopData, { merge: true });
+      toast.success("Shop profile and location updated successfully!", { id: toastId });
+    } catch (err: any) {
+      toast.error(`Error: ${err.message || err}`, { id: toastId });
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const quickLaunchShop = async () => {
+    if (!user) return;
+    const toastId = toast.loading("Submitting shop for registration...");
+    try {
+      const isAdmin = user.email?.toLowerCase() === 'edwinmoothedan2006@gmail.com';
+      const initialShop = {
+        name: `${user.displayName || 'EaziPrints'} Partner Shop`,
+        address: 'City Center Hub',
+        district: 'Ernakulam',
+        pinCode: '682001',
+        location: { lat: 9.9312, lng: 76.2673 },
+        status: isAdmin ? 'approved' : 'pending',
+        isOpen: isAdmin,
+        ownerId: user.uid,
+        rating: 4.9,
+        services: ['Black & White Printing', 'Color Printing', 'Spiral Binding'],
+        paperSizes: ['A4', 'A3', 'Legal'],
+        printers: [],
+        pricing: DEFAULT_PRICING,
+        subscription: {
+          plan: 'free',
+          periodStart: Date.now(),
+          periodEnd: Date.now() + 30 * 24 * 60 * 60 * 1000,
+          businessPlusPrice: 999
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        openingHours: { open: '09:00', close: '18:00' },
+        workingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+      };
+      await setDoc(doc(db, 'shops', user.uid), initialShop, { merge: true });
+      if (isAdmin) {
+        toast.success("Print shop activated!", { id: toastId });
+      } else {
+        toast.success("Print shop registered! Application submitted for Admin approval.", { id: toastId, duration: 5000 });
+      }
+    } catch (err: any) {
+      toast.error(`Failed to register shop: ${err.message || err}`, { id: toastId });
+    }
+  };
+
+  // Metrics (always show the shop's exact print earnings)
+  const todayRevenue = orders
+    .filter(o => o.status !== 'Uploaded' && o.status !== 'Cancelled')
+    .reduce((acc, curr) => {
+      const breakdown = getOrderSettlementBreakdown(curr);
+      return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
+    }, 0);
+
+  const waitingOrders = orders.filter(o => o.status === 'Waiting' || o.status === 'Uploaded' || o.status === 'Payment Complete');
+  const processingOrders = orders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
+  const readyOrders = orders.filter(o => o.status === 'Ready for Pickup');
+  
+  const isToday = (timestamp?: number) => {
+    if (!timestamp) return false;
+    const d = new Date(timestamp);
+    const now = new Date();
+    return d.getDate() === now.getDate() &&
+           d.getMonth() === now.getMonth() &&
+           d.getFullYear() === now.getFullYear();
+  };
+  const completedToday = orders.filter(o => o.status === 'Completed' && isToday(o.createdAt));
+
+  // Plan limits
+  const activePlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+  const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
+  const now = new Date();
+  const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const billingCycleStart = shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
+    ? shop.subscription.periodStart
+    : startOfCurrentMonth;
+  const currentMonthBillableOrders = orders.filter(o => (o.createdAt || 0) >= billingCycleStart && o.status !== 'Cancelled');
+  const ordersUsed = currentMonthBillableOrders.length;
+  const orderLimit = currentPlanConfig.orderLimit;
+  const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
+  const isMonthlyLimitReached = orderLimit !== null && ordersUsed >= orderLimit;
+  const usagePercent = orderLimit !== null ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100)) : 100;
+
+  // Retain only the latest 5 orders per shop in active queue (older orders have their files auto-cleaned)
+  const retainedOrders = orders.slice(0, 5);
+  const filteredOrders = retainedOrders.filter(o => {
+    if (orderFilter === 'waiting') return o.status === 'Waiting' || o.status === 'Uploaded' || o.status === 'Payment Complete';
+    if (orderFilter === 'processing') return o.status === 'Printing Started' || o.status === 'Printing Completed';
+    if (orderFilter === 'ready') return o.status === 'Ready for Pickup';
+    if (orderFilter === 'completed') return o.status === 'Completed';
+    return true;
+  });
+
+  if (authLoading || loading) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[380px] p-8 bg-white rounded-2xl border border-slate-200/80 shadow-xs">
+        <Loader2 className="w-7 h-7 text-indigo-600 animate-spin mb-3" />
+        <p className="text-slate-500 text-xs font-semibold uppercase tracking-wider">Loading Partner Dashboard...</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="max-w-md mx-auto my-14 bg-white rounded-2xl border border-slate-200/80 p-8 shadow-sm text-center space-y-5 relative overflow-hidden">
+        {/* Subtle loading overlay when partner signing in */}
+        {partnerSigningIn && (
+          <div className="absolute inset-0 z-10 bg-white/85 backdrop-blur-[2px] rounded-2xl flex flex-col items-center justify-center p-6 text-center space-y-3 animate-fade-in">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-600 shadow-sm">
+              <Loader2 className="w-6 h-6 animate-spin" />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-slate-900 tracking-tight">Verifying Partner Account</h4>
+              <p className="text-xs text-slate-500 mt-0.5">Authenticating with Google Services...</p>
+            </div>
+            <div className="w-48 h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+              <div className="h-full w-2/5 bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-full animate-progress" />
+            </div>
+          </div>
+        )}
+
+        <div className="w-14 h-14 bg-indigo-50 border border-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto">
+          <Store className="w-7 h-7" />
+        </div>
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 tracking-tight">Partner Portal</h2>
+          <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+            Sign in with your authorized Google account to access your live order queue, payments, and print bridge.
+          </p>
+        </div>
+        <button
+          onClick={async () => {
+            if (partnerSigningIn) return;
+            setPartnerSigningIn(true);
+            try {
+              await signInWithGoogle();
+            } catch (err: any) {
+              if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+                toast.error(err?.message || 'Sign in failed');
+              }
+            } finally {
+              setPartnerSigningIn(false);
+            }
+          }}
+          disabled={partnerSigningIn}
+          aria-busy={partnerSigningIn}
+          className={`w-full relative overflow-hidden inline-flex items-center justify-center gap-2.5 font-semibold px-5 py-3 rounded-xl transition text-xs cursor-pointer shadow-xs ${
+            partnerSigningIn
+              ? 'bg-slate-800 text-slate-200 ring-2 ring-indigo-500/40 cursor-not-allowed shadow-inner'
+              : 'bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-60'
+          }`}
+        >
+          {partnerSigningIn ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
+              <span className="font-bold">Verifying Partner Account...</span>
+              {/* Indeterminate In-Flight Progress Bar */}
+              <div className="absolute bottom-0 left-0 right-0 h-1 bg-slate-950/80 overflow-hidden rounded-b-xl">
+                <div className="h-full w-1/2 bg-gradient-to-r from-indigo-500 via-purple-400 to-indigo-300 animate-progress rounded-full" />
+              </div>
+            </>
+          ) : (
+            <>
+              <img src="https://www.google.com/favicon.ico" alt="Google" className="w-4 h-4 bg-white rounded-full p-0.5" />
+              <span>Sign In as Partner</span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  if (!shop) {
+    return (
+      <div className="max-w-lg mx-auto my-12 bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-5">
+        <div className="w-12 h-12 bg-slate-100 text-slate-700 rounded-xl flex items-center justify-center mx-auto">
+          <Store className="w-6 h-6" />
+        </div>
+        <div>
+          <p className="text-xs font-medium text-slate-500">Shop Setup</p>
+          <h2 className="text-xl font-bold text-slate-900 tracking-tight mt-1">
+            Welcome, {user.displayName || 'Partner'}
+          </h2>
+          <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+            Set up your print shop profile to start receiving customer orders.
+          </p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+          <button
+            onClick={quickLaunchShop}
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-5 py-2.5 rounded-xl text-xs transition cursor-pointer"
+          >
+            <span>Quick Launch Store</span>
+          </button>
+          <Link
+            to="/shop-setup"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-5 py-2.5 rounded-xl text-xs transition cursor-pointer"
+          >
+            <Settings className="w-4 h-4" />
+            <span>Customize Profile</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5 max-w-6xl mx-auto pb-24">
+
+      {/* Branded Printable Counter QR Standee Modal */}
+      <CounterQRPosterModal
+        isOpen={showQRModal}
+        onClose={() => setShowQRModal(false)}
+        shopId={shop.id}
+        shopName={shop.name}
+        shopAddress={shop.address}
+        connectedPrinterName={editPrinters[0]?.name}
+        isPrinterOnline={isBridgeOnline}
+      />
+
+      {/* In-Dashboard Customer File Preview Modal */}
+      <FilePreviewModal
+        source={dashboardPreview?.source || null}
+        onClose={() => setDashboardPreview(null)}
+        onPrintNow={
+          dashboardPreview
+            ? () => triggerLiveAutoPrint(dashboardPreview.order, true)
+            : undefined
+        }
+      />
+
+      {/* PENDING APPROVAL HOLDING BANNER */}
+      {shop && shop.status === 'pending' && user?.email?.toLowerCase() !== 'edwinmoothedan2006@gmail.com' && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Shop Registration Under Review
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                <strong>{shop.name}</strong> is awaiting approval. You can complete your shop address, Google Maps link, and printer setup while we verify your store.
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={() => setActiveTab('settings')}
+            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition shrink-0 cursor-pointer"
+          >
+            Edit Shop Details
+          </button>
+        </div>
+      )}
+
+      {/* TOP HEADER */}
+      <header className="bg-white rounded-2xl border border-slate-200/80 px-5 py-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-11 h-11 rounded-xl bg-slate-900 text-white font-bold flex items-center justify-center text-sm shrink-0 overflow-hidden shadow-xs">
+            {shop.logo && !logoLoadFailed ? (
+              <img
+                src={shop.logo}
+                alt={shop.name}
+                onError={() => setLogoLoadFailed(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span>{shop.name ? shop.name.slice(0, 2).toUpperCase() : 'EP'}</span>
+            )}
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate notranslate" translate="no">
+                {shop.name}
+              </h1>
+              {shop.status === 'pending' && user?.email?.toLowerCase() !== 'edwinmoothedan2006@gmail.com' && (
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 shrink-0">
+                  Pending Approval
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500 truncate mt-0.5">
+              {shop.address || 'Partner Print Shop'}
+            </p>
+          </div>
+        </div>
+
+        {/* Clean Single-Row Header Actions */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={toggleShopOpenStatus}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+              shop.isOpen !== false
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+            }`}
+            title="Toggle store open or paused for customers"
+          >
+            <span className={`w-2 h-2 rounded-full ${shop.isOpen !== false ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+            <span>{shop.isOpen !== false ? 'Store Open' : 'Store Paused'}</span>
+          </button>
+
+          <button
+            onClick={() => setShowQRModal(true)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>Print Counter QR</span>
+          </button>
+        </div>
+      </header>
+
+      {/* KPI METRIC STRIP */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Today's Revenue</span>
+          <div className="mt-1 flex items-baseline justify-between">
+            <span className="text-2xl font-bold text-slate-900 tabular-nums">₹{todayRevenue.toFixed(2)}</span>
+            <span className="text-[11px] text-emerald-600 font-medium">Live</span>
+          </div>
+        </div>
+
+        <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Active Queue</span>
+          <div className="mt-1 flex items-baseline justify-between">
+            <span className="text-2xl font-bold text-slate-900 tabular-nums">{waitingOrders.length + processingOrders.length}</span>
+            <span className="text-[11px] text-slate-400 font-medium tabular-nums">
+              {waitingOrders.length} new • {processingOrders.length} printing
+            </span>
+          </div>
+        </div>
+
+        <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
+          <span className="text-xs font-medium text-slate-500">Ready for Pickup</span>
+          <div className="mt-1 flex items-baseline justify-between">
+            <span className="text-2xl font-bold text-slate-900 tabular-nums">{readyOrders.length}</span>
+            <span className="text-xs text-slate-400 tabular-nums">{completedToday.length} completed</span>
+          </div>
+        </div>
+
+        <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-500">Plan Usage</span>
+            <button
+              onClick={() => setActiveTab('plans')}
+              className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer"
+            >
+              {currentPlanConfig.name}
+            </button>
+          </div>
+          <div className="mt-1">
+            <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1 tabular-nums">
+              <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
+              <span className="text-[11px] text-slate-400 font-normal">
+                {orderLimit === null ? 'High Volume' : `${ordersRemaining} left`}
+              </span>
+            </div>
+            <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  isMonthlyLimitReached ? 'bg-rose-600' : usagePercent > 80 ? 'bg-amber-500' : 'bg-slate-900'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(4, usagePercent))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* SINGLE-ROW NAVIGATION TABS */}
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200/80 pb-2">
+        <button
+          onClick={() => setActiveTab('overview')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'overview'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Store className="w-3.5 h-3.5" />
+          <span>Orders</span>
+          {waitingOrders.length > 0 && (
+            <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded-full tabular-nums ${
+              activeTab === 'overview' ? 'bg-indigo-500 text-white' : 'bg-indigo-100 text-indigo-700'
+            }`}>
+              {waitingOrders.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('companion')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'companion'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Printer className="w-3.5 h-3.5" />
+          <span>Printers</span>
+          <span className={`w-1.5 h-1.5 rounded-full ${window.electronAPI?.isElectron || isBridgeOnline ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+        </button>
+
+        <button
+          onClick={() => setActiveTab('payments')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'payments'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <CreditCard className="w-3.5 h-3.5" />
+          <span>Settlements</span>
+          {!shop.upiId && (
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-500" title="Add UPI ID for Sunday settlements" />
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('pricing')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'pricing'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Settings className="w-3.5 h-3.5" />
+          <span>Pricing</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('settings')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'settings'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Store className="w-3.5 h-3.5" />
+          <span>Profile</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('plans')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+            activeTab === 'plans'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Crown className="w-3.5 h-3.5 text-amber-500" />
+          <span>Plans</span>
+        </button>
+      </div>
+
+      {/* TAB 1: ORDERS & QUEUE */}
+      {activeTab === 'overview' && (
+        <div className="space-y-3.5 animate-fade-in">
+          {/* Compact Printer Status Bar */}
+          <div className="bg-white rounded-xl border border-slate-200/80 px-4 py-3 shadow-xs space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  isBridgeOnline ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+                }`}>
+                  <Printer className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-slate-900 truncate">
+                      {editPrinters.length > 0 ? editPrinters[0]?.name : 'No Printer Connected'}
+                    </span>
+                    <span className={`text-[11px] font-semibold whitespace-nowrap ${
+                      isBridgeOnline ? 'text-emerald-600' : 'text-amber-600'
+                    }`}>
+                      {isBridgeOnline ? '• Connected' : '• Offline'}
+                    </span>
+                  </div>
+                  {autoPrintedCount > 0 && (
+                    <span className="text-[11px] text-slate-500 tabular-nums">
+                      {autoPrintedCount} printed this session
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-2 cursor-pointer select-none pr-1" title="Auto-print incoming orders">
+                  <span className="text-xs font-medium text-slate-600 whitespace-nowrap">Auto-Print</span>
+                  <div className="relative inline-flex items-center">
+                    <input
+                      type="checkbox"
+                      checked={autoPrintEnabled}
+                      onChange={(e) => toggleAutoPrint(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-8 h-4.5 bg-slate-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:bg-emerald-500"></div>
+                  </div>
+                </label>
+
+                {isBridgeOnline ? (
+                  <>
+                    {editPrinters.length > 0 && (
+                      <button
+                        onClick={() => testPrintDashboard(editPrinters[0]?.id)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+                      >
+                        Test Page
+                      </button>
+                    )}
+                    <button
+                      onClick={scanLocalPrintersDashboard}
+                      disabled={isScanning}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+                      <span>{isScanning ? 'Checking...' : 'Refresh'}</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => setShowBridgeModal(true)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Connect Printer</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isBridgeOnline && agentVersion && agentVersion !== AGENT_VERSION && (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                <span className="text-amber-900 font-medium">
+                  Connector update available (v{agentVersion} → v{AGENT_VERSION}) for auto-print.
+                </span>
+                <button
+                  onClick={handleQuickDownloadConnectorUpdate}
+                  className="px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-600 text-white font-semibold text-xs shrink-0 flex items-center gap-1 cursor-pointer transition"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Update (.cmd)</span>
+                </button>
+              </div>
+            )}
+
+            {lastAgentError && (
+              <div className="bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5 text-[11px] text-rose-700 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-500" />
+                <span className="truncate">{lastAgentError}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white px-3 py-2.5 rounded-xl border border-slate-200/80 shadow-xs">
+            <div className="flex flex-wrap gap-1">
+              {[
+                { id: 'all', label: 'All', count: orders.length },
+                { id: 'waiting', label: 'Waiting', count: waitingOrders.length },
+                { id: 'processing', label: 'Printing', count: processingOrders.length },
+                { id: 'ready', label: 'Ready', count: readyOrders.length },
+                { id: 'completed', label: 'Completed', count: completedToday.length },
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  onClick={() => setOrderFilter(tab.id as OrderFilter)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap tabular-nums ${
+                    orderFilter === tab.id
+                      ? 'bg-indigo-50 text-indigo-700 font-bold border border-indigo-200'
+                      : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {tab.label} ({tab.count})
+                </button>
+              ))}
+            </div>
+
+            <Link
+              to={`/shop/${shop.id}/upload`}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Test Customer Print</span>
+            </Link>
+          </div>
+
+          {/* Orders List */}
+          {filteredOrders.length === 0 ? (
+            <div className="bg-white rounded-xl border border-dashed border-slate-300 p-10 text-center flex flex-col items-center justify-center space-y-2">
+              <div className="w-10 h-10 rounded-lg bg-slate-100 text-slate-500 flex items-center justify-center mb-1">
+                <Printer className="w-5 h-5" />
+              </div>
+              <h3 className="font-semibold text-slate-900 text-sm">No print orders yet</h3>
+              <p className="text-xs text-slate-500">New customer jobs appear here automatically.</p>
+            </div>
+          ) : (
+            <div className="grid gap-3">
+              {filteredOrders.map(order => {
+                const routedPrinter = getRoutedPrinter(order);
+                const isPaid = order.status === 'Payment Complete' || order.status === 'Printing Started' || order.status === 'Ready for Pickup' || order.status === 'Completed';
+
+                return (
+                  <div 
+                    key={order.id} 
+                    className="bg-white rounded-xl border border-slate-200 p-4 hover:border-slate-300 transition flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
+                    <div className="flex-1 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono font-bold bg-slate-900 text-white px-2 py-0.5 rounded tabular-nums">
+                          #{order.token}
+                        </span>
+                        
+                        <span className={`font-semibold ${
+                          order.status === 'Completed'
+                            ? 'text-emerald-700'
+                            : order.status === 'Ready for Pickup'
+                            ? 'text-blue-700'
+                            : order.status === 'Printing Started'
+                            ? 'text-slate-900'
+                            : 'text-amber-700'
+                        }`}>
+                          {order.status}
+                        </span>
+
+                        {isPaid && (
+                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            {(order as any).paymentMode === 'testing_free' ? 'Test Mode' : 'Paid'}
+                          </span>
+                        )}
+
+                        {routedPrinter && (
+                          <span className="text-[10px] text-slate-500 font-medium hidden sm:inline">
+                            Printer: {routedPrinter.name}
+                          </span>
+                        )}
+                        
+                        <span className="text-[10px] text-slate-400 ml-auto md:ml-0">
+                          {order.createdAt ? new Date(order.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                        </span>
+                      </div>
+
+                      {/* Files list */}
+                      <div className="space-y-1.5">
+                        {order.files?.map((f, i) => {
+                          const isPurged = Boolean(order.filesPurged);
+                          const thumb = !isPurged && Array.isArray((f as any).previewPages) && (f as any).previewPages[0]
+                            ? (f as any).previewPages[0]
+                            : null;
+                          const canPreview = !isPurged && Boolean(f.fileUrl || thumb);
+
+                          return (
+                            <div key={i} className="flex items-center justify-between bg-slate-50 p-2 rounded-lg text-xs border border-slate-100 gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {thumb ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDashboardPreview({
+                                        order,
+                                        source: {
+                                          fileUrl: f.fileUrl,
+                                          fallbackPdfUrl: order.id ? `/api/companion/download-pdf/${order.id}` : undefined,
+                                          previewPages: (f as any).previewPages,
+                                          fileName: f.fileName || 'Document',
+                                          fileType: f.fileType,
+                                          settings: f.settings || order.settings,
+                                          orderToken: order.token,
+                                        },
+                                      })
+                                    }
+                                    className="w-7 h-9 rounded border border-slate-200 bg-white overflow-hidden shrink-0 cursor-pointer hover:border-indigo-400 transition"
+                                    title="Click to preview file"
+                                  >
+                                    <img src={thumb} alt="" className="w-full h-full object-cover" />
+                                  </button>
+                                ) : (
+                                  <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                )}
+                                <span className="font-medium text-slate-800 truncate">{f.fileName || 'Document'}</span>
+                                {f.settings && (
+                                  <span className="text-[10px] text-slate-500 font-normal shrink-0 hidden sm:inline">
+                                    ({f.settings.color || 'B&W'} • {f.settings.paperSize || 'A4'} • {f.settings.copies || 1} {f.settings.copies === 1 ? 'copy' : 'copies'})
+                                  </span>
+                                )}
+                              </div>
+                              {canPreview ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDashboardPreview({
+                                      order,
+                                      source: {
+                                        fileUrl: f.fileUrl,
+                                        fallbackPdfUrl: order.id ? `/api/companion/download-pdf/${order.id}` : undefined,
+                                        previewPages: (f as any).previewPages,
+                                        fileName: f.fileName || 'Document',
+                                        fileType: f.fileType,
+                                        settings: f.settings || order.settings,
+                                        orderToken: order.token,
+                                      },
+                                    })
+                                  }
+                                  className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-md shrink-0 transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span>Preview</span>
+                                </button>
+                              ) : isPurged ? (
+                                <span className="text-[10px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
+                                  Auto-cleaned
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center gap-3 text-xs text-slate-600">
+                        <span>Total: <strong className="text-slate-900 font-bold">₹{Number(order.shopNetAmount ?? order.price ?? 0).toFixed(2)}</strong></span>
+                      </div>
+                    </div>
+
+                    {/* Compact Horizontal Actions */}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
+                      <button
+                        onClick={() => compilePrintJob(order)}
+                        disabled={compilingOrderId === order.id}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {compilingOrderId === order.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+                        <span>PDF</span>
+                      </button>
+
+                      <Link
+                        to={`/order/${order.id}/cover`}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition text-center whitespace-nowrap"
+                      >
+                        Slip
+                      </Link>
+
+                      <button
+                        onClick={() => triggerLiveAutoPrint(order, true)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>{order.status === 'Printing Started' || order.status === 'Ready for Pickup' ? 'Re-Print' : 'Print Now'}</span>
+                      </button>
+
+                      {order.status === 'Printing Started' && (
+                        <button
+                          onClick={() => updateStatus(order.id!, 'Ready for Pickup')}
+                          className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Mark Ready</span>
+                        </button>
+                      )}
+
+                      {order.status === 'Ready for Pickup' && (
+                        <button
+                          onClick={() => updateStatus(order.id!, 'Completed')}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Hand Over</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+        </div>
+      )}
+
+      {/* TAB 2: EASY PRINTER CONNECTION HUB */}
+      {activeTab === 'companion' && (
+        <div className="space-y-5 animate-fade-in">
+          {/* Unified Cloud Print Relay + Auto-Start Installer Hub */}
+          <WindowsPrinterManager
+            shopId={shop.id}
+            mappedPrinters={editPrinters}
+            onRelayOnlineChange={setIsBridgeOnline}
+            onPrintersUpdated={(printers) => {
+              setEditPrinters(printers);
+              setDoc(doc(db, 'shops', shop.id), { printers, updatedAt: Date.now() }, { merge: true })
+                .catch((e) => console.error("Error updating printers:", e));
+            }}
+          />
+
+          {/* Compact Preferences & Shop Identifier Row */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="font-semibold text-slate-900 text-sm mb-0.5">Automatic Printing</h4>
+                <p className="text-xs text-slate-500">
+                  Sends incoming customer orders directly to your connected printer.
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                <input
+                  type="checkbox"
+                  checked={autoPrintEnabled}
+                  onChange={(e) => toggleAutoPrint(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-[10px] uppercase font-bold text-slate-400 block">Your Shop Identifier</span>
+                <code className="font-mono text-slate-800 font-bold text-xs truncate block mt-0.5">{shop.id}</code>
+              </div>
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(shop.id);
+                  toast.success("Shop ID copied!");
+                }}
+                className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 cursor-pointer shrink-0"
+              >
+                Copy ID
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: WEEKLY SETTLEMENTS */}
+      {activeTab === 'payments' && (
+        <div className="animate-fade-in">
+          <ShopSettlementsPanel
+            shop={shop}
+            shopId={shop.id}
+            orders={orders}
+          />
+        </div>
+      )}
+
+      {/* TAB 4: RATES & PRICING */}
+      {activeTab === 'pricing' && (
+        <div className="bg-white rounded-2xl border border-slate-200/80 p-6 shadow-xs space-y-6 animate-fade-in">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+            <div>
+              <h3 className="font-bold text-slate-900 text-base">Printing Rates Card</h3>
+              <p className="text-xs text-slate-500">Active rates charged to customers per page</p>
+            </div>
+            <Link
+              to="/dashboard/pricing"
+              className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition shadow-xs"
+            >
+              Configure Tier Discounts
+            </Link>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+              <span className="text-[11px] font-semibold text-slate-500 block">B&W Single Side</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.bwPage1 || 5}</span>
+              <span className="text-[10px] text-slate-400">per sheet</span>
+            </div>
+
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+              <span className="text-[11px] font-semibold text-slate-500 block">B&W Bulk (16+ Pages)</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.bwPage16Plus || 2}</span>
+              <span className="text-[10px] text-slate-400">discounted rate</span>
+            </div>
+
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+              <span className="text-[11px] font-semibold text-slate-500 block">Color Single Side</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage1 || 15}</span>
+              <span className="text-[10px] text-slate-400">per sheet</span>
+            </div>
+
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+              <span className="text-[11px] font-semibold text-slate-500 block">Color Bulk (16+ Pages)</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage16Plus || 8}</span>
+              <span className="text-[10px] text-slate-400">discounted rate</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: SHOP PROFILE & SETTINGS */}
+      {activeTab === 'settings' && (
+        <form onSubmit={saveSettings} className="bg-white rounded-2xl border border-slate-200/80 p-6 shadow-xs space-y-6 animate-fade-in">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+            <div>
+              <h3 className="font-bold text-slate-900 text-base">Shop Profile Settings</h3>
+              <p className="text-xs text-slate-500">Update your store details, branding, and operating schedule</p>
+            </div>
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-xs"
+            >
+              {savingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+              <span>Save Changes</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="space-y-4">
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Shop Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Correct Shop Address</label>
+                <textarea
+                  rows={3}
+                  required
+                  placeholder="Shop / Building name, street, landmark, town"
+                  value={editAddress}
+                  onChange={(e) => setEditAddress(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 resize-none transition"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">District / City</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Ernakulam"
+                    value={editDistrict}
+                    onChange={(e) => setEditDistrict(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-2 text-xs font-medium text-slate-800 transition"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">PIN Code</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={10}
+                    placeholder="e.g. 683544"
+                    value={editPinCode}
+                    onChange={(e) => setEditPinCode(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-2 text-xs font-medium text-slate-800 transition"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-slate-700">Google Maps Link</label>
+                  {editMapLink && (
+                    <a
+                      href={editMapLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] font-semibold text-indigo-600 hover:underline flex items-center gap-1"
+                    >
+                      <span>Open Link</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+                <input
+                  type="url"
+                  placeholder="Paste your Google Maps share link (https://maps.app.goo.gl/...)"
+                  value={editMapLink}
+                  onChange={(e) => {
+                    const link = e.target.value;
+                    setEditMapLink(link);
+                    const match =
+                      link.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) ||
+                      link.match(/[?&](?:q|ll)=(-?\d+\.\d+),(-?\d+\.\d+)/) ||
+                      link.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+                    if (match) {
+                      const lat = parseFloat(match[1]);
+                      const lng = parseFloat(match[2]);
+                      if (!isNaN(lat) && !isNaN(lng)) {
+                        setEditLocation({ lat, lng });
+                      }
+                    }
+                  }}
+                  className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Open Google Maps → tap your shop → Share → Copy link and paste it here.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Opening Time</label>
+                  <input
+                    type="time"
+                    value={editOpeningHours.open}
+                    onChange={(e) => setEditOpeningHours({ ...editOpeningHours, open: e.target.value })}
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-1.5 text-xs text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Closing Time</label>
+                  <input
+                    type="time"
+                    value={editOpeningHours.close}
+                    onChange={(e) => setEditOpeningHours({ ...editOpeningHours, close: e.target.value })}
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-1.5 text-xs text-slate-800"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Store Logo</label>
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                    {editLogo && !logoLoadFailed ? (
+                      <img
+                        src={editLogo}
+                        alt={editName || 'Shop'}
+                        onError={() => setLogoLoadFailed(true)}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <ImageIcon className="w-5 h-5 text-slate-300" />
+                    )}
+                  </div>
+                  <input 
+                    type="file" 
+                    accept="image/*" 
+                    ref={fileInputRef} 
+                    onChange={handleLogoUploadDashboard} 
+                    className="hidden" 
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                  >
+                    Change Logo
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Store Banner</label>
+                <div className="w-full h-20 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden relative">
+                  {editCover ? (
+                    <img src={editCover} alt="Cover" className="w-full h-full object-cover" />
+                  ) : (
+                    <span className="text-[11px] text-slate-400">No cover image uploaded</span>
+                  )}
+                </div>
+                <input 
+                  type="file" 
+                  accept="image/*" 
+                  ref={coverInputRef} 
+                  onChange={handleCoverUploadDashboard} 
+                  className="hidden" 
+                />
+                <button
+                  type="button"
+                  onClick={() => coverInputRef.current?.click()}
+                  className="mt-2 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                >
+                  Upload Banner
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-3 border-t border-slate-100">
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50 shadow-xs"
+            >
+              {savingSettings ? 'Saving...' : 'Save Profile Settings'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 6: PARTNER MEMBERSHIP PLANS */}
+      {activeTab === 'plans' && shop && (
+        <div className="animate-fade-in">
+          <PartnerPlansDashboardView 
+            shop={shop} 
+            user={user} 
+            onPlanUpdated={() => {
+              // Automatically updates via onSnapshot
+            }} 
+          />
+        </div>
+      )}
+
+      {/* Print Bridge Assistant Modal */}
+      <PrintBridgeModal
+        isOpen={showBridgeModal}
+        onClose={() => setShowBridgeModal(false)}
+        shopId={shop.id}
+        shopName={shop.name}
+        mappedPrinters={editPrinters}
+        onRelayOnlineChange={setIsBridgeOnline}
+        onPrintersImported={handlePrintersImportedDashboard}
+        onPrintersUpdated={(printers) => {
+          setEditPrinters(printers);
+          setDoc(doc(db, 'shops', shop.id), { printers, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+        }}
+      />
+    </div>
+  );
+}

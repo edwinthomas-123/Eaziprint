@@ -1,0 +1,9 @@
+node_modules/
+dist-electron/
+.git/
+.github/
+*.log
+coverage/
+.DS_Store
+uploads/*
+!uploads/.gitkeep

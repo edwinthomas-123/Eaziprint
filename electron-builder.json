@@ -1,0 +1,35 @@
+{
+  "appId": "com.eaziprints.desktop",
+  "productName": "EaziPrints Desktop",
+  "directories": {
+    "output": "dist-electron"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "package.json",
+    "firebase-applet-config.json"
+  ],
+  "extraMetadata": {
+    "main": "electron/main.cjs"
+  },
+  "protocols": [
+    {
+      "name": "EaziPrints Desktop Auth",
+      "schemes": ["eaziprints", "printhub"]
+    }
+  ],
+  "win": {
+    "target": ["nsis", "portable"],
+    "requestedExecutionLevel": "asInvoker"
+  },
+  "mac": {
+    "target": ["dmg", "zip"],
+    "category": "public.app-category.business"
+  },
+  "nsis": {
+    "oneClick": false,
+    "createDesktopShortcut": true,
+    "shortcutName": "EaziPrints Desktop"
+  }
+}
