@@ -35,7 +35,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
   
   // Arrangement details
   const [split2Style, setSplit2Style] = useState<'vertical' | 'horizontal'>('vertical'); // 2 images: top/bottom or left/right
-  const [fitMode, setFitMode] = useState<'fit' | 'fill'>('fit'); // Fit without crop vs fill cell
+  const [fitMode, setFitMode] = useState<'fit' | 'fill' | 'custom'>('fit'); // Fit without crop, fill cell, or custom zoom size
+  const [customPhotoScale, setCustomPhotoScale] = useState<number>(125); // 50% to 200% custom photo scale inside each collage slot
   const [borderStyle, setBorderStyle] = useState<'neat' | 'polaroid' | 'none'>('neat');
   const [orientation, setOrientation] = useState<'Portrait' | 'Landscape'>('Portrait');
   
@@ -362,7 +363,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
           photoAreaH,
           fitMode,
           imgItem.rotation,
-          colorMode
+          colorMode,
+          customPhotoScale
         );
       } else {
         // Subtle light slot boundary on live preview only (printed PDF stays pure white)
@@ -376,7 +378,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
 
         // Small breathing room inside cell in 'fit' mode (except edge-to-edge) so full images stay crisp inside their own equal area
         const innerPad =
-          fitMode === 'fit' && borderStyle === 'neat'
+          (fitMode === 'fit' || fitMode === 'custom') && borderStyle === 'neat'
             ? Math.round(1.2 * scaleFactor)
             : 0;
         const boxX = cellX + innerPad;
@@ -397,7 +399,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
           boxH,
           fitMode,
           imgItem.rotation,
-          colorMode
+          colorMode,
+          customPhotoScale
         );
       }
 
@@ -430,6 +433,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     orientation,
     borderStyle,
     fitMode,
+    customPhotoScale,
     colorMode,
   ]);
 
@@ -516,9 +520,10 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     by: number,
     bw: number,
     bh: number,
-    mode: 'fit' | 'fill',
+    mode: 'fit' | 'fill' | 'custom',
     rotation: number,
-    color: 'Color' | 'Black & White'
+    color: 'Color' | 'Black & White',
+    customScalePct = 100
   ) => {
     // If Black & White, use grayscale filter
     if (color === 'Black & White') {
@@ -536,6 +541,9 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     let scale = 1;
     if (mode === 'fill') {
       scale = Math.max(bw / origW, bh / origH);
+    } else if (mode === 'custom') {
+      const safePct = Math.max(50, Math.min(200, Number(customScalePct || 100)));
+      scale = Math.min(bw / origW, bh / origH) * (safePct / 100);
     } else {
       scale = Math.min(bw / origW, bh / origH);
     }
@@ -828,28 +836,38 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
               {/* Photo Fit Mode */}
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Image Fit
+                  Image Fit &amp; Size
                 </label>
-                <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl">
+                <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-xl">
                   <button
                     type="button"
                     onClick={() => setFitMode('fit')}
-                    className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
+                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
                       fitMode === 'fit' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
                     }`}
                     title="Show complete uncropped image inside its own equal area"
                   >
-                    Full Image
+                    Full
                   </button>
                   <button
                     type="button"
                     onClick={() => setFitMode('fill')}
-                    className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
+                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
                       fitMode === 'fill' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
                     }`}
                     title="Crop edges to fill the entire cell"
                   >
-                    Crop to Fill
+                    Fill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFitMode('custom')}
+                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
+                      fitMode === 'custom' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600'
+                    }`}
+                    title="Increase or adjust custom photo size with live preview"
+                  >
+                    Custom
                   </button>
                 </div>
               </div>
@@ -897,6 +915,73 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                 </select>
               </div>
             </div>
+
+            {fitMode === 'custom' && (
+              <div className="p-3.5 bg-indigo-50/60 border border-indigo-200/80 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-indigo-950">
+                    Custom Photo Size (Live Preview)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
+                      {customPhotoScale}%
+                    </span>
+                    {customPhotoScale !== 100 && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomPhotoScale(100)}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-indigo-700 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCustomPhotoScale((s) => Math.max(50, s - 10))}
+                    className="w-8 h-8 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 font-bold flex items-center justify-center transition cursor-pointer shrink-0"
+                    title="Decrease size"
+                  >
+                    -
+                  </button>
+                  <input
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    value={customPhotoScale}
+                    onChange={(e) => setCustomPhotoScale(Number(e.target.value))}
+                    className="flex-1 accent-indigo-600 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setCustomPhotoScale((s) => Math.min(200, s + 10))}
+                    className="w-8 h-8 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center transition cursor-pointer shrink-0"
+                    title="Increase size"
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[75, 100, 125, 150, 175, 200].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setCustomPhotoScale(preset)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer tabular-nums ${
+                        customPhotoScale === preset
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Step 4: Standard Print Settings (Color, Paper, Copies) */}

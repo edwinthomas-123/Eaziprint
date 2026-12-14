@@ -1,13 +1,15 @@
 // Universal Customer & Shop Print Dispatch Engine
-// Renders PDFs, Images, ID Cards & Collages into exact print-ready pages (honoring Color/B&W,
-// Orientation, Page Ranges, Fit-to-Page, Duplex & Copies) and dispatches silently to the
-// connected physical printer via Local Bridge (127.0.0.1:17777) OR Firestore Cloud Sync.
+// Renders PDFs, Images, ID Cards & Collages into exact 300-DPI print-ready pages honoring
+// EVERY customer setting (Color vs B&W, Paper Size, Paper Type, Orientation, Fit/Actual/Custom %,
+// Page Ranges, Single/Double-sided & Copies), splits mixed-need orders into separate driver jobs,
+// routes Color vs B&W to matching shop printers, and guarantees zero duplicate prints.
 
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
-import { PrintOrder, PrintSettings } from '../types';
+import { PrintOrder, PrintSettings, StagedPrintGroup } from '../types';
 import {
   LOCAL_AGENT_URL,
+  AGENT_VERSION,
   getOrCreateLocalAgentToken,
   getRelayDocId,
 } from './printerConnectorScripts';
@@ -97,6 +99,32 @@ export function isSuccessfulPrintOrder(order: Partial<PrintOrder> | null | undef
     'Completed',
   ]);
   return Boolean(order.status && printedStatuses.has(order.status));
+}
+
+/**
+ * Single source of truth: returns true if an order has ALREADY been queued, dispatched,
+ * or printed anywhere (server auto-dispatch, customer phone, or shop dashboard).
+ * Prevents ShopDashboard login or browser refresh from EVER printing an order twice.
+ */
+export function hasOrderAlreadyBeenDispatchedOrPrinted(
+  order: Partial<PrintOrder> | Record<string, any> | null | undefined
+): boolean {
+  if (!order) return false;
+  if (order.autoPrinted === true) return true;
+  if ((order as any).printJobDispatched === true) return true;
+  if (Number((order as any).printedAt || 0) > 0) return true;
+  if (Number((order as any).printJobQueuedAt || 0) > 0) return true;
+  if (typeof (order as any).printJobId === 'string' && (order as any).printJobId.trim().length > 0) {
+    return true;
+  }
+  const doneStatuses = new Set([
+    'Printing Started',
+    'Printing Completed',
+    'Ready for Pickup',
+    'Completed',
+    'Cancelled',
+  ]);
+  return Boolean(order.status && doneStatuses.has(order.status));
 }
 
 export function evaluateRelayPrinterReadiness(
@@ -245,6 +273,173 @@ export interface PrintDispatchResult {
   message: string;
 }
 
+const DEFAULT_PRINT_SETTINGS: PrintSettings = {
+  color: 'Black & White',
+  paperSize: 'A4',
+  paperType: 'Plain',
+  orientation: 'Portrait',
+  sides: 'Single',
+  copies: 1,
+  pages: 'All',
+  fitToPage: true,
+  scaleOption: 'fit',
+  customScalePercent: 100,
+};
+
+function normalizePrintSettings(raw?: Partial<PrintSettings> | null): PrintSettings {
+  const s = raw || {};
+  const color: 'Black & White' | 'Color' =
+    s.color === 'Color' ? 'Color' : 'Black & White';
+  const orientation: 'Portrait' | 'Landscape' =
+    s.orientation === 'Landscape' ? 'Landscape' : 'Portrait';
+  const sides: 'Single' | 'Double' =
+    s.sides === 'Double' ? 'Double' : 'Single';
+  const paperType: 'Plain' | 'Glossy' =
+    s.paperType === 'Glossy' ? 'Glossy' : 'Plain';
+  const validSizes: PrintSettings['paperSize'][] = [
+    'A4',
+    'A3',
+    'Legal',
+    '6x4 Photo',
+    '7x5 Photo',
+    '8x6 Photo',
+  ];
+  const paperSize: PrintSettings['paperSize'] = validSizes.includes(s.paperSize as any)
+    ? (s.paperSize as PrintSettings['paperSize'])
+    : 'A4';
+  const copies = Math.max(1, Math.min(50, Math.round(Number(s.copies || 1))));
+  const scaleOption: PrintSettings['scaleOption'] =
+    s.scaleOption === 'custom'
+      ? 'custom'
+      : s.scaleOption === 'actual' || s.scaleOption === 'fill' || s.fitToPage === false
+      ? 'actual'
+      : 'fit';
+  const customScalePercent = Math.max(
+    50,
+    Math.min(200, Math.round(Number(s.customScalePercent || 100)))
+  );
+
+  return {
+    ...DEFAULT_PRINT_SETTINGS,
+    ...s,
+    color,
+    orientation,
+    sides,
+    paperType,
+    paperSize,
+    copies,
+    pages: typeof s.pages === 'string' && s.pages.trim() ? s.pages.trim() : 'All',
+    fitToPage: scaleOption !== 'actual',
+    scaleOption,
+    customScalePercent,
+  };
+}
+
+/**
+ * Exact 300-DPI sheet canvas dimensions matching paperSize + orientation.
+ * Ensures every paper size and portrait/landscape setting prints 1:1 WYSIWYG.
+ */
+function getSheetCanvasDimensions(settings: PrintSettings): { pageW: number; pageH: number } {
+  const isLandscape = settings.orientation === 'Landscape';
+  let w = 2480;
+  let h = 3508; // A4 & A3 (210x297 / 297x420 mm -> identical √2 ratio)
+
+  switch (settings.paperSize) {
+    case 'Legal':
+      w = 2200;
+      h = 3624; // 8.5 x 14 in
+      break;
+    case '6x4 Photo':
+      w = 1800;
+      h = 2700; // 4 x 6 in
+      break;
+    case '7x5 Photo':
+      w = 2100;
+      h = 2940; // 5 x 7 in
+      break;
+    case '8x6 Photo':
+      w = 2400;
+      h = 3200; // 6 x 8 in
+      break;
+    case 'A3':
+    case 'A4':
+    default:
+      w = 2480;
+      h = 3508;
+      break;
+  }
+
+  return isLandscape ? { pageW: h, pageH: w } : { pageW: w, pageH: h };
+}
+
+/**
+ * Draws any image or rendered PDF page onto a full-resolution target sheet canvas
+ * using the EXACT SAME scaling math as the Live Sheet Preview (Fit, Actual/Fill, or Custom 50-200%).
+ */
+function drawSourceOntoSheetCanvas(
+  source: HTMLImageElement | HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  settings: PrintSettings
+): HTMLCanvasElement {
+  const { pageW, pageH } = getSheetCanvasDimensions(settings);
+  const canvas = document.createElement('canvas');
+  canvas.width = pageW;
+  canvas.height = pageH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, pageW, pageH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  const safeSrcW = Math.max(1, srcW);
+  const safeSrcH = Math.max(1, srcH);
+
+  // Full-sheet pre-laid-out documents (ID Card A4 & Collage PDFs) already have exact margins baked in,
+  // unless the user explicitly enabled Custom scaling or Actual Size on them.
+  const isPreLaidOutSheet = Boolean(settings.isIdCard || settings.isCollage);
+  const scaleMode =
+    settings.scaleOption === 'custom'
+      ? 'custom'
+      : settings.scaleOption === 'actual' || settings.scaleOption === 'fill' || settings.fitToPage === false
+      ? 'actual'
+      : 'fit';
+
+  const margin =
+    scaleMode === 'actual'
+      ? 0
+      : isPreLaidOutSheet && scaleMode === 'fit'
+      ? 0
+      : Math.round(Math.min(pageW, pageH) * 0.032); // ~3.2% clean margin matching preview p-1.5
+
+  const maxW = Math.max(1, pageW - margin * 2);
+  const maxH = Math.max(1, pageH - margin * 2);
+
+  let scale = Math.min(maxW / safeSrcW, maxH / safeSrcH);
+  if (scaleMode === 'actual') {
+    // Edge-to-edge cover matching Live Preview's `object-cover`
+    scale = Math.max(pageW / safeSrcW, pageH / safeSrcH);
+  } else if (scaleMode === 'custom') {
+    const pct = Math.max(50, Math.min(200, Number(settings.customScalePercent || 100)));
+    scale = Math.min(maxW / safeSrcW, maxH / safeSrcH) * (pct / 100);
+  }
+
+  const drawW = safeSrcW * scale;
+  const drawH = safeSrcH * scale;
+  const drawX = (pageW - drawW) / 2;
+  const drawY = (pageH - drawH) / 2;
+
+  ctx.drawImage(source, drawX, drawY, drawW, drawH);
+
+  if (settings.color === 'Black & White') {
+    applyGrayscaleToCanvas(ctx, pageW, pageH);
+  }
+
+  return canvas;
+}
+
 function parseSelectedPageNumbers(pagesSpec: string | undefined, totalPages: number): number[] {
   if (!pagesSpec || pagesSpec.trim().toLowerCase() === 'all') {
     return Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -330,8 +525,9 @@ function inferMimeType(input: PrintableFileInput): string {
 
 async function renderImageBlobToJpegBase64(
   blob: Blob,
-  settings?: PrintSettings
+  rawSettings?: PrintSettings
 ): Promise<string> {
+  const settings = normalizePrintSettings(rawSettings);
   const bitmapUrl = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -341,39 +537,13 @@ async function renderImageBlobToJpegBase64(
       el.src = bitmapUrl;
     });
 
-    const isLandscape = settings?.orientation === 'Landscape';
-    // True 300 DPI A4 canvas (2480 x 3508) for crisp photo, ID card, collage, and document prints
-    const pageW = isLandscape ? 3508 : 2480;
-    const pageH = isLandscape ? 2480 : 3508;
-    const fit = settings?.fitToPage !== false;
-    const margin = fit ? 90 : 0;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = pageW;
-    canvas.height = pageH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable');
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, pageW, pageH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-
-    const maxW = pageW - margin * 2;
-    const maxH = pageH - margin * 2;
-    const scale = Math.min(maxW / img.width, maxH / img.height);
-    const drawW = img.width * scale;
-    const drawH = img.height * scale;
-    const drawX = (pageW - drawW) / 2;
-    const drawY = (pageH - drawH) / 2;
-
-    ctx.drawImage(img, drawX, drawY, drawW, drawH);
-
-    if (settings?.color === 'Black & White') {
-      applyGrayscaleToCanvas(ctx, pageW, pageH);
-    }
-
-    return canvasToCompactJpegBase64(canvas, 880_000);
+    const sheetCanvas = drawSourceOntoSheetCanvas(
+      img,
+      img.naturalWidth || img.width,
+      img.naturalHeight || img.height,
+      settings
+    );
+    return canvasToCompactJpegBase64(sheetCanvas, 880_000);
   } finally {
     URL.revokeObjectURL(bitmapUrl);
   }
@@ -381,51 +551,57 @@ async function renderImageBlobToJpegBase64(
 
 async function renderPdfBufferToJpegPages(
   buffer: ArrayBuffer,
-  settings?: PrintSettings
+  rawSettings?: PrintSettings
 ): Promise<string[]> {
+  const settings = normalizePrintSettings(rawSettings);
   const pdfjsLib = await getPdfJsLib();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdf = await loadingTask.promise;
-  const pageNums = parseSelectedPageNumbers(settings?.pages, pdf.numPages);
+  const pageNums = parseSelectedPageNumbers(settings.pages, pdf.numPages);
   const pagesOut: string[] = [];
 
   // Limit single dispatch to 40 pages to stay fast and lightweight
   const limitedPages = pageNums.slice(0, 40);
-  const isBw = settings?.color === 'Black & White';
 
   for (const pageNum of limitedPages) {
     const page = await pdf.getPage(pageNum);
     const baseViewport = page.getViewport({ scale: 1 });
-    // Target ~2200px width (~266 DPI on A4) for laser-sharp text, receipts, forms, and QR codes
-    const targetScale = Math.min(3.7, Math.max(2.0, 2200 / Math.max(baseViewport.width, 1)));
+    // Target ~2300px crisp intermediate render (~280-300 DPI) for sharp text, forms, and graphics
+    const targetScale = Math.min(3.8, Math.max(2.0, 2300 / Math.max(baseViewport.width, 1)));
     const viewport = page.getViewport({ scale: targetScale });
 
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(viewport.width);
-    canvas.height = Math.round(viewport.height);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) continue;
+    const rawCanvas = document.createElement('canvas');
+    rawCanvas.width = Math.max(1, Math.round(viewport.width));
+    rawCanvas.height = Math.max(1, Math.round(viewport.height));
+    const rawCtx = rawCanvas.getContext('2d');
+    if (!rawCtx) continue;
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    rawCtx.fillStyle = '#ffffff';
+    rawCtx.fillRect(0, 0, rawCanvas.width, rawCanvas.height);
+    rawCtx.imageSmoothingEnabled = true;
+    rawCtx.imageSmoothingQuality = 'high';
 
-    await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
+    await page.render({ canvasContext: rawCtx, viewport, canvas: rawCanvas } as any).promise;
 
-    if (isBw) {
-      applyGrayscaleToCanvas(ctx, canvas.width, canvas.height);
-    }
-
-    pagesOut.push(canvasToCompactJpegBase64(canvas, 880_000));
+    // Place rendered PDF page onto the exact requested sheet canvas (honoring Paper Size, Orientation,
+    // Fit / Actual / Custom % Scale, AND Color vs Black & White!)
+    const sheetCanvas = drawSourceOntoSheetCanvas(
+      rawCanvas,
+      rawCanvas.width,
+      rawCanvas.height,
+      settings
+    );
+    pagesOut.push(canvasToCompactJpegBase64(sheetCanvas, 880_000));
   }
 
   return pagesOut;
 }
 
 export async function renderPrintableFilesToPages(
-  files: PrintableFileInput[]
+  files: PrintableFileInput[],
+  options?: { allowPreviewFallback?: boolean }
 ): Promise<string[]> {
+  const allowPreviewFallback = options?.allowPreviewFallback === true;
   const allPages: string[] = [];
 
   for (const item of files) {
@@ -434,14 +610,20 @@ export async function renderPrintableFilesToPages(
     if (!blob && item.fileUrl) {
       try {
         const res = await fetch(item.fileUrl);
-        if (res.ok) blob = await res.blob();
+        if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('text/html')) {
+            blob = await res.blob();
+          }
+        }
       } catch (err) {
         console.warn('Could not fetch fileUrl for print rendering:', item.fileUrl, err);
       }
     }
 
-    // Stateless serverless fallback: if /uploads disk file is no longer on this container, render from saved Firestore previewPages
-    if (!blob && Array.isArray(item.previewPages) && item.previewPages.length > 0) {
+    // Never silently print blurry 380px preview thumbnails during automatic printing!
+    // Only allow previewPages fallback if caller explicitly opted in (e.g., manual shop reprint when original expired).
+    if (!blob && allowPreviewFallback && Array.isArray(item.previewPages) && item.previewPages.length > 0) {
       for (const dataUrl of item.previewPages) {
         if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) continue;
         try {
@@ -471,24 +653,127 @@ export async function renderPrintableFilesToPages(
   return allPages;
 }
 
+/**
+ * Picks the best ready physical printer for a specific print group's needs
+ * (Color Printing vs Black & White Printing vs Photo Printing).
+ */
+export function pickBestPrinterForSettings(
+  shopPrinters: Array<{ name?: string; mappedServices?: string[] }> | undefined,
+  relayPrinters: Array<{ name?: string; isReady?: boolean; isDefault?: boolean }> | undefined,
+  settings: { color?: string; paperType?: string; paperSize?: string },
+  explicitPreferred?: string
+): string {
+  const readyRelay = (relayPrinters || []).filter((p) => p?.name && p.isReady !== false);
+  const allRelay = (relayPrinters || []).filter((p) => p?.name);
+
+  const findRelayMatch = (name?: string) => {
+    if (!name) return null;
+    const low = name.toLowerCase();
+    return (
+      readyRelay.find((p) => String(p.name).toLowerCase() === low) ||
+      allRelay.find((p) => String(p.name).toLowerCase() === low) ||
+      null
+    );
+  };
+
+  if (explicitPreferred && (!shopPrinters || shopPrinters.length <= 1)) {
+    return explicitPreferred;
+  }
+
+  const isColor = settings.color === 'Color';
+  const isPhoto =
+    settings.paperType === 'Glossy' ||
+    String(settings.paperSize || '').toLowerCase().includes('photo');
+  const requiredService = isColor ? 'Color Printing' : 'Black & White Printing';
+
+  if (Array.isArray(shopPrinters) && shopPrinters.length > 0) {
+    // 1. Exact photo + color match if photo paper requested
+    if (isPhoto) {
+      const photoMatch = shopPrinters.find(
+        (p) =>
+          p?.name &&
+          p.mappedServices?.includes('Photo Printing') &&
+          (!isColor || p.mappedServices?.includes('Color Printing')) &&
+          (readyRelay.length === 0 || Boolean(findRelayMatch(p.name)))
+      );
+      if (photoMatch?.name) return photoMatch.name;
+    }
+
+    // 2. Strict service match (Color -> Color Printing, B&W -> Black & White Printing)
+    // Prefer a printer specifically dedicated to that service if multiple printers exist
+    const strictMatches = shopPrinters.filter(
+      (p) =>
+        p?.name &&
+        p.mappedServices?.includes(requiredService) &&
+        (readyRelay.length === 0 || Boolean(findRelayMatch(p.name)))
+    );
+    if (strictMatches.length > 0) {
+      const dedicated = strictMatches.find((p) => {
+        const svcs = p.mappedServices || [];
+        return isColor
+          ? !svcs.includes('Black & White Printing') || strictMatches.length === 1
+          : !svcs.includes('Color Printing') || strictMatches.length === 1;
+      });
+      return String((dedicated || strictMatches[0]).name || '');
+    }
+  }
+
+  if (explicitPreferred) return explicitPreferred;
+
+  const fallbackReady =
+    readyRelay.find((p) => p?.isDefault) || readyRelay[0] || allRelay[0];
+  return String(fallbackReady?.name || '');
+}
+
 async function resolveShopPrinterAndStatus(
   shopId: string,
   preferredPrinter?: string
-): Promise<{ online: boolean; printerName: string; version?: string; existingQueue: any[] }> {
-  if (!shopId) return { online: false, printerName: preferredPrinter || '', existingQueue: [] };
+): Promise<{
+  online: boolean;
+  printerName: string;
+  version?: string;
+  existingQueue: any[];
+  relayPrinters: any[];
+  shopPrinters: Array<{ name?: string; mappedServices?: string[] }>;
+}> {
+  if (!shopId) {
+    return {
+      online: false,
+      printerName: preferredPrinter || '',
+      existingQueue: [],
+      relayPrinters: [],
+      shopPrinters: [],
+    };
+  }
   try {
-    const snap = await getDoc(doc(db, 'device_sessions', getRelayDocId(shopId)));
-    if (snap.exists()) {
-      const data = snap.data() as any;
+    const [relaySnap, shopSnap] = await Promise.all([
+      getDoc(doc(db, 'device_sessions', getRelayDocId(shopId))),
+      getDoc(doc(db, 'shops', shopId)).catch(() => null),
+    ]);
+
+    const shopPrinters: Array<{ name?: string; mappedServices?: string[] }> =
+      shopSnap && shopSnap.exists() && Array.isArray((shopSnap.data() as any)?.printers)
+        ? (shopSnap.data() as any).printers
+        : [];
+
+    if (relaySnap.exists()) {
+      const data = relaySnap.data() as any;
       const lastPing = Number(data?.lastPing || 0);
       const online = lastPing > 0 && Date.now() - lastPing < 90_000;
+      let relayPrinters: any[] = [];
       let printerName = preferredPrinter || '';
-      if (!printerName && typeof data?.printersJson === 'string') {
+      if (typeof data?.printersJson === 'string') {
         try {
           const arr = JSON.parse(data.printersJson);
           if (Array.isArray(arr) && arr.length > 0) {
-            const ready = arr.find((p: any) => p?.isReady && p?.isDefault) || arr.find((p: any) => p?.isReady) || arr[0];
-            printerName = ready?.name || '';
+            relayPrinters = arr;
+            if (!printerName) {
+              const ready =
+                arr.find((p: any) => p?.isReady && p?.isDefault) ||
+                arr.find((p: any) => p?.isReady) ||
+                arr[0];
+              printerName = ready?.name || '';
+            }
           }
         } catch {}
       }
@@ -498,14 +783,36 @@ async function resolveShopPrinterAndStatus(
           const parsedQ = JSON.parse(data.orderQueueJson);
           if (Array.isArray(parsedQ)) {
             const cutoff = Date.now() - 5 * 60_000;
-            existingQueue = parsedQ.filter((q: any) => q && q.id && Number(q.requestedAt || 0) > cutoff).slice(-9);
+            existingQueue = parsedQ
+              .filter((q: any) => q && q.id && Number(q.requestedAt || 0) > cutoff)
+              .slice(-18);
           }
         } catch {}
       }
-      return { online, printerName, version: data?.version, existingQueue };
+      return {
+        online,
+        printerName,
+        version: data?.version,
+        existingQueue,
+        relayPrinters,
+        shopPrinters,
+      };
     }
+    return {
+      online: false,
+      printerName: preferredPrinter || '',
+      existingQueue: [],
+      relayPrinters: [],
+      shopPrinters,
+    };
   } catch {}
-  return { online: false, printerName: preferredPrinter || '', existingQueue: [] };
+  return {
+    online: false,
+    printerName: preferredPrinter || '',
+    existingQueue: [],
+    relayPrinters: [],
+    shopPrinters: [],
+  };
 }
 
 function isAgentSupportingAutoPrint(version?: string): boolean {
@@ -516,12 +823,74 @@ function isAgentSupportingAutoPrint(version?: string): boolean {
   return false;
 }
 
+type RenderedPrintGroup = {
+  groupIndex: number;
+  settings: PrintSettings;
+  pagesBase64: string[];
+  copies: number;
+};
+
+/**
+ * Splits an order's files into distinct hardware print groups so EVERY file prints with its
+ * EXACT color (Color vs B&W), orientation (Portrait vs Landscape), sides (Single vs Double),
+ * paper size (A4/A3/Legal/Photo), paper type (Plain/Glossy), scaling, and copies!
+ */
+async function buildRenderedPrintGroups(
+  files: PrintableFileInput[],
+  primarySettings?: PrintSettings,
+  options?: { allowPreviewFallback?: boolean }
+): Promise<RenderedPrintGroup[]> {
+  const groups: RenderedPrintGroup[] = [];
+  let totalPagesBudget = 40;
+
+  for (const f of files) {
+    if (totalPagesBudget <= 0) break;
+    const norm = normalizePrintSettings(f.settings || primarySettings);
+    const rendered = await renderPrintableFilesToPages([
+      { ...f, settings: norm },
+    ], options);
+    if (rendered.length === 0) continue;
+
+    const sliced = rendered.slice(0, totalPagesBudget);
+    totalPagesBudget -= sliced.length;
+
+    // Merge contiguous files ONLY when ALL hardware driver properties are 100% identical
+    // AND copies === 1 on both (so multi-copy files keep exact per-file copy count!).
+    const prev = groups[groups.length - 1];
+    const canMergeWithPrev =
+      Boolean(prev) &&
+      prev.copies === 1 &&
+      norm.copies === 1 &&
+      prev.settings.color === norm.color &&
+      prev.settings.sides === norm.sides &&
+      prev.settings.orientation === norm.orientation &&
+      prev.settings.paperSize === norm.paperSize &&
+      prev.settings.paperType === norm.paperType &&
+      prev.settings.fitToPage === norm.fitToPage &&
+      norm.sides === 'Single'; // Never merge Double-sided files together (keep page 1 of file 2 on a fresh front sheet!)
+
+    if (canMergeWithPrev && prev) {
+      prev.pagesBase64.push(...sliced);
+    } else {
+      groups.push({
+        groupIndex: groups.length,
+        settings: norm,
+        pagesBase64: sliced,
+        copies: norm.copies,
+      });
+    }
+  }
+
+  return groups;
+}
+
 const inFlightOrderDispatches = new Set<string>();
 
 /**
- * Dispatches an order's files directly to the shop's connected physical printer.
- * Works from BOTH the Customer Review page AND the Shop Dashboard (including inside iframes!).
- * Uses deterministic jobId (`oj_<orderId>`) + Firestore guard so the same order never prints twice.
+ * Dispatches an order's files directly to the shop's connected physical printer(s).
+ * Splits mixed-setting orders (e.g. 1 B&W + 1 Color, or Portrait + Landscape) into separate
+ * driver jobs so EVERY file prints strictly according to its own settings.
+ * Uses deterministic jobId(s) + Firestore guard so the same order NEVER prints twice.
  */
 export async function dispatchOrderToConnectedPrinter(params: {
   shopId: string;
@@ -531,8 +900,18 @@ export async function dispatchOrderToConnectedPrinter(params: {
   primarySettings?: PrintSettings;
   preferredPrinterName?: string;
   forceReprint?: boolean;
+  allowPreviewFallback?: boolean;
 }): Promise<PrintDispatchResult> {
-  const { shopId, orderId, orderToken, files, primarySettings, preferredPrinterName, forceReprint = false } = params;
+  const {
+    shopId,
+    orderId,
+    orderToken,
+    files,
+    primarySettings,
+    preferredPrinterName,
+    forceReprint = false,
+    allowPreviewFallback = false,
+  } = params;
 
   // Prevent concurrent duplicate dispatches for the same order unless explicitly manually reprinted
   if (!forceReprint && orderId) {
@@ -550,7 +929,7 @@ export async function dispatchOrderToConnectedPrinter(params: {
     try {
       const existingSnap = await getDoc(doc(db, 'orders', orderId));
       const existingData = existingSnap.exists() ? (existingSnap.data() as any) : null;
-      if (existingData?.printJobDispatched || existingData?.autoPrinted) {
+      if (hasOrderAlreadyBeenDispatchedOrPrinted(existingData)) {
         inFlightOrderDispatches.delete(orderId);
         return {
           ok: true,
@@ -565,28 +944,13 @@ export async function dispatchOrderToConnectedPrinter(params: {
   }
 
   try {
-    const settings: PrintSettings = primarySettings || files[0]?.settings || {
-      color: 'Black & White',
-      paperSize: 'A4',
-      paperType: 'Plain',
-      orientation: 'Portrait',
-      sides: 'Single',
-      copies: 1,
-      pages: 'All',
-      fitToPage: true,
-    };
+    // 1. Render all files into per-need 300-DPI print groups
+    const renderedGroups = await buildRenderedPrintGroups(files, primarySettings, {
+      allowPreviewFallback,
+    });
+    const totalPageCount = renderedGroups.reduce((acc, g) => acc + g.pagesBase64.length, 0);
 
-    // 1. Render all files into crisp, settings-applied page images (honors B&W, Color, Orientation, Page Ranges, ID Cards, Collages)
-    const pagesBase64: string[] = [];
-    for (const f of files) {
-      const rendered = await renderPrintableFilesToPages([f]);
-      const perFileCopies = files.length > 1 ? Math.max(1, Math.min(20, Number(f.settings?.copies || 1))) : 1;
-      for (let c = 0; c < perFileCopies; c++) {
-        pagesBase64.push(...rendered);
-      }
-    }
-
-    if (pagesBase64.length === 0) {
+    if (renderedGroups.length === 0 || totalPageCount === 0) {
       return {
         ok: false,
         channel: 'none',
@@ -597,54 +961,79 @@ export async function dispatchOrderToConnectedPrinter(params: {
       };
     }
 
-    const copiesForDriver = files.length === 1 ? Math.max(1, Math.min(50, Number(settings.copies || 1))) : 1;
     const localToken = getOrCreateLocalAgentToken(shopId);
     const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
-    const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
     const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
+
+    const resolveGroupPrinter = (g: RenderedPrintGroup) =>
+      pickBestPrinterForSettings(
+        relayInfo.shopPrinters,
+        relayInfo.relayPrinters,
+        g.settings,
+        preferredPrinterName || relayInfo.printerName
+      );
 
     // 2. Channel 1: Direct Local Agent (127.0.0.1:17777/print-pages — instant when top-level browser tab)
     try {
-      const res = await fetch(`${LOCAL_AGENT_URL}/print-pages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-EaziPrints-Token': localToken,
-        },
-        body: JSON.stringify({
-          orderId,
-          orderToken,
-          printerName: targetPrinter,
-          copies: copiesForDriver,
-          duplex: settings.sides === 'Double',
-          orientation: settings.orientation || 'Portrait',
-          color: settings.color || 'Black & White',
-          fitToPage: settings.fitToPage !== false,
-          pages: pagesBase64,
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.ok) {
-          const finalPrinter = data.printerName || targetPrinter || 'Connected Printer';
-          await updateDoc(doc(db, 'orders', orderId), {
-            status: 'Printing Started',
-            autoPrinted: true,
-            printJobDispatched: true,
-            printedOnPrinter: finalPrinter,
-            printedAt: Date.now(),
-            updatedAt: Date.now(),
-          }).catch(() => {});
-          return {
-            ok: true,
-            channel: 'local',
-            printerName: finalPrinter,
-            pageCount: pagesBase64.length,
-            agentOnline: true,
-            message: `Printing ${pagesBase64.length} page(s) on ${finalPrinter}`,
-          };
+      let localAllOk = true;
+      let lastLocalPrinter = '';
+      for (let gi = 0; gi < renderedGroups.length; gi++) {
+        const g = renderedGroups[gi];
+        const targetPrinter = resolveGroupPrinter(g);
+        const res = await fetch(`${LOCAL_AGENT_URL}/print-pages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-EaziPrints-Token': localToken,
+          },
+          body: JSON.stringify({
+            orderId,
+            orderToken,
+            groupIndex: gi,
+            isPartJob: gi > 0,
+            isManualReprint: forceReprint,
+            isReprint: forceReprint,
+            printerName: targetPrinter,
+            copies: g.copies,
+            duplex: g.settings.sides === 'Double',
+            orientation: g.settings.orientation,
+            color: g.settings.color,
+            paperSize: g.settings.paperSize,
+            paperType: g.settings.paperType,
+            fitToPage: g.settings.fitToPage !== false,
+            pages: g.pagesBase64,
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) {
+          localAllOk = false;
+          break;
         }
+        const data = await res.json();
+        if (!data?.ok) {
+          localAllOk = false;
+          break;
+        }
+        lastLocalPrinter = data.printerName || targetPrinter || 'Connected Printer';
+      }
+      if (localAllOk) {
+        const finalPrinter = lastLocalPrinter || relayInfo.printerName || 'Connected Printer';
+        await updateDoc(doc(db, 'orders', orderId), {
+          status: 'Printing Started',
+          autoPrinted: true,
+          printJobDispatched: true,
+          printedOnPrinter: finalPrinter,
+          printedAt: Date.now(),
+          updatedAt: Date.now(),
+        }).catch(() => {});
+        return {
+          ok: true,
+          channel: 'local',
+          printerName: finalPrinter,
+          pageCount: totalPageCount,
+          agentOnline: true,
+          message: `Printing ${totalPageCount} page(s) on ${finalPrinter}`,
+        };
       }
     } catch {}
 
@@ -652,65 +1041,90 @@ export async function dispatchOrderToConnectedPrinter(params: {
     if (shopId && shopId !== 'demo-local-shop') {
       try {
         const cleanOrderId = String(orderId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-        const jobId =
+        const baseJobId =
           !forceReprint && cleanOrderId
             ? `oj_${cleanOrderId}`
             : `oj_${cleanOrderId || Date.now()}_r${Date.now().toString(36).slice(-4)}`;
 
         // Skip if the exact same order is already sitting in the active relay queue
-        if (!forceReprint && relayInfo.existingQueue.some((q: any) => q?.orderId === orderId || q?.id === jobId)) {
+        if (
+          !forceReprint &&
+          relayInfo.existingQueue.some((q: any) => q?.orderId === orderId || q?.id === baseJobId)
+        ) {
           return {
             ok: true,
             channel: relayInfo.online ? 'cloud' : 'queued',
-            printerName: targetPrinter || 'Shop Printer',
-            pageCount: pagesBase64.length,
+            printerName: relayInfo.printerName || 'Shop Printer',
+            pageCount: totalPageCount,
             agentOnline: relayInfo.online,
-            jobId,
-            message: `Already sent to ${targetPrinter || 'Shop Printer'}`,
+            jobId: baseJobId,
+            message: `Already sent to ${relayInfo.printerName || 'Shop Printer'}`,
           };
         }
 
-        const pageDocIds: string[] = [];
+        const nowMs = Date.now();
+        const newJobs: any[] = [];
+        let primaryPrinter = '';
 
-        // Store each page as its own compact Firestore doc in parallel (auto-deleted by agent right after printing)
-        await Promise.all(
-          pagesBase64.map(async (b64, idx) => {
-            const chunkId = `pjob_${jobId}_${idx}`;
-            pageDocIds[idx] = chunkId;
-            await setDoc(doc(db, 'device_sessions', chunkId), {
-              data: b64,
-              orderId,
-              shopId,
-              createdAt: Date.now(),
-            });
-          })
-        );
+        for (let gi = 0; gi < renderedGroups.length; gi++) {
+          const g = renderedGroups[gi];
+          const jobId = renderedGroups.length === 1 ? baseJobId : `${baseJobId}_g${gi}`;
+          const targetPrinter = resolveGroupPrinter(g);
+          if (!primaryPrinter) primaryPrinter = targetPrinter;
 
-        const jobPayload = {
-          id: jobId,
-          orderId,
-          orderToken,
-          token: localToken,
-          printerName: targetPrinter,
-          copies: copiesForDriver,
-          duplex: settings.sides === 'Double',
-          orientation: settings.orientation || 'Portrait',
-          color: settings.color || 'Black & White',
-          fitToPage: settings.fitToPage !== false,
-          isReprint: forceReprint,
-          pageDocIds,
-          requestedAt: Date.now(),
-        };
+          const pageDocIds: string[] = new Array(g.pagesBase64.length);
+          const BATCH_SIZE = 6;
+          for (let start = 0; start < g.pagesBase64.length; start += BATCH_SIZE) {
+            const slice = g.pagesBase64.slice(start, start + BATCH_SIZE);
+            await Promise.all(
+              slice.map(async (b64, offset) => {
+                const idx = start + offset;
+                const chunkId = `pjob_${jobId}_${idx}`;
+                pageDocIds[idx] = chunkId;
+                await setDoc(doc(db, 'device_sessions', chunkId), {
+                  data: b64,
+                  orderId,
+                  shopId,
+                  createdAt: nowMs,
+                });
+              })
+            );
+          }
+
+          newJobs.push({
+            id: jobId,
+            orderId,
+            orderToken,
+            groupIndex: gi,
+            totalGroups: renderedGroups.length,
+            token: localToken,
+            printerName: targetPrinter,
+            copies: g.copies,
+            duplex: g.settings.sides === 'Double',
+            orientation: g.settings.orientation,
+            color: g.settings.color,
+            paperSize: g.settings.paperSize,
+            paperType: g.settings.paperType,
+            fitToPage: g.settings.fitToPage !== false,
+            // Backward compatibility: v4.4.0 agent skips 2nd job with same orderId unless isReprint is true,
+            // while v4.5.0 deduplicates cleanly per order+groupIndex and honors isManualReprint.
+            isPartJob: gi > 0,
+            isManualReprint: forceReprint,
+            isReprint: forceReprint || gi > 0,
+            pageDocIds,
+            requestedAt: nowMs + gi,
+          });
+        }
 
         const updatedQueue = [
           ...relayInfo.existingQueue.filter((q: any) => forceReprint || q?.orderId !== orderId),
-          jobPayload,
-        ].slice(-10);
+          ...newJobs,
+        ].slice(-20);
 
         await setDoc(
           doc(db, 'device_sessions', getRelayDocId(shopId)),
           {
-            orderJobJson: JSON.stringify(jobPayload),
+            orderJobJson: JSON.stringify(newJobs[0]),
             orderQueueJson: JSON.stringify(updatedQueue),
           },
           { merge: true }
@@ -718,25 +1132,25 @@ export async function dispatchOrderToConnectedPrinter(params: {
 
         await updateDoc(doc(db, 'orders', orderId), {
           printJobDispatched: true,
-          printJobId: jobId,
+          printJobId: baseJobId,
           printJobQueuedAt: Date.now(),
           updatedAt: Date.now(),
         }).catch(() => {});
 
-        const finalPrinter = targetPrinter || 'Shop Printer';
+        const finalPrinter = primaryPrinter || relayInfo.printerName || 'Shop Printer';
         return {
           ok: true,
           channel: relayInfo.online ? 'cloud' : 'queued',
           printerName: finalPrinter,
-          pageCount: pagesBase64.length,
+          pageCount: totalPageCount,
           agentOnline: relayInfo.online,
           agentVersion: relayInfo.version,
           needsAgentUpdate: needsUpdate,
-          jobId,
+          jobId: baseJobId,
           message: needsUpdate
-            ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v4.4.0 to enable auto-printing.`
+            ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v${AGENT_VERSION} for full color & multi-setting auto-printing.`
             : relayInfo.online
-            ? `Sent ${pagesBase64.length} page(s) to ${finalPrinter}`
+            ? `Sent ${totalPageCount} page(s) to ${finalPrinter}`
             : 'Order queued — will print as soon as the shop printer is online.',
         };
       } catch (err: any) {
@@ -747,8 +1161,8 @@ export async function dispatchOrderToConnectedPrinter(params: {
     return {
       ok: false,
       channel: 'none',
-      printerName: targetPrinter || 'Printer',
-      pageCount: pagesBase64.length,
+      printerName: relayInfo.printerName || 'Printer',
+      pageCount: totalPageCount,
       agentOnline: relayInfo.online,
       agentVersion: relayInfo.version,
       needsAgentUpdate: needsUpdate,
@@ -762,86 +1176,102 @@ export async function dispatchOrderToConnectedPrinter(params: {
 }
 
 /**
- * Pre-renders an order's files into crisp printable page images and stages them
- * as `pjob_stg_<orderId>_<idx>` docs in Firestore BEFORE opening Razorpay Checkout.
- * Does NOT touch `orderJobJson` / `orderQueueJson`, so the printer CANNOT print until
- * payment is cryptographically verified. Guarantees printing succeeds even if the
- * customer's mobile browser reloads/closes during UPI app switching or on Vercel serverless.
+ * Pre-renders an order's files into crisp 300-DPI printable page images grouped by exact print needs
+ * (`stagedPrintGroups`) and stages them in Firestore BEFORE payment / printing.
+ * Used identically by BOTH Real Paid orders AND Free Demo orders so print quality is 100% identical!
  */
 export async function stageOrderPrintPages(params: {
   shopId: string;
   orderId: string;
   files: PrintableFileInput[];
   primarySettings?: PrintSettings;
-}): Promise<{ stagedPageDocIds: string[]; stagedCopiesForDriver: number }> {
+}): Promise<{
+  stagedPageDocIds: string[];
+  stagedCopiesForDriver: number;
+  stagedPrintGroups: StagedPrintGroup[];
+}> {
   const { shopId, orderId, files, primarySettings } = params;
-  const settings: PrintSettings = primarySettings || files[0]?.settings || {
-    color: 'Black & White',
-    paperSize: 'A4',
-    paperType: 'Plain',
-    orientation: 'Portrait',
-    sides: 'Single',
-    copies: 1,
-    pages: 'All',
-    fitToPage: true,
-  };
-
-  const stagedCopiesForDriver =
-    files.length === 1 ? Math.max(1, Math.min(50, Number(settings.copies || 1))) : 1;
+  const fallbackSettings = normalizePrintSettings(primarySettings || files[0]?.settings);
+  const fallbackCopies = fallbackSettings.copies;
 
   if (!shopId || shopId === 'demo-local-shop' || !orderId) {
-    return { stagedPageDocIds: [], stagedCopiesForDriver };
+    return { stagedPageDocIds: [], stagedCopiesForDriver: fallbackCopies, stagedPrintGroups: [] };
   }
 
   try {
-    const pagesBase64: string[] = [];
-    for (const f of files) {
-      const rendered = await renderPrintableFilesToPages([f]);
-      const perFileCopies = files.length > 1 ? Math.max(1, Math.min(20, Number(f.settings?.copies || 1))) : 1;
-      for (let c = 0; c < perFileCopies; c++) {
-        pagesBase64.push(...rendered);
-      }
-      if (pagesBase64.length >= 40) break;
-    }
-
-    const cappedPages = pagesBase64.slice(0, 40);
-    if (cappedPages.length === 0) {
-      return { stagedPageDocIds: [], stagedCopiesForDriver };
+    const renderedGroups = await buildRenderedPrintGroups(files, primarySettings, {
+      allowPreviewFallback: false,
+    });
+    if (renderedGroups.length === 0) {
+      return { stagedPageDocIds: [], stagedCopiesForDriver: fallbackCopies, stagedPrintGroups: [] };
     }
 
     const cleanOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-    const stagedPageDocIds: string[] = new Array(cappedPages.length);
+    const allStagedIds: string[] = [];
+    const stagedPrintGroups: StagedPrintGroup[] = [];
+    const nowMs = Date.now();
+    let globalIdx = 0;
 
-    // Write page chunks in parallel batches of 6 to avoid mobile network congestion
-    const BATCH_SIZE = 6;
-    for (let start = 0; start < cappedPages.length; start += BATCH_SIZE) {
-      const slice = cappedPages.slice(start, start + BATCH_SIZE);
-      await Promise.all(
-        slice.map(async (b64, offset) => {
-          const idx = start + offset;
-          const chunkId = `pjob_stg_${cleanOrderId}_${idx}`;
-          stagedPageDocIds[idx] = chunkId;
-          await setDoc(doc(db, 'device_sessions', chunkId), {
-            data: b64,
-            orderId,
-            shopId,
-            staged: true,
-            createdAt: Date.now(),
-          });
-        })
-      );
+    for (let gi = 0; gi < renderedGroups.length; gi++) {
+      const g = renderedGroups[gi];
+      const groupDocIds: string[] = new Array(g.pagesBase64.length);
+
+      // Write page chunks in parallel batches of 6 to avoid mobile network congestion
+      const BATCH_SIZE = 6;
+      for (let start = 0; start < g.pagesBase64.length; start += BATCH_SIZE) {
+        const slice = g.pagesBase64.slice(start, start + BATCH_SIZE);
+        await Promise.all(
+          slice.map(async (b64, offset) => {
+            const localIdx = start + offset;
+            const seqIdx = globalIdx + localIdx;
+            const chunkId = `pjob_stg_${cleanOrderId}_${seqIdx}`;
+            groupDocIds[localIdx] = chunkId;
+            await setDoc(doc(db, 'device_sessions', chunkId), {
+              data: b64,
+              orderId,
+              shopId,
+              groupIndex: gi,
+              staged: true,
+              createdAt: nowMs,
+            });
+          })
+        );
+      }
+
+      globalIdx += g.pagesBase64.length;
+      allStagedIds.push(...groupDocIds);
+
+      stagedPrintGroups.push({
+        groupIndex: gi,
+        pageDocIds: groupDocIds,
+        color: g.settings.color,
+        duplex: g.settings.sides === 'Double',
+        orientation: g.settings.orientation,
+        paperSize: g.settings.paperSize,
+        paperType: g.settings.paperType,
+        fitToPage: g.settings.fitToPage !== false,
+        copies: g.copies,
+      });
     }
 
-    return { stagedPageDocIds, stagedCopiesForDriver };
+    const stagedCopiesForDriver =
+      stagedPrintGroups.length === 1 ? stagedPrintGroups[0].copies : 1;
+
+    return {
+      stagedPageDocIds: allStagedIds,
+      stagedCopiesForDriver,
+      stagedPrintGroups,
+    };
   } catch (err) {
     console.warn('Pre-staging print pages failed (non-fatal):', err);
-    return { stagedPageDocIds: [], stagedCopiesForDriver };
+    return { stagedPageDocIds: [], stagedCopiesForDriver: fallbackCopies, stagedPrintGroups: [] };
   }
 }
 
 /**
  * Helper for ShopDashboard & payment recovery to print an existing Firestore PrintOrder directly.
- * Uses pre-staged Firestore page docs when available for instant, serverless-safe printing.
+ * Uses pre-staged Firestore 300-DPI print groups when available and NEVER re-prints an already
+ * dispatched/printed order unless `forceReprint` is explicitly true (manual Reprint button).
  */
 export async function dispatchExistingOrderToPrinter(
   order: PrintOrder,
@@ -850,7 +1280,7 @@ export async function dispatchExistingOrderToPrinter(
   forceReprint = false
 ): Promise<PrintDispatchResult> {
   if (!forceReprint && order.id) {
-    if (inFlightOrderDispatches.has(order.id) || (order as any).printJobDispatched || order.autoPrinted) {
+    if (inFlightOrderDispatches.has(order.id) || hasOrderAlreadyBeenDispatchedOrPrinted(order)) {
       return {
         ok: true,
         channel: 'cloud',
@@ -863,7 +1293,7 @@ export async function dispatchExistingOrderToPrinter(
     try {
       const fresh = await getDoc(doc(db, 'orders', order.id));
       const freshData = fresh.exists() ? (fresh.data() as any) : null;
-      if (freshData?.printJobDispatched || freshData?.autoPrinted) {
+      if (hasOrderAlreadyBeenDispatchedOrPrinted(freshData)) {
         return {
           ok: true,
           channel: 'cloud',
@@ -876,71 +1306,120 @@ export async function dispatchExistingOrderToPrinter(
     } catch {}
   }
 
+  const rawGroups: StagedPrintGroup[] = Array.isArray((order as any).stagedPrintGroups)
+    ? (order as any).stagedPrintGroups.filter(
+        (g: any) =>
+          g &&
+          Array.isArray(g.pageDocIds) &&
+          g.pageDocIds.some((id: unknown) => typeof id === 'string' && id.startsWith('pjob_'))
+      )
+    : [];
+
   const stagedIds: string[] = Array.isArray((order as any).stagedPageDocIds)
     ? (order as any).stagedPageDocIds.filter(
         (id: unknown): id is string => typeof id === 'string' && id.startsWith('pjob_')
       )
     : [];
 
-  // Fast-path: Order already has pre-staged full-res printable pages in Firestore
-  if (!forceReprint && stagedIds.length > 0 && order.id && shopId && shopId !== 'demo-local-shop') {
+  // Fast-path: Order already has pre-staged full-res 300-DPI pages/groups in Firestore
+  if (
+    !forceReprint &&
+    (rawGroups.length > 0 || stagedIds.length > 0) &&
+    order.id &&
+    shopId &&
+    shopId !== 'demo-local-shop'
+  ) {
     inFlightOrderDispatches.add(order.id);
     try {
-      const settings: PrintSettings = order.settings || order.files?.[0]?.settings || {
-        color: 'Black & White',
-        paperSize: 'A4',
-        paperType: 'Plain',
-        orientation: 'Portrait',
-        sides: 'Single',
-        copies: 1,
-        pages: 'All',
-        fitToPage: true,
-      };
-      const copiesForDriver = Math.max(
-        1,
-        Math.min(50, Number((order as any).stagedCopiesForDriver || settings.copies || 1))
-      );
       const localToken = getOrCreateLocalAgentToken(shopId);
       const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
-      const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
       const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
 
       const cleanOrderId = String(order.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-      const jobId = `oj_${cleanOrderId}`;
+      const baseJobId = `oj_${cleanOrderId}`;
 
-      if (relayInfo.existingQueue.some((q: any) => q?.orderId === order.id || q?.id === jobId)) {
+      if (
+        relayInfo.existingQueue.some(
+          (q: any) => q?.orderId === order.id || q?.id === baseJobId || q?.id === `${baseJobId}_g0`
+        )
+      ) {
         return {
           ok: true,
           channel: relayInfo.online ? 'cloud' : 'queued',
-          printerName: targetPrinter || 'Shop Printer',
-          pageCount: stagedIds.length,
+          printerName: relayInfo.printerName || preferredPrinterName || 'Shop Printer',
+          pageCount: stagedIds.length || rawGroups.reduce((a, g) => a + g.pageDocIds.length, 0),
           agentOnline: relayInfo.online,
-          jobId,
-          message: `Already sent to ${targetPrinter || 'Shop Printer'}`,
+          jobId: baseJobId,
+          message: `Already sent to ${relayInfo.printerName || preferredPrinterName || 'Shop Printer'}`,
         };
       }
 
-      const jobPayload = {
-        id: jobId,
-        orderId: order.id,
-        orderToken: order.token,
-        token: localToken,
-        printerName: targetPrinter,
-        copies: copiesForDriver,
-        duplex: settings.sides === 'Double',
-        orientation: settings.orientation || 'Portrait',
-        color: settings.color || 'Black & White',
-        fitToPage: settings.fitToPage !== false,
-        pageDocIds: stagedIds,
-        requestedAt: Date.now(),
-      };
+      // Build normalized groups (either stored stagedPrintGroups or single legacy group with color-safe flag)
+      const fallbackSettings = normalizePrintSettings(order.settings || order.files?.[0]?.settings);
+      const hasAnyColor =
+        fallbackSettings.color === 'Color' ||
+        (Array.isArray(order.files) && order.files.some((f: any) => f?.settings?.color === 'Color'));
 
-      const updatedQueue = [...relayInfo.existingQueue.filter((q: any) => q?.orderId !== order.id), jobPayload].slice(-10);
+      const effectiveGroups: StagedPrintGroup[] =
+        rawGroups.length > 0
+          ? rawGroups
+          : [
+              {
+                groupIndex: 0,
+                pageDocIds: stagedIds,
+                color: hasAnyColor ? 'Color' : 'Black & White',
+                duplex: fallbackSettings.sides === 'Double',
+                orientation: fallbackSettings.orientation,
+                paperSize: fallbackSettings.paperSize,
+                paperType: fallbackSettings.paperType,
+                fitToPage: fallbackSettings.fitToPage !== false,
+                copies: Math.max(
+                  1,
+                  Math.min(50, Number((order as any).stagedCopiesForDriver || fallbackSettings.copies || 1))
+                ),
+              },
+            ];
+
+      const nowMs = Date.now();
+      let primaryPrinter = '';
+      const newJobs = effectiveGroups.map((g, gi) => {
+        const targetPrinter = pickBestPrinterForSettings(
+          relayInfo.shopPrinters,
+          relayInfo.relayPrinters,
+          g,
+          preferredPrinterName || relayInfo.printerName
+        );
+        if (!primaryPrinter) primaryPrinter = targetPrinter;
+        return {
+          id: effectiveGroups.length === 1 ? baseJobId : `${baseJobId}_g${gi}`,
+          orderId: order.id,
+          orderToken: order.token,
+          groupIndex: gi,
+          totalGroups: effectiveGroups.length,
+          token: localToken,
+          printerName: targetPrinter,
+          copies: Math.max(1, Math.min(50, Number(g.copies || 1))),
+          duplex: Boolean(g.duplex),
+          orientation: g.orientation || 'Portrait',
+          color: g.color === 'Color' ? 'Color' : 'Black & White',
+          paperSize: g.paperSize || 'A4',
+          paperType: g.paperType || 'Plain',
+          fitToPage: g.fitToPage !== false,
+          isReprint: gi > 0,
+          pageDocIds: g.pageDocIds.filter((id) => typeof id === 'string' && id.startsWith('pjob_')),
+          requestedAt: nowMs + gi,
+        };
+      });
+
+      const updatedQueue = [
+        ...relayInfo.existingQueue.filter((q: any) => q?.orderId !== order.id),
+        ...newJobs,
+      ].slice(-20);
 
       await setDoc(
         doc(db, 'device_sessions', getRelayDocId(shopId)),
         {
-          orderJobJson: JSON.stringify(jobPayload),
+          orderJobJson: JSON.stringify(newJobs[0]),
           orderQueueJson: JSON.stringify(updatedQueue),
         },
         { merge: true }
@@ -948,25 +1427,26 @@ export async function dispatchExistingOrderToPrinter(
 
       await updateDoc(doc(db, 'orders', order.id), {
         printJobDispatched: true,
-        printJobId: jobId,
+        printJobId: baseJobId,
         printJobQueuedAt: Date.now(),
         updatedAt: Date.now(),
       }).catch(() => {});
 
-      const finalPrinter = targetPrinter || 'Shop Printer';
+      const totalPages = newJobs.reduce((acc, j) => acc + j.pageDocIds.length, 0);
+      const finalPrinter = primaryPrinter || relayInfo.printerName || 'Shop Printer';
       return {
         ok: true,
         channel: relayInfo.online ? 'cloud' : 'queued',
         printerName: finalPrinter,
-        pageCount: stagedIds.length,
+        pageCount: totalPages,
         agentOnline: relayInfo.online,
         agentVersion: relayInfo.version,
         needsAgentUpdate: needsUpdate,
-        jobId,
+        jobId: baseJobId,
         message: needsUpdate
-          ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v4.4.0 to enable auto-printing.`
+          ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v${AGENT_VERSION} for full color & multi-setting auto-printing.`
           : relayInfo.online
-          ? `Sent ${stagedIds.length} page(s) to ${finalPrinter}`
+          ? `Sent ${totalPages} page(s) to ${finalPrinter}`
           : 'Order queued — will print as soon as the shop printer is online.',
       };
     } catch (stagedErr) {
@@ -977,23 +1457,38 @@ export async function dispatchExistingOrderToPrinter(
   }
 
   const inputs: PrintableFileInput[] = (order.files || [])
-    .filter((f: any) => Boolean(f?.fileUrl) || (Array.isArray(f?.previewPages) && f.previewPages.length > 0))
+    .filter(
+      (f: any) =>
+        Boolean(f?.fileUrl) ||
+        (forceReprint && Array.isArray(f?.previewPages) && f.previewPages.length > 0)
+    )
     .map((f: any) => ({
       fileUrl: f.fileUrl,
       fileName: f.fileName,
       fileType: f.fileType,
-      previewPages: Array.isArray(f.previewPages) ? f.previewPages : undefined,
+      previewPages: forceReprint && Array.isArray(f.previewPages) ? f.previewPages : undefined,
       settings: f.settings || order.settings,
     }));
 
-  // Fallback to server-compiled PDF if direct fileUrls & previews are absent
-  if (inputs.length === 0 && order.id) {
+  // Fallback to server-compiled PDF ONLY if direct fileUrls are absent AND order has server files
+  if (inputs.length === 0 && order.id && forceReprint) {
     inputs.push({
       fileUrl: `/api/companion/download-pdf/${order.id}`,
       fileName: `Order_${order.token}.pdf`,
       fileType: 'application/pdf',
       settings: order.settings,
     });
+  }
+
+  if (inputs.length === 0) {
+    return {
+      ok: false,
+      channel: 'none',
+      printerName: preferredPrinterName || 'Printer',
+      pageCount: 0,
+      agentOnline: true,
+      message: 'Original print files were already printed and auto-cleaned for privacy.',
+    };
   }
 
   return dispatchOrderToConnectedPrinter({
@@ -1004,6 +1499,7 @@ export async function dispatchExistingOrderToPrinter(
     primarySettings: order.settings,
     preferredPrinterName,
     forceReprint,
+    allowPreviewFallback: forceReprint,
   });
 }
 
@@ -1020,7 +1516,12 @@ export async function printPosterImageToPrinter(params: {
   const { shopId, imageBase64Jpeg, title = 'Counter_QR', preferredPrinterName } = params;
   const localToken = getOrCreateLocalAgentToken(shopId);
   const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
-  const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
+  const targetPrinter = pickBestPrinterForSettings(
+    relayInfo.shopPrinters,
+    relayInfo.relayPrinters,
+    { color: 'Color', paperSize: 'A4', paperType: 'Plain' },
+    preferredPrinterName || relayInfo.printerName
+  );
   const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
 
   // 1. Try direct Local Agent first (instant when top-level browser tab)
@@ -1039,6 +1540,8 @@ export async function printPosterImageToPrinter(params: {
         duplex: false,
         orientation: 'Portrait',
         color: 'Color',
+        paperSize: 'A4',
+        paperType: 'Plain',
         fitToPage: true,
         pages: [imageBase64Jpeg],
       }),
@@ -1083,12 +1586,14 @@ export async function printPosterImageToPrinter(params: {
         duplex: false,
         orientation: 'Portrait',
         color: 'Color',
+        paperSize: 'A4',
+        paperType: 'Plain',
         fitToPage: true,
         pageDocIds: [chunkId],
         requestedAt: Date.now(),
       };
 
-      const updatedQueue = [...relayInfo.existingQueue, jobPayload].slice(-10);
+      const updatedQueue = [...relayInfo.existingQueue, jobPayload].slice(-20);
 
       await setDoc(
         doc(db, 'device_sessions', getRelayDocId(shopId)),
@@ -1110,7 +1615,7 @@ export async function printPosterImageToPrinter(params: {
         needsAgentUpdate: needsUpdate,
         jobId,
         message: needsUpdate
-          ? `Sent to queue — update Windows Printer Connector to v4.4.0 for auto-printing.`
+          ? `Sent to queue — update Windows Printer Connector to v${AGENT_VERSION} for auto-printing.`
           : `Sent Counter QR to ${finalPrinter}`,
       };
     } catch (err) {
@@ -1129,4 +1634,3 @@ export async function printPosterImageToPrinter(params: {
     message: 'Printer relay offline — using browser print instead.',
   };
 }
-

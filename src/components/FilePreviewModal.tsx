@@ -277,17 +277,37 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
 
   const isLandscape = settings.orientation === 'Landscape';
   const isBw = settings.color === 'Black & White';
-  const isFit = settings.fitToPage !== false;
+  const scaleMode =
+    settings.scaleOption === 'custom'
+      ? 'custom'
+      : settings.scaleOption === 'actual' || settings.scaleOption === 'fill' || settings.fitToPage === false
+      ? 'actual'
+      : 'fit';
+  const customPercent = Math.max(50, Math.min(200, Number(settings.customScalePercent || 100)));
+
+  const paperBoxStyle = (() => {
+    const size = settings.paperSize || 'A4';
+    let ratio = 210 / 297; // A4 & A3
+    if (size === 'Legal') ratio = 215.9 / 355.6;
+    else if (size === '6x4 Photo') ratio = 4 / 6;
+    else if (size === '7x5 Photo') ratio = 5 / 7;
+    else if (size === '8x6 Photo') ratio = 6 / 8;
+    const effectiveRatio = isLandscape ? 1 / ratio : ratio;
+    const w = isLandscape ? 148 : 108;
+    const h = Math.round(w / effectiveRatio);
+    return { width: `${w}px`, height: `${Math.min(168, Math.max(76, h))}px` };
+  })();
 
   return (
     <div className="flex flex-col items-center">
       <button
         type="button"
         onClick={onOpenFullPreview}
-        className={`group relative bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer ${
-          isLandscape ? 'w-36 h-24' : 'w-26 h-36'
-        }`}
-        style={{ filter: isBw ? 'grayscale(100%)' : 'none' }}
+        className="group relative bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer"
+        style={{
+          ...paperBoxStyle,
+          filter: isBw ? 'grayscale(100%)' : 'none',
+        }}
         title="Click to zoom PDF preview"
       >
         {pageImageUrl ? (
@@ -295,9 +315,17 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
             src={pageImageUrl}
             alt={`Page ${currentPageNum} preview`}
             className={
-              isFit
-                ? 'max-w-full max-h-full object-contain p-1'
-                : 'w-full h-full object-cover'
+              scaleMode === 'actual'
+                ? 'w-full h-full object-cover transition-transform duration-150'
+                : 'max-w-full max-h-full object-contain p-1 transition-transform duration-150'
+            }
+            style={
+              scaleMode === 'custom'
+                ? {
+                    transform: `scale(${customPercent / 100})`,
+                    transformOrigin: 'center center',
+                  }
+                : undefined
             }
           />
         ) : loadError ? (
@@ -595,7 +623,33 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const settings = source.settings;
   const isBw = simulatePrint && settings?.color === 'Black & White';
   const isLandscape = simulatePrint && settings?.orientation === 'Landscape';
-  const isFit = !simulatePrint || settings?.fitToPage !== false;
+  const scaleMode =
+    !simulatePrint
+      ? 'original'
+      : settings?.scaleOption === 'custom'
+      ? 'custom'
+      : settings?.scaleOption === 'actual' || settings?.scaleOption === 'fill' || settings?.fitToPage === false
+      ? 'actual'
+      : 'fit';
+  const customPercent = Math.max(50, Math.min(200, Number(settings?.customScalePercent || 100)));
+
+  const modalPaperAspectClass = (() => {
+    if (!simulatePrint) return 'max-w-full';
+    const size = settings?.paperSize || 'A4';
+    if (size === 'Legal') {
+      return isLandscape ? 'aspect-[355.6/215.9] w-[540px] max-w-full' : 'aspect-[215.9/355.6] w-[380px] max-w-full';
+    }
+    if (size === '6x4 Photo') {
+      return isLandscape ? 'aspect-[6/4] w-[520px] max-w-full' : 'aspect-[4/6] w-[390px] max-w-full';
+    }
+    if (size === '7x5 Photo') {
+      return isLandscape ? 'aspect-[7/5] w-[520px] max-w-full' : 'aspect-[5/7] w-[410px] max-w-full';
+    }
+    if (size === '8x6 Photo') {
+      return isLandscape ? 'aspect-[8/6] w-[520px] max-w-full' : 'aspect-[6/8] w-[420px] max-w-full';
+    }
+    return isLandscape ? 'aspect-[1.414/1] w-[520px] max-w-full' : 'aspect-[1/1.414] w-[420px] max-w-full';
+  })();
 
   return (
     <div
@@ -622,8 +676,13 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             {settings && (
               <p className="text-[11px] text-slate-500 mt-0.5 truncate">
                 {settings.color} · {settings.paperSize || 'A4'} · {settings.orientation} ·{' '}
-                {settings.sides}-sided · {settings.copies}{' '}
-                {settings.copies === 1 ? 'copy' : 'copies'}
+                {settings.sides}-sided ·{' '}
+                {settings.scaleOption === 'custom'
+                  ? `Custom ${customPercent}%`
+                  : settings.scaleOption === 'actual' || settings.fitToPage === false
+                  ? 'Actual Size'
+                  : 'Fit to Page'}{' '}
+                · {settings.copies} {settings.copies === 1 ? 'copy' : 'copies'}
                 {settings.pages && settings.pages !== 'All' ? ` · Pages: ${settings.pages}` : ''}
               </p>
             )}
@@ -679,13 +738,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </div>
           ) : activeImageSrc ? (
             <div
-              className={`bg-white border border-slate-300 shadow-md overflow-hidden flex items-center justify-center transition-all ${
-                simulatePrint
-                  ? isLandscape
-                    ? 'aspect-[1.414/1] w-[520px] max-w-full'
-                    : 'aspect-[1/1.414] w-[420px] max-w-full'
-                  : 'max-w-full'
-              }`}
+              className={`bg-white border border-slate-300 shadow-md overflow-hidden flex items-center justify-center transition-all ${modalPaperAspectClass}`}
               style={{
                 transform: `scale(${zoom})`,
                 transformOrigin: 'center center',
@@ -696,11 +749,19 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 src={activeImageSrc}
                 alt={source.fileName}
                 className={
-                  simulatePrint
-                    ? isFit
-                      ? 'max-w-full max-h-full object-contain p-3'
-                      : 'w-full h-full object-cover'
-                    : 'max-w-full max-h-[62vh] object-contain'
+                  scaleMode === 'original'
+                    ? 'max-w-full max-h-[62vh] object-contain'
+                    : scaleMode === 'actual'
+                    ? 'w-full h-full object-cover'
+                    : 'max-w-full max-h-full object-contain p-3'
+                }
+                style={
+                  scaleMode === 'custom'
+                    ? {
+                        transform: `scale(${customPercent / 100})`,
+                        transformOrigin: 'center center',
+                      }
+                    : undefined
                 }
               />
             </div>

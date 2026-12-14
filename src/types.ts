@@ -80,11 +80,24 @@ export type PrintSettings = {
   copies: number;
   pages: string;
   fitToPage?: boolean;
-  scaleOption?: 'fit' | 'actual' | 'fill';
+  scaleOption?: 'fit' | 'actual' | 'fill' | 'custom';
+  customScalePercent?: number;
   isIdCard?: boolean;
   idCardLayout?: 'stacked' | 'side-by-side';
   isCollage?: boolean;
   collageImagesPerPage?: number;
+};
+
+export type StagedPrintGroup = {
+  groupIndex: number;
+  pageDocIds: string[];
+  color: 'Black & White' | 'Color';
+  duplex: boolean;
+  orientation: 'Portrait' | 'Landscape';
+  paperSize: 'A4' | 'A3' | 'Legal' | '6x4 Photo' | '7x5 Photo' | '8x6 Photo';
+  paperType: 'Plain' | 'Glossy';
+  fitToPage: boolean;
+  copies: number;
 };
 
 export type OrderFile = {

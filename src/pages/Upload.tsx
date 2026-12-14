@@ -816,67 +816,106 @@ export function Upload() {
                   {/* Body: Compact Preview + Clean Controls */}
                   <div className="p-5 flex flex-col md:flex-row gap-5">
                     {/* Live Sheet Preview (Photos + PDFs) */}
-                    <div className="w-full md:w-48 shrink-0 flex flex-col items-center justify-center bg-slate-50 rounded-xl p-4">
-                      {uf.previewUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewSource({
-                              file: uf.file,
-                              fileName: uf.file.name,
-                              fileType: uf.file.type,
-                              settings: uf.settings,
-                            })
-                          }
-                          className={`bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer ${
-                            uf.settings.orientation === 'Landscape' ? 'w-36 h-24' : 'w-26 h-36'
-                          }`}
-                          style={{
-                            filter:
-                              uf.settings.color === 'Black & White' ? 'grayscale(100%)' : 'none',
-                          }}
-                          title="Click to zoom preview"
-                        >
-                          <img
-                            src={uf.previewUrl}
-                            alt="Preview"
-                            className={
-                              uf.settings.fitToPage !== false
-                                ? 'max-w-full max-h-full object-contain p-1.5'
-                                : 'w-full h-full object-cover'
-                            }
-                          />
-                        </button>
-                      ) : isPdfFile(uf.file.name, uf.file.type) ? (
-                        <PdfSheetPreview
-                          file={uf.file}
-                          settings={uf.settings}
-                          totalPages={uf.pagesCount}
-                          onOpenFullPreview={() =>
-                            setPreviewSource({
-                              file: uf.file,
-                              fileName: uf.file.name,
-                              fileType: uf.file.type,
-                              settings: uf.settings,
-                            })
-                          }
-                        />
-                      ) : (
-                        <div
-                          className={`bg-white border border-slate-300 shadow-xs overflow-hidden flex flex-col items-center justify-center transition-all p-2.5 text-center ${
-                            uf.settings.orientation === 'Landscape' ? 'w-36 h-24' : 'w-26 h-36'
-                          }`}
-                        >
-                          <FileIcon className="w-6 h-6 text-slate-400 mb-1" />
-                          <span className="text-[10px] font-medium text-slate-500">
-                            {uf.pagesCount}p
+                    {(() => {
+                      const isLand = uf.settings.orientation === 'Landscape';
+                      const scaleMode =
+                        uf.settings.scaleOption === 'custom'
+                          ? 'custom'
+                          : uf.settings.scaleOption === 'actual' ||
+                            uf.settings.scaleOption === 'fill' ||
+                            uf.settings.fitToPage === false
+                          ? 'actual'
+                          : 'fit';
+                      const customPct = Math.max(
+                        50,
+                        Math.min(200, Number(uf.settings.customScalePercent || 100))
+                      );
+                      const paperSize = uf.settings.paperSize || 'A4';
+                      let ratio = 210 / 297;
+                      if (paperSize === 'Legal') ratio = 215.9 / 355.6;
+                      else if (paperSize === '6x4 Photo') ratio = 4 / 6;
+                      else if (paperSize === '7x5 Photo') ratio = 5 / 7;
+                      else if (paperSize === '8x6 Photo') ratio = 6 / 8;
+                      const effectiveRatio = isLand ? 1 / ratio : ratio;
+                      const boxW = isLand ? 148 : 108;
+                      const boxH = Math.min(168, Math.max(76, Math.round(boxW / effectiveRatio)));
+
+                      return (
+                        <div className="w-full md:w-48 shrink-0 flex flex-col items-center justify-center bg-slate-50 rounded-xl p-4">
+                          {uf.previewUrl ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewSource({
+                                  file: uf.file,
+                                  fileName: uf.file.name,
+                                  fileType: uf.file.type,
+                                  settings: uf.settings,
+                                })
+                              }
+                              className="bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer"
+                              style={{
+                                width: `${boxW}px`,
+                                height: `${boxH}px`,
+                                filter:
+                                  uf.settings.color === 'Black & White' ? 'grayscale(100%)' : 'none',
+                              }}
+                              title="Click to zoom live preview"
+                            >
+                              <img
+                                src={uf.previewUrl}
+                                alt="Live print preview"
+                                className={
+                                  scaleMode === 'actual'
+                                    ? 'w-full h-full object-cover transition-transform duration-150'
+                                    : 'max-w-full max-h-full object-contain p-1.5 transition-transform duration-150'
+                                }
+                                style={
+                                  scaleMode === 'custom'
+                                    ? {
+                                        transform: `scale(${customPct / 100})`,
+                                        transformOrigin: 'center center',
+                                      }
+                                    : undefined
+                                }
+                              />
+                            </button>
+                          ) : isPdfFile(uf.file.name, uf.file.type) ? (
+                            <PdfSheetPreview
+                              file={uf.file}
+                              settings={uf.settings}
+                              totalPages={uf.pagesCount}
+                              onOpenFullPreview={() =>
+                                setPreviewSource({
+                                  file: uf.file,
+                                  fileName: uf.file.name,
+                                  fileType: uf.file.type,
+                                  settings: uf.settings,
+                                })
+                              }
+                            />
+                          ) : (
+                            <div
+                              className="bg-white border border-slate-300 shadow-xs overflow-hidden flex flex-col items-center justify-center transition-all p-2.5 text-center"
+                              style={{ width: `${boxW}px`, height: `${boxH}px` }}
+                            >
+                              <FileIcon className="w-6 h-6 text-slate-400 mb-1" />
+                              <span className="text-[10px] font-medium text-slate-500">
+                                {uf.pagesCount}p
+                              </span>
+                            </div>
+                          )}
+                          <span className="text-[11px] text-slate-500 mt-2 text-center leading-snug">
+                            {uf.settings.color === 'Color' ? 'Color' : 'B&W'} · {paperSize} ·{' '}
+                            {uf.settings.orientation}
+                            {scaleMode === 'custom' ? ` · ${customPct}%` : ''}
+                          </span>
+                          <span className="text-[10px] text-indigo-600 font-medium mt-0.5">
+                            Live sheet preview · tap to zoom
                           </span>
                         </div>
-                      )}
-                      <span className="text-[11px] text-slate-500 mt-2 text-center">
-                        {uf.settings.color === 'Color' ? 'Color' : 'B&W'} · {uf.settings.orientation}
-                      </span>
-                    </div>
+                      );
+                    })()}
 
                     {/* Settings Grid */}
                     <div className="flex-1 space-y-4">
@@ -952,18 +991,23 @@ export function Upload() {
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {/* Fit / Scale */}
+                        {/* Fit / Actual / Custom Scale */}
                         <div className="sm:col-span-2">
                           <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Scaling
+                            Size &amp; Scaling
                           </label>
-                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                          <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg">
                             <button
                               type="button"
                               onClick={() =>
-                                updateFileSettings(uf.id, { fitToPage: true, scaleOption: 'fit' })
+                                updateFileSettings(uf.id, {
+                                  fitToPage: true,
+                                  scaleOption: 'fit',
+                                })
                               }
                               className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                uf.settings.scaleOption !== 'custom' &&
+                                uf.settings.scaleOption !== 'actual' &&
                                 uf.settings.fitToPage !== false
                                   ? 'bg-white text-slate-900 shadow-xs'
                                   : 'text-slate-600 hover:text-slate-900'
@@ -980,12 +1024,38 @@ export function Upload() {
                                 })
                               }
                               className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                uf.settings.fitToPage === false
+                                uf.settings.scaleOption === 'actual' ||
+                                (uf.settings.scaleOption !== 'custom' &&
+                                  uf.settings.fitToPage === false)
                                   ? 'bg-white text-slate-900 shadow-xs'
                                   : 'text-slate-600 hover:text-slate-900'
                               }`}
                             >
                               Actual Size
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateFileSettings(uf.id, {
+                                  fitToPage: true,
+                                  scaleOption: 'custom',
+                                  customScalePercent:
+                                    uf.settings.customScalePercent &&
+                                    uf.settings.customScalePercent !== 100
+                                      ? uf.settings.customScalePercent
+                                      : 120,
+                                })
+                              }
+                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                uf.settings.scaleOption === 'custom'
+                                  ? 'bg-indigo-600 text-white shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Custom
+                              {uf.settings.scaleOption === 'custom'
+                                ? ` (${Math.round(uf.settings.customScalePercent || 100)}%)`
+                                : ''}
                             </button>
                           </div>
                         </div>
@@ -1018,6 +1088,150 @@ export function Upload() {
                             >
                               <Plus className="w-3.5 h-3.5" />
                             </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Custom Size Controls with Live Preview Sync */}
+                      {uf.settings.scaleOption === 'custom' && (() => {
+                        const pct = Math.max(
+                          50,
+                          Math.min(200, Math.round(Number(uf.settings.customScalePercent || 100)))
+                        );
+                        return (
+                          <div className="p-3.5 bg-indigo-50/60 border border-indigo-200/80 rounded-xl space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-indigo-950">
+                                Custom Print Size
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
+                                  {pct}%
+                                </span>
+                                {pct !== 100 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateFileSettings(uf.id, { customScalePercent: 100 })
+                                    }
+                                    className="text-[11px] font-semibold text-slate-500 hover:text-indigo-700 cursor-pointer"
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFileSettings(uf.id, {
+                                    customScalePercent: Math.max(50, pct - 10),
+                                  })
+                                }
+                                className="w-8 h-8 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                                title="Decrease size"
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
+                              <input
+                                type="range"
+                                min={50}
+                                max={200}
+                                step={5}
+                                value={pct}
+                                onChange={(e) =>
+                                  updateFileSettings(uf.id, {
+                                    scaleOption: 'custom',
+                                    customScalePercent: Number(e.target.value),
+                                  })
+                                }
+                                className="flex-1 accent-indigo-600 cursor-pointer"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFileSettings(uf.id, {
+                                    customScalePercent: Math.min(200, pct + 10),
+                                  })
+                                }
+                                className="w-8 h-8 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+                                title="Increase size"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {[75, 100, 125, 150, 175, 200].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() =>
+                                    updateFileSettings(uf.id, {
+                                      scaleOption: 'custom',
+                                      customScalePercent: preset,
+                                    })
+                                  }
+                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer tabular-nums ${
+                                    pct === preset
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
+                                  }`}
+                                >
+                                  {preset}%
+                                </button>
+                              ))}
+                              <span className="text-[11px] text-indigo-800/80 ml-auto">
+                                Updates live preview &amp; print output
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Paper Size */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Paper Size
+                          </label>
+                          <select
+                            value={uf.settings.paperSize || 'A4'}
+                            onChange={(e) =>
+                              updateFileSettings(uf.id, {
+                                paperSize: e.target.value as PrintSettings['paperSize'],
+                              })
+                            }
+                            className="w-full h-9 bg-slate-50 border border-slate-200 rounded-lg px-2.5 text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
+                          >
+                            <option value="A4">A4 (Standard)</option>
+                            <option value="A3">A3 (Large)</option>
+                            <option value="Legal">Legal</option>
+                            <option value="6x4 Photo">4×6&quot; Photo</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                            Paper Type
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                            {(['Plain', 'Glossy'] as const).map((pt) => (
+                              <button
+                                key={pt}
+                                type="button"
+                                onClick={() => updateFileSettings(uf.id, { paperType: pt })}
+                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                  (uf.settings.paperType || 'Plain') === pt
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {pt}
+                              </button>
+                            ))}
                           </div>
                         </div>
                       </div>

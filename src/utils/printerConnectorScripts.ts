@@ -1,11 +1,11 @@
 // Self-contained local + Firestore Cloud-Synced printer connector scripts (Windows, macOS/Linux, Docker)
-// v4.4.0: Compiled C# .NET PrintDocument + mspaint fallback + FIFO multi-job queue + clean process takeover + live error reporting
+// v4.5.0: Native Win32 DEVMODE color forcing + 1:1 PageBounds WYSIWYG + PaperSize selection + persistent on-disk anti-duplicate lock + FIFO multi-group queue
 
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const LOCAL_AGENT_PORT = 17777;
 export const LOCAL_AGENT_URL = `http://127.0.0.1:${LOCAL_AGENT_PORT}`;
-export const AGENT_VERSION = '4.4.0';
+export const AGENT_VERSION = '4.5.0';
 
 export interface ConnectorConfig {
   shopId: string;
@@ -116,9 +116,84 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Printing;
 using System.IO;
+using System.Runtime.InteropServices;
 
 public class EaziNativePrinter {
-    public static string PrintImages(string[] files, string printerName, int copies, bool duplex, bool landscape, bool isColor, bool fitToPage) {
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
+
+    // Forces Windows printer driver DEVMODEW fields (dmColor, dmOrientation, dmDuplex) so
+    // Color jobs ALWAYS print in full color even if Windows Printing Preferences defaults to Grayscale,
+    // and Black & White jobs ALWAYS print in true monochrome.
+    private static void ForceDevModeSettings(PrintDocument pd, bool isColor, bool landscape, bool duplex) {
+        IntPtr hDevMode = IntPtr.Zero;
+        try {
+            hDevMode = pd.PrinterSettings.GetHdevmode(pd.DefaultPageSettings);
+            if (hDevMode == IntPtr.Zero) return;
+            IntPtr pDevMode = GlobalLock(hDevMode);
+            if (pDevMode != IntPtr.Zero) {
+                try {
+                    short dmSize = Marshal.ReadInt16(pDevMode, 68);
+                    if (dmSize >= 96) {
+                        int dmFields = Marshal.ReadInt32(pDevMode, 72);
+                        // DM_ORIENTATION (0x1) | DM_COLOR (0x800)
+                        dmFields |= 0x00000001 | 0x00000800;
+                        Marshal.WriteInt16(pDevMode, 76, (short)(landscape ? 2 : 1));
+                        // DMCOLOR_COLOR = 2, DMCOLOR_MONOCHROME = 1
+                        Marshal.WriteInt16(pDevMode, 92, (short)(isColor ? 2 : 1));
+                        if (pd.PrinterSettings.CanDuplex) {
+                            dmFields |= 0x00001000; // DM_DUPLEX
+                            Marshal.WriteInt16(pDevMode, 94, (short)(duplex ? 2 : 1));
+                        }
+                        Marshal.WriteInt32(pDevMode, 72, dmFields);
+                    }
+                } finally {
+                    GlobalUnlock(hDevMode);
+                }
+                pd.PrinterSettings.SetHdevmode(hDevMode);
+                pd.DefaultPageSettings.SetHdevmode(hDevMode);
+            }
+        } catch {}
+        finally {
+            if (hDevMode != IntPtr.Zero) {
+                try { GlobalFree(hDevMode); } catch {}
+            }
+        }
+    }
+
+    private static PaperSize FindMatchingPaperSize(PrinterSettings settings, string paperSize) {
+        if (settings == null || string.IsNullOrEmpty(paperSize)) return null;
+        string req = paperSize.Trim().ToLowerInvariant();
+        try {
+            foreach (PaperSize ps in settings.PaperSizes) {
+                if (ps == null) continue;
+                if (req == "a4" && ps.Kind == PaperKind.A4) return ps;
+                if (req == "a3" && ps.Kind == PaperKind.A3) return ps;
+                if (req == "legal" && ps.Kind == PaperKind.Legal) return ps;
+                if (req == "letter" && ps.Kind == PaperKind.Letter) return ps;
+            }
+            foreach (PaperSize ps in settings.PaperSizes) {
+                if (ps == null || string.IsNullOrEmpty(ps.PaperName)) continue;
+                string pn = ps.PaperName.ToLowerInvariant();
+                if (req == "a4" && pn.Contains("a4")) return ps;
+                if (req == "a3" && pn.Contains("a3")) return ps;
+                if (req == "legal" && pn.Contains("legal")) return ps;
+                if (req == "letter" && pn.Contains("letter")) return ps;
+                if ((req.Contains("6x4") || req.Contains("4x6")) && (pn.Contains("4x6") || pn.Contains("6x4") || pn.Contains("4 x 6") || pn.Contains("10x15") || pn.Contains("100x150"))) return ps;
+                if ((req.Contains("7x5") || req.Contains("5x7")) && (pn.Contains("5x7") || pn.Contains("7x5") || pn.Contains("5 x 7"))) return ps;
+                if ((req.Contains("8x6") || req.Contains("6x8")) && (pn.Contains("6x8") || pn.Contains("8x6") || pn.Contains("6 x 8"))) return ps;
+            }
+        } catch {}
+        return null;
+    }
+
+    public static string PrintImages(string[] files, string printerName, int copies, bool duplex, bool landscape, bool isColor, bool fitToPage, string paperSize) {
         if (files == null || files.Length == 0) return "ERR:No page files";
         try {
             int safeCopies = copies < 1 ? 1 : (copies > 50 ? 50 : copies);
@@ -154,8 +229,18 @@ public class EaziNativePrinter {
                         pd.PrinterSettings.PrinterName = new PrinterSettings().PrinterName;
                     }
                     try { pd.PrinterSettings.Copies = (short)driverCopies; } catch {}
+                    PaperSize matchedPaper = FindMatchingPaperSize(pd.PrinterSettings, paperSize);
+                    try {
+                        if (matchedPaper != null) {
+                            pd.DefaultPageSettings.PaperSize = matchedPaper;
+                            pd.PrinterSettings.DefaultPageSettings.PaperSize = matchedPaper;
+                        }
+                    } catch {}
+                    try { pd.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0); } catch {}
                     try { pd.DefaultPageSettings.Color = isColor; } catch {}
+                    try { pd.PrinterSettings.DefaultPageSettings.Color = isColor; } catch {}
                     try { pd.DefaultPageSettings.Landscape = landscape; } catch {}
+                    try { pd.PrinterSettings.DefaultPageSettings.Landscape = landscape; } catch {}
                     try {
                         if (duplex && pd.PrinterSettings.CanDuplex) {
                             pd.PrinterSettings.Duplex = Duplex.Vertical;
@@ -164,11 +249,31 @@ public class EaziNativePrinter {
                         }
                     } catch {}
 
+                    // Apply explicit Win32 DEVMODE color/orientation/duplex overrides
+                    ForceDevModeSettings(pd, isColor, landscape, duplex);
+
+                    // Re-assert page settings after SetHdevmode
+                    try { pd.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0); } catch {}
+                    try { pd.DefaultPageSettings.Color = isColor; } catch {}
+                    try { pd.DefaultPageSettings.Landscape = landscape; } catch {}
+                    try { if (matchedPaper != null) pd.DefaultPageSettings.PaperSize = matchedPaper; } catch {}
+
+                    pd.QueryPageSettings += delegate(object sender, QueryPageSettingsEventArgs qe) {
+                        try {
+                            qe.PageSettings.Color = isColor;
+                            qe.PageSettings.Landscape = landscape;
+                            qe.PageSettings.Margins = new Margins(0, 0, 0, 0);
+                            if (matchedPaper != null) qe.PageSettings.PaperSize = matchedPaper;
+                        } catch {}
+                    };
+
                     pd.PrintPage += delegate(object sender, PrintPageEventArgs e) {
                         if (idx < files.Length && File.Exists(files[idx])) {
                             using (Image img = Image.FromFile(files[idx])) {
-                                Rectangle bounds = fitToPage ? e.MarginBounds : e.PageBounds;
-                                if (bounds.Width <= 0 || bounds.Height <= 0) bounds = e.PageBounds;
+                                // Always draw onto full PageBounds (1:1 WYSIWYG) because our 300-DPI sheet canvas
+                                // already encodes exact Fit / Actual / Custom % scaling and margins!
+                                Rectangle bounds = e.PageBounds;
+                                if (bounds.Width <= 0 || bounds.Height <= 0) bounds = e.MarginBounds;
                                 double rx = (double)bounds.Width / (double)img.Width;
                                 double ry = (double)bounds.Height / (double)img.Height;
                                 double r = Math.Min(rx, ry);
@@ -177,6 +282,9 @@ public class EaziNativePrinter {
                                 int dx = bounds.Left + (bounds.Width - dw) / 2;
                                 int dy = bounds.Top + (bounds.Height - dh) / 2;
                                 e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                                e.Graphics.CompositingQuality = CompositingQuality.HighQuality;
+                                e.Graphics.SmoothingMode = SmoothingMode.HighQuality;
                                 e.Graphics.DrawImage(img, dx, dy, dw, dh);
                             }
                         }
@@ -322,19 +430,21 @@ function Print-TestSheet($TargetName) {
     return $target
 }
 
-function Print-ImagePages($PageFiles, $PrinterName, $Copies, $Duplex, $Landscape, $IsColor, $FitToPage) {
+function Print-ImagePages($PageFiles, $PrinterName, $Copies, $Duplex, $Landscape, $IsColor, $FitToPage, $PaperSize) {
     $arr = @($PageFiles | Where-Object { $_ -and (Test-Path $_) })
     if ($arr.Count -eq 0) { return @{ ok = $false; error = "No page files to print"; printer = $PrinterName } }
     $target = Resolve-PrinterName $PrinterName
     $c = 1
     if ($Copies -and [int]$Copies -gt 1) { $c = [Math]::Min(50, [int]$Copies) }
+    $pSize = if ($PaperSize) { [string]$PaperSize } else { "A4" }
+    $modeTag = ($(if ($IsColor) { "Color" } else { "B&W" }) + " | " + $pSize + " | " + $(if ($Landscape) { "Landscape" } else { "Portrait" }) + " | " + $(if ($Duplex) { "Duplex" } else { "Simplex" }))
 
-    # Primary: Compiled native C# .NET PrintDocument (silent, honors copies/duplex/landscape/color/fit)
+    # Primary: Compiled native C# .NET PrintDocument (silent, Win32 DEVMODE color forcing + 1:1 WYSIWYG + PaperSize)
     try {
         [string[]]$strArr = @($arr | ForEach-Object { [string]$_ })
-        $res = [EaziNativePrinter]::PrintImages($strArr, [string]$target, [int]$c, [bool]$Duplex, [bool]$Landscape, [bool]$IsColor, [bool]$FitToPage)
+        $res = [EaziNativePrinter]::PrintImages($strArr, [string]$target, [int]$c, [bool]$Duplex, [bool]$Landscape, [bool]$IsColor, [bool]$FitToPage, [string]$pSize)
         if ($res -eq "OK") {
-            Write-AgentLog ("Native C# printed " + $arr.Count + " page(s) x" + $c + " on " + $target)
+            Write-AgentLog ("Native C# printed " + $arr.Count + " page(s) x" + $c + " [" + $modeTag + "] on " + $target)
             return @{ ok = $true; error = ""; printer = $target }
         }
         Write-AgentLog ("Native C# print error: " + $res)
@@ -488,22 +598,61 @@ function Mark-OrderPrintedInFirestore($OrderId, $PrinterName) {
 }
 
 $script:HandledTestId = ""
+$script:PrintedStateFile = Join-Path $InstallDir "printed_orders.json"
 $script:HandledOrderIds = New-Object 'System.Collections.Generic.HashSet[string]'
-$script:HandledActualOrderIds = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:PrintedKeyList = New-Object 'System.Collections.Generic.List[string]'
+
+try {
+    if (Test-Path $script:PrintedStateFile) {
+        $loadedKeys = @(Get-Content -Path $script:PrintedStateFile -Raw | ConvertFrom-Json)
+        foreach ($lk in $loadedKeys) {
+            if ($lk) {
+                $s = [string]$lk
+                if ($script:HandledOrderIds.Add($s)) { $script:PrintedKeyList.Add($s) }
+            }
+        }
+    }
+} catch {}
+
+function Test-PrintedKey($Key) {
+    if (-not $Key) { return $false }
+    return $script:HandledOrderIds.Contains([string]$Key)
+}
+
+function Add-PrintedKey($Key) {
+    if (-not $Key) { return }
+    $s = [string]$Key
+    if ($script:HandledOrderIds.Add($s)) {
+        $script:PrintedKeyList.Add($s)
+        while ($script:PrintedKeyList.Count -gt 500) {
+            $old = $script:PrintedKeyList[0]
+            $script:PrintedKeyList.RemoveAt(0)
+            [void]$script:HandledOrderIds.Remove($old)
+        }
+        try {
+            $jsonOut = ConvertTo-Json -InputObject @($script:PrintedKeyList.ToArray()) -Compress
+            Set-Content -Path $script:PrintedStateFile -Value $jsonOut -Encoding ASCII -Force
+        } catch {}
+    }
+}
 
 function Process-CloudOrderJob($oj) {
     if (-not $oj -or -not $oj.id) { return }
     $jobId = [string]$oj.id
     $ordIdKey = if ($oj.orderId) { [string]$oj.orderId } else { "" }
-    $isReprint = [bool]$oj.isReprint
-    if ($script:HandledOrderIds.Contains($jobId)) { return }
-    if (-not $isReprint -and $ordIdKey -and $script:HandledActualOrderIds.Contains($ordIdKey)) {
-        [void]$script:HandledOrderIds.Add($jobId)
+    $groupIdx = if ($null -ne $oj.groupIndex) { [int]$oj.groupIndex } else { 0 }
+    $ordGroupKey = if ($ordIdKey) { "og_" + $ordIdKey + "_g" + $groupIdx } else { "" }
+    $isManualReprint = ($oj.isManualReprint -eq $true) -or ($oj.isReprint -eq $true -and $oj.isPartJob -ne $true -and $groupIdx -eq 0)
+
+    if (Test-PrintedKey $jobId) { return }
+    if (-not $isManualReprint -and $ordGroupKey -and (Test-PrintedKey $ordGroupKey)) {
+        Add-PrintedKey $jobId
+        Write-AgentLog ("Skipped duplicate cloud job " + $jobId + " (" + $ordGroupKey + " already printed)")
         return
     }
     $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$oj.requestedAt
     if ($ageMs -gt 600000) {
-        [void]$script:HandledOrderIds.Add($jobId)
+        Add-PrintedKey $jobId
         return
     }
     $tokValid = ($AgentToken -and $oj.token -eq $AgentToken)
@@ -511,13 +660,13 @@ function Process-CloudOrderJob($oj) {
     if (-not $tokValid -and $oj.orderId) { $ordValid = Verify-OrderBelongsToShop $oj.orderId }
     if (-not $tokValid -and -not $ordValid) {
         Write-AgentLog ("Skipped unauthorized job " + $jobId)
-        [void]$script:HandledOrderIds.Add($jobId)
+        Add-PrintedKey $jobId
         return
     }
 
-    [void]$script:HandledOrderIds.Add($jobId)
-    if ($ordIdKey) { [void]$script:HandledActualOrderIds.Add($ordIdKey) }
-    Write-AgentLog ("Received cloud order job " + $jobId + " for order #" + [string]$oj.orderToken)
+    Add-PrintedKey $jobId
+    if ($ordGroupKey) { Add-PrintedKey $ordGroupKey }
+    Write-AgentLog ("Received cloud order job " + $jobId + " for order #" + [string]$oj.orderToken + " (group " + $groupIdx + ")")
 
     $chunkList = @($oj.pageDocIds)
     if ($chunkList.Count -eq 0) {
@@ -573,15 +722,16 @@ function Process-CloudOrderJob($oj) {
     $landscape = ([string]$oj.orientation -eq "Landscape")
     $isColor = ([string]$oj.color -eq "Color")
     $fitPage = ($oj.fitToPage -ne $false)
+    $paperSize = if ($oj.paperSize) { [string]$oj.paperSize } else { "A4" }
 
-    $res = Print-ImagePages $savedFiles $target $copies $duplex $landscape $isColor $fitPage
+    $res = Print-ImagePages $savedFiles $target $copies $duplex $landscape $isColor $fitPage $paperSize
     foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
 
     $prn = Get-RealPrinters
     if ($res.ok) {
         $finalPrinter = if ($res.printer) { [string]$res.printer } else { "Default Printer" }
         $script:LastOrderDoneId = $jobId
-        $script:LastOrderMsg = "Printed order #" + [string]$oj.orderToken + " (" + $savedFiles.Count + " page(s)) on " + $finalPrinter
+        $script:LastOrderMsg = "Printed order #" + [string]$oj.orderToken + " (" + $savedFiles.Count + " page(s), " + $(if ($isColor) { "Color" } else { "B&W" }) + ") on " + $finalPrinter
         $script:LastOrderErr = ""
         if ($oj.orderId) { Mark-OrderPrintedInFirestore $oj.orderId $finalPrinter }
         Sync-CloudHeartbeat $prn "" "" $jobId $script:LastOrderMsg "" | Out-Null
@@ -776,22 +926,34 @@ try {
                 if (-not $tokOk) {
                     Send-Http $stream 401 "Unauthorized" '{"ok":false,"error":"Unauthorized"}' $reqOrigin
                 } else {
-                    $savedFiles = @()
-                    $idx = 0
-                    foreach ($pB64 in @($data.pages)) {
-                        if (-not $pB64) { continue }
-                        $imgFile = Join-Path $env:TEMP ("ep_loc_" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "_" + $idx + ".jpg")
-                        [IO.File]::WriteAllBytes($imgFile, [Convert]::FromBase64String([string]$pB64))
-                        $savedFiles += $imgFile
-                        $idx++
-                    }
+                    $locOrderId = if ($data.orderId) { [string]$data.orderId } else { "" }
+                    $locGroupIdx = if ($null -ne $data.groupIndex) { [int]$data.groupIndex } else { 0 }
+                    $locOrdGroupKey = if ($locOrderId) { "og_" + $locOrderId + "_g" + $locGroupIdx } else { "" }
+                    $locManualReprint = ($data.isManualReprint -eq $true) -or ($data.isReprint -eq $true -and $data.isPartJob -ne $true)
                     $target = Resolve-PrinterName $data.printerName
-                    $copies = if ($data.copies -and [int]$data.copies -gt 1) { [Math]::Min(50, [int]$data.copies) } else { 1 }
-                    $res = Print-ImagePages $savedFiles $target $copies ([bool]$data.duplex) ([string]$data.orientation -eq "Landscape") ([string]$data.color -eq "Color") ($data.fitToPage -ne $false)
-                    foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
-                    if ($res.ok -and $data.orderId) { Mark-OrderPrintedInFirestore $data.orderId $res.printer }
-                    $okJson = (@{ ok = [bool]$res.ok; printerName = $res.printer; error = $res.error; pages = $savedFiles.Count } | ConvertTo-Json -Compress)
-                    Send-Http $stream 200 "OK" $okJson $reqOrigin
+                    if (-not $locManualReprint -and $locOrdGroupKey -and (Test-PrintedKey $locOrdGroupKey)) {
+                        Write-AgentLog ("Skipped duplicate local /print-pages for " + $locOrdGroupKey)
+                        $skipJson = (@{ ok = $true; skippedDuplicate = $true; printerName = $target; error = ""; pages = 0 } | ConvertTo-Json -Compress)
+                        Send-Http $stream 200 "OK" $skipJson $reqOrigin
+                    } else {
+                        if ($locOrdGroupKey) { Add-PrintedKey $locOrdGroupKey }
+                        $savedFiles = @()
+                        $idx = 0
+                        foreach ($pB64 in @($data.pages)) {
+                            if (-not $pB64) { continue }
+                            $imgFile = Join-Path $env:TEMP ("ep_loc_" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "_" + $idx + ".jpg")
+                            [IO.File]::WriteAllBytes($imgFile, [Convert]::FromBase64String([string]$pB64))
+                            $savedFiles += $imgFile
+                            $idx++
+                        }
+                        $copies = if ($data.copies -and [int]$data.copies -gt 1) { [Math]::Min(50, [int]$data.copies) } else { 1 }
+                        $paperSize = if ($data.paperSize) { [string]$data.paperSize } else { "A4" }
+                        $res = Print-ImagePages $savedFiles $target $copies ([bool]$data.duplex) ([string]$data.orientation -eq "Landscape") ([string]$data.color -eq "Color") ($data.fitToPage -ne $false) $paperSize
+                        foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
+                        if ($res.ok -and $data.orderId) { Mark-OrderPrintedInFirestore $data.orderId $res.printer }
+                        $okJson = (@{ ok = [bool]$res.ok; printerName = $res.printer; error = $res.error; pages = $savedFiles.Count } | ConvertTo-Json -Compress)
+                        Send-Http $stream 200 "OK" $okJson $reqOrigin
+                    }
                 }
             } elseif ($method -eq "POST" -and $path -eq "/print-pdf") {
                 if ($AgentToken -and $reqTok -ne $AgentToken) {
@@ -1020,7 +1182,23 @@ def print_test(target_name):
     subprocess.run(cmd, check=True)
     return target
 
-def print_page_files(files, target_name, copies=1, duplex=False, landscape=False, is_color=True, fit=True):
+def map_cups_media(paper_size):
+    req = str(paper_size or "A4").strip().lower()
+    if req == "a3":
+        return "A3"
+    if req == "legal":
+        return "Legal"
+    if req == "letter":
+        return "Letter"
+    if "6x4" in req or "4x6" in req:
+        return "4x6"
+    if "7x5" in req or "5x7" in req:
+        return "5x7"
+    if "8x6" in req or "6x8" in req:
+        return "6x8"
+    return "A4"
+
+def print_page_files(files, target_name, copies=1, duplex=False, landscape=False, is_color=True, fit=True, paper_size="A4"):
     if not files:
         return False
     target = clean_name(target_name)
@@ -1029,10 +1207,15 @@ def print_page_files(files, target_name, copies=1, duplex=False, landscape=False
         cmd += ["-d", target]
     if duplex:
         cmd += ["-o", "sides=two-sided-long-edge"]
+    else:
+        cmd += ["-o", "sides=one-sided"]
     if landscape:
         cmd += ["-o", "landscape"]
-    if not is_color:
-        cmd += ["-o", "ColorModel=Gray"]
+    if is_color:
+        cmd += ["-o", "ColorModel=RGB", "-o", "print-color-mode=color"]
+    else:
+        cmd += ["-o", "ColorModel=Gray", "-o", "print-color-mode=monochrome"]
+    cmd += ["-o", f"media={map_cups_media(paper_size)}"]
     if fit:
         cmd += ["-o", "fit-to-page"]
     cmd += files
@@ -1106,19 +1289,69 @@ def sync_cloud(done_id="", done_msg="", order_done_id="", order_done_msg="", ord
     except Exception:
         pass
 
+PRINTED_STATE_FILE = os.path.join(os.path.expanduser("~"), ".eaziprints", "printed_orders.json")
+printed_lock = threading.Lock()
 handled_orders = set()
+printed_key_list = []
+
+try:
+    if os.path.exists(PRINTED_STATE_FILE):
+        with open(PRINTED_STATE_FILE, "r", encoding="utf-8") as sf:
+            loaded = json.load(sf)
+            if isinstance(loaded, list):
+                for item in loaded:
+                    s = str(item or "")
+                    if s and s not in handled_orders:
+                        handled_orders.add(s)
+                        printed_key_list.append(s)
+except Exception:
+    pass
+
+def has_printed_key(key):
+    if not key:
+        return False
+    with printed_lock:
+        return str(key) in handled_orders
+
+def add_printed_key(key):
+    if not key:
+        return
+    s = str(key)
+    with printed_lock:
+        if s not in handled_orders:
+            handled_orders.add(s)
+            printed_key_list.append(s)
+            while len(printed_key_list) > 500:
+                old = printed_key_list.pop(0)
+                handled_orders.discard(old)
+            try:
+                os.makedirs(os.path.dirname(PRINTED_STATE_FILE), exist_ok=True)
+                with open(PRINTED_STATE_FILE, "w", encoding="utf-8") as sf:
+                    json.dump(printed_key_list, sf)
+            except Exception:
+                pass
 
 def process_order_job(oj):
     if not isinstance(oj, dict):
         return
     oid = str(oj.get("id", ""))
-    if not oid or oid in handled_orders:
+    ord_id = str(oj.get("orderId", "") or "")
+    group_idx = int(oj.get("groupIndex", 0) or 0)
+    ord_group_key = f"og_{ord_id}_g{group_idx}" if ord_id else ""
+    is_manual_reprint = bool(oj.get("isManualReprint")) or (bool(oj.get("isReprint")) and not bool(oj.get("isPartJob")) and group_idx == 0)
+
+    if not oid or has_printed_key(oid):
+        return
+    if not is_manual_reprint and ord_group_key and has_printed_key(ord_group_key):
+        add_printed_key(oid)
         return
     if int(time.time() * 1000) - int(oj.get("requestedAt", 0)) > 600000:
-        handled_orders.add(oid)
+        add_printed_key(oid)
         return
     ok_auth = (AGENT_TOKEN and oj.get("token") == AGENT_TOKEN) or verify_order(oj.get("orderId"))
-    handled_orders.add(oid)
+    add_printed_key(oid)
+    if ord_group_key:
+        add_printed_key(ord_group_key)
     if not ok_auth or not oj.get("pageDocIds"):
         return
     saved = []
@@ -1143,11 +1376,13 @@ def process_order_job(oj):
             pass
     if saved:
         target = clean_name(oj.get("printerName"))
+        is_color = oj.get("color") == "Color"
+        paper_size = str(oj.get("paperSize", "A4") or "A4")
         try:
-            print_page_files(saved, target, oj.get("copies", 1), bool(oj.get("duplex")), oj.get("orientation") == "Landscape", oj.get("color") == "Color", oj.get("fitToPage") is not False)
+            print_page_files(saved, target, oj.get("copies", 1), bool(oj.get("duplex")), oj.get("orientation") == "Landscape", is_color, oj.get("fitToPage") is not False, paper_size)
             if oj.get("orderId"):
                 mark_order_printed(oj.get("orderId"), target or "Default Printer")
-            sync_cloud(order_done_id=oid, order_done_msg=f"Printed order #{oj.get('orderToken', '')} ({len(saved)} page(s)) on {target or 'Default Printer'}")
+            sync_cloud(order_done_id=oid, order_done_msg=f"Printed order #{oj.get('orderToken', '')} ({len(saved)} page(s), {'Color' if is_color else 'B&W'}) on {target or 'Default Printer'}")
         except Exception as e:
             sync_cloud(order_done_id=oid, order_err=f"Print failed: {e}")
         finally:
@@ -1256,13 +1491,22 @@ class Handler(BaseHTTPRequestHandler):
             target = print_test(body.get("printerName"))
             return self._json(200, {"ok": True, "printerName": target, "message": f"Test page sent to {target or 'default printer'}!"})
         if path == "/print-pages":
+            loc_order_id = str(body.get("orderId", "") or "")
+            loc_group_idx = int(body.get("groupIndex", 0) or 0)
+            loc_key = f"og_{loc_order_id}_g{loc_group_idx}" if loc_order_id else ""
+            loc_manual_reprint = bool(body.get("isManualReprint")) or (bool(body.get("isReprint")) and not bool(body.get("isPartJob")))
+            target = clean_name(body.get("printerName"))
+            if not loc_manual_reprint and loc_key and has_printed_key(loc_key):
+                return self._json(200, {"ok": True, "skippedDuplicate": True, "printerName": target, "pages": 0})
+            if loc_key:
+                add_printed_key(loc_key)
             saved = []
             for p_b64 in body.get("pages", []):
                 with tempfile.NamedTemporaryFile("wb", suffix=".jpg", delete=False) as tf:
                     tf.write(base64.b64decode(p_b64))
                     saved.append(tf.name)
-            target = clean_name(body.get("printerName"))
-            print_page_files(saved, target, body.get("copies", 1), bool(body.get("duplex")), body.get("orientation") == "Landscape", body.get("color") == "Color", body.get("fitToPage") is not False)
+            paper_size = str(body.get("paperSize", "A4") or "A4")
+            print_page_files(saved, target, body.get("copies", 1), bool(body.get("duplex")), body.get("orientation") == "Landscape", body.get("color") == "Color", body.get("fitToPage") is not False, paper_size)
             for sf in saved:
                 try:
                     os.remove(sf)

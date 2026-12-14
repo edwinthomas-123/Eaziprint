@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { auth, db } from '../firebase';
-import { PrintSettings, Shop } from '../types';
+import { PrintSettings, Shop, StagedPrintGroup } from '../types';
 import { parseResponseJson } from '../utils/api';
 import {
   loadRazorpayScript,
@@ -139,6 +139,7 @@ export function Review() {
   const stagingPromiseRef = useRef<Promise<{
     stagedPageDocIds: string[];
     stagedCopiesForDriver: number;
+    stagedPrintGroups: StagedPrintGroup[];
   }> | null>(null);
   const activePaymentOrderRef = useRef<{ orderId: string; token: string } | null>(null);
   const paymentHandledRef = useRef<boolean>(false);
@@ -389,18 +390,23 @@ export function Review() {
             })),
             primarySettings: uploadFiles[0]?.settings,
           });
-          // Ensure order doc exists before attaching stagedPageDocIds
+          // Ensure order doc exists before attaching stagedPageDocIds & stagedPrintGroups
           const created = await createPromise.catch(() => null);
-          if (created && staged.stagedPageDocIds.length > 0) {
+          if (created && (staged.stagedPageDocIds.length > 0 || staged.stagedPrintGroups.length > 0)) {
             await updateDoc(doc(db, 'orders', created.orderId), {
               stagedPageDocIds: staged.stagedPageDocIds,
               stagedCopiesForDriver: staged.stagedCopiesForDriver,
+              stagedPrintGroups: staged.stagedPrintGroups,
               updatedAt: Date.now(),
             }).catch(() => {});
           }
           return staged;
         } catch {
-          return { stagedPageDocIds: [] as string[], stagedCopiesForDriver: 1 };
+          return {
+            stagedPageDocIds: [] as string[],
+            stagedCopiesForDriver: 1,
+            stagedPrintGroups: [] as StagedPrintGroup[],
+          };
         }
       })();
     }
@@ -513,11 +519,10 @@ export function Review() {
 
     const orderRef = doc(collection(db, 'orders'));
 
-    // Pre-stage crisp printable pages in Firestore IN PARALLEL with uploads BEFORE payment.
-    // Ensures printing succeeds even if the customer's mobile browser reloads/closes after UPI payment
-    // and guarantees reliability on serverless hosting where /tmp uploads are ephemeral.
+    // Pre-stage crisp 300-DPI printable pages in Firestore for BOTH Real Paid AND Free Demo orders
+    // so there is ZERO quality or dispatch difference between Demo and Real prints!
     const stagePromise =
-      !requestDemoMode && shopId && shopId !== 'demo-local-shop'
+      shopId && shopId !== 'demo-local-shop'
         ? stageOrderPrintPages({
             shopId,
             orderId: orderRef.id,
@@ -529,7 +534,11 @@ export function Review() {
             })),
             primarySettings: state.uploadFiles[0]?.settings,
           })
-        : Promise.resolve({ stagedPageDocIds: [] as string[], stagedCopiesForDriver: 1 });
+        : Promise.resolve({
+            stagedPageDocIds: [] as string[],
+            stagedCopiesForDriver: 1,
+            stagedPrintGroups: [] as StagedPrintGroup[],
+          });
 
     // Upload files and generate lightweight preview thumbnails IN PARALLEL for fast checkout
     const uploadedFilesPromise = Promise.all(
@@ -604,6 +613,7 @@ export function Review() {
         : {},
       stagedPageDocIds: stagedResult.stagedPageDocIds,
       stagedCopiesForDriver: stagedResult.stagedCopiesForDriver,
+      stagedPrintGroups: stagedResult.stagedPrintGroups,
     });
 
     const createRes = await fetch('/api/orders/create', {
@@ -636,6 +646,8 @@ export function Review() {
       price: Number(createData.price ?? state.price),
       isDemoFree: Boolean(createData.isDemoFree),
       payment: createData.payment || null,
+      serverDispatched: Boolean(createData.serverDispatched),
+      printerName: String(createData.printerName || ''),
     };
   };
 
@@ -651,37 +663,50 @@ export function Review() {
     setLoading(true);
     setError(null);
     try {
-      setStatusText('Uploading files...');
-      const { orderId, token, isDemoFree } = await createOrderAndUpload(true);
+      setStatusText('Preparing 300-DPI print pages...');
+      const { orderId, token, isDemoFree, serverDispatched, printerName } =
+        await createOrderAndUpload(true);
 
       if (!isDemoFree) {
         throw new Error('Free demo mode has expired for this shop. Please complete payment to print.');
       }
 
-      setStatusText('Sending to printer...');
-      const dispatchResult = await dispatchOrderToConnectedPrinter({
-        shopId: shopId || '',
-        orderId,
-        orderToken: token,
-        files: state.uploadFiles.map((uf) => ({
-          file: uf.file,
-          fileName: uf.fileName,
-          fileType: uf.fileType || uf.file?.type,
-          settings: uf.settings,
-        })),
-        primarySettings: state.uploadFiles[0]?.settings,
-      });
-
-      if (dispatchResult.ok) {
-        if (dispatchResult.needsAgentUpdate) {
-          toast(dispatchResult.message, { duration: 7000 });
-        } else {
-          toast.success(dispatchResult.message);
-        }
+      let dispatchResult: any;
+      if (serverDispatched) {
+        dispatchResult = {
+          ok: true,
+          channel: 'cloud',
+          printerName: printerName || 'Shop Printer',
+          pageCount: state.uploadFiles.length,
+          agentOnline: true,
+          message: `Sent to ${printerName || 'Shop Printer'}`,
+        };
+        toast.success(dispatchResult.message);
       } else {
-        // Allow ShopDashboard backup auto-print to pick it up if customer-side dispatch failed
-        await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
-        toast(dispatchResult.message);
+        setStatusText('Sending to printer...');
+        dispatchResult = await dispatchOrderToConnectedPrinter({
+          shopId: shopId || '',
+          orderId,
+          orderToken: token,
+          files: state.uploadFiles.map((uf) => ({
+            file: uf.file,
+            fileName: uf.fileName,
+            fileType: uf.fileType || uf.file?.type,
+            settings: uf.settings,
+          })),
+          primarySettings: state.uploadFiles[0]?.settings,
+        });
+
+        if (dispatchResult.ok) {
+          if (dispatchResult.needsAgentUpdate) {
+            toast(dispatchResult.message, { duration: 7000 });
+          } else {
+            toast.success(dispatchResult.message);
+          }
+        } else {
+          await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
+          toast(dispatchResult.message);
+        }
       }
 
       navigate(`/track/${orderId}`, {
@@ -808,7 +833,7 @@ export function Review() {
             if (stagingPromiseRef.current) {
               await Promise.race([
                 stagingPromiseRef.current,
-                new Promise((r) => setTimeout(r, 2500)),
+                new Promise((r) => setTimeout(r, 6000)),
               ]);
             }
 
@@ -1024,8 +1049,15 @@ export function Review() {
                       {uf.fileName}
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {uf.settings.color} · {uf.settings.orientation} · {uf.settings.sides}-sided ·{' '}
-                      {uf.settings.copies} {uf.settings.copies === 1 ? 'copy' : 'copies'} · Pages:{' '}
+                      {uf.settings.color} · {uf.settings.paperSize || 'A4'}
+                      {uf.settings.paperType === 'Glossy' ? ' (Glossy)' : ''} ·{' '}
+                      {uf.settings.orientation} · {uf.settings.sides}-sided ·{' '}
+                      {uf.settings.scaleOption === 'custom'
+                        ? `Custom ${Math.round(uf.settings.customScalePercent || 100)}%`
+                        : uf.settings.scaleOption === 'actual' || uf.settings.fitToPage === false
+                        ? 'Actual Size'
+                        : 'Fit to Page'}{' '}
+                      · {uf.settings.copies} {uf.settings.copies === 1 ? 'copy' : 'copies'} · Pages:{' '}
                       {uf.settings.pages}
                     </p>
                   </div>

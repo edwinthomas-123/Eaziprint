@@ -31,6 +31,8 @@ import {
   isPaidOrder,
   isSuccessfulPrintOrder,
   evaluateRelayPrinterReadiness,
+  hasOrderAlreadyBeenDispatchedOrPrinted,
+  pickBestPrinterForSettings,
 } from '../utils/printDispatch';
 import { PartnerPlansDashboardView } from '../components/PartnerPlansDashboardView';
 import { playOrderAlertSound, showOrderNotification } from '../utils/notificationService';
@@ -359,14 +361,42 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const getRoutedPrinter = (order: PrintOrder) => {
     const list = editPrinters.length > 0 ? editPrinters : (shop?.printers || []);
     if (!list || list.length === 0) return null;
-    const requiredService = order.settings?.color === 'Color' ? 'Color Printing' : 'Black & White Printing';
-    return list.find(p => p.mappedServices?.includes(requiredService) || p.mappedServices?.includes('Photo Printing')) || list[0];
+    const hasAnyColor =
+      order.settings?.color === 'Color' ||
+      (Array.isArray(order.files) && order.files.some((f: any) => f?.settings?.color === 'Color'));
+    const bestName = pickBestPrinterForSettings(
+      list,
+      undefined,
+      {
+        color: hasAnyColor ? 'Color' : 'Black & White',
+        paperSize: order.settings?.paperSize,
+        paperType: order.settings?.paperType,
+      }
+    );
+    return list.find((p) => p.name === bestName) || list[0];
   };
 
   // Live Auto-Print Engine: Dispatches customer print orders directly to connected physical printer (Local + Cloud Sync)
   const triggerLiveAutoPrint = async (order: PrintOrder, forceManual = false) => {
     if (!order.id) return;
-    if (!forceManual && (printedOrderIdsRef.current.has(order.id) || (order as any).printJobDispatched)) return;
+    if (!forceManual && (printedOrderIdsRef.current.has(order.id) || hasOrderAlreadyBeenDispatchedOrPrinted(order))) {
+      return;
+    }
+
+    // For automatic triggers, re-verify live Firestore order state BEFORE dispatching so
+    // an order already printed while the dashboard was closed is NEVER printed a second time!
+    if (!forceManual) {
+      try {
+        const latestSnap = await getDoc(doc(db, 'orders', order.id));
+        if (latestSnap.exists()) {
+          const latestData = latestSnap.data() as any;
+          if (hasOrderAlreadyBeenDispatchedOrPrinted(latestData)) {
+            printedOrderIdsRef.current.add(order.id);
+            return;
+          }
+        }
+      } catch {}
+    }
 
     // Hardware readiness gate: Do not dispatch print jobs while printer is crashed, out of paper, jammed, or errored
     const currentReadiness = evaluateRelayPrinterReadiness(relaySnapshotRef.current, Date.now());
@@ -424,13 +454,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       );
 
       if (!dispatch.ok) {
-        // Fallback to browser iframe print if agent is completely offline
-        const compiled = await compilePdfHelper(order);
-        if (compiled?.blob) {
-          const blobUrl = URL.createObjectURL(compiled.blob);
-          await printPdfInBrowser(blobUrl);
+        if (forceManual) {
+          // Only fall back to browser print dialog on explicit manual Reprint click
+          const compiled = await compilePdfHelper(order);
+          if (compiled?.blob) {
+            const blobUrl = URL.createObjectURL(compiled.blob);
+            await printPdfInBrowser(blobUrl);
+          } else {
+            throw new Error(dispatch.message);
+          }
         } else {
-          throw new Error(dispatch.message);
+          // Do NOT silently print blurry thumbnails or open browser print popups on background auto-print
+          toast.dismiss(toastId);
+          return;
         }
       }
 
@@ -550,20 +586,34 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       loadedOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       setOrders(loadedOrders);
 
-      // LIVE AUTO-PRINT TRIGGER: Strictly print ONLY verified PAID orders (never unpaid 'Waiting' orders)
+      // LIVE AUTO-PRINT BACKUP TRIGGER:
+      // Strictly print ONLY fresh (<10 min old) verified PAID orders that were NOT already dispatched/printed
+      // by the cloud server or printer connector while the dashboard was closed!
       if (autoPrintRef.current) {
+        const nowMs = Date.now();
         loadedOrders.forEach((ord) => {
+          if (!ord.id) return;
           const isPaid = ord.paymentStatus === 'PAID' && ord.status !== 'Waiting';
-          const notYetPrinted = !ord.autoPrinted && !(ord as any).printJobDispatched && !printedOrderIdsRef.current.has(ord.id!);
-          const isActive = ord.status !== 'Completed' && ord.status !== 'Cancelled';
+          const alreadyHandled =
+            hasOrderAlreadyBeenDispatchedOrPrinted(ord) ||
+            printedOrderIdsRef.current.has(ord.id);
+          if (alreadyHandled) {
+            printedOrderIdsRef.current.add(ord.id);
+            return;
+          }
+          const orderTimestamp = Number((ord as any).paidAt || ord.createdAt || 0);
+          const paidAgeMs = nowMs - orderTimestamp;
+          // Never auto-print stale/historical orders on dashboard login!
+          if (!orderTimestamp || paidAgeMs < 0 || paidAgeMs > 10 * 60 * 1000) {
+            return;
+          }
 
-          if (isPaid && notYetPrinted && isActive) {
-            // If paid in the last 4 seconds, let customer/server atomic dispatch finish first to prevent racing
-            const paidAgeMs = Date.now() - Number((ord as any).paidAt || ord.createdAt || 0);
-            if (paidAgeMs >= 0 && paidAgeMs < 4000) {
+          if (isPaid) {
+            // Give server atomic dispatch 6 seconds to finish first so ShopDashboard never races or duplicates
+            if (paidAgeMs < 6000) {
               setTimeout(() => {
                 triggerLiveAutoPrint(ord, false);
-              }, 3500);
+              }, Math.max(1500, 6200 - paidAgeMs));
             } else {
               triggerLiveAutoPrint(ord, false);
             }

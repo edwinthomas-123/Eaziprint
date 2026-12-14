@@ -2198,10 +2198,33 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const sanitizedStagedIds = rawStagedIds
         .filter((id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id))
         .slice(0, 40);
+      const rawStagedGroups = Array.isArray(orderData.stagedPrintGroups) ? orderData.stagedPrintGroups : [];
+      const sanitizedStagedGroups = rawStagedGroups
+        .filter((g: any) => g && Array.isArray(g.pageDocIds))
+        .slice(0, 12)
+        .map((g: any, idx: number) => ({
+          groupIndex: idx,
+          pageDocIds: g.pageDocIds
+            .filter((id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id))
+            .slice(0, 40),
+          color: g.color === 'Color' ? 'Color' : 'Black & White',
+          duplex: Boolean(g.duplex),
+          orientation: g.orientation === 'Landscape' ? 'Landscape' : 'Portrait',
+          paperSize: ['A4', 'A3', 'Legal', '6x4 Photo', '7x5 Photo', '8x6 Photo'].includes(String(g.paperSize))
+            ? String(g.paperSize)
+            : 'A4',
+          paperType: g.paperType === 'Glossy' ? 'Glossy' : 'Plain',
+          fitToPage: g.fitToPage !== false,
+          copies: Math.max(1, Math.min(50, Math.round(Number(g.copies) || 1))),
+        }))
+        .filter((g: any) => g.pageDocIds.length > 0);
       const stagedCopiesForDriver = Math.max(
         1,
         Math.min(50, Math.round(Number(orderData.stagedCopiesForDriver) || Number(orderData.settings?.copies) || 1))
       );
+
+      const cleanOrderIdForJob = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const demoHasStaged = isGenuineAdminDemo && (sanitizedStagedGroups.length > 0 || sanitizedStagedIds.length > 0);
 
       const finalOrder: Record<string, any> = {
         id: orderId,
@@ -2212,10 +2235,16 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         files: computed.pricedFiles,
         settings: orderData.settings || computed.pricedFiles[0]?.settings || {},
         estimatedPrice: computed.totalCustomerPrice,
-        printJobDispatched: false,
+        printJobDispatched: demoHasStaged,
         autoPrinted: false,
+        ...(demoHasStaged
+          ? { printJobId: `oj_${cleanOrderIdForJob}`, printJobQueuedAt: nowMs }
+          : {}),
         ...(sanitizedStagedIds.length > 0
           ? { stagedPageDocIds: sanitizedStagedIds, stagedCopiesForDriver }
+          : {}),
+        ...(sanitizedStagedGroups.length > 0
+          ? { stagedPrintGroups: sanitizedStagedGroups }
           : {}),
       };
 
@@ -2285,6 +2314,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(500).json({ error: 'Could not save print order. Please try again.' });
       }
 
+      // Free Demo uses the EXACT SAME 300-DPI server dispatch pipeline as Real Paid orders
+      let demoDispatch: { dispatched: boolean; printerName?: string } = { dispatched: false };
+      if (demoHasStaged) {
+        demoDispatch = await dispatchStagedOrderOnServer(finalOrder, { alreadyClaimedLock: true });
+      }
+
       if (paymentPayload) {
         void logPaymentAudit({
           orderId,
@@ -2307,6 +2342,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         estimatedPrice: computed.totalCustomerPrice,
         isDemoFree: isGenuineAdminDemo,
         payment: paymentPayload,
+        serverDispatched: demoDispatch.dispatched,
+        printerName: demoDispatch.printerName || '',
       });
     } catch (err: any) {
       console.error('Secure order creation error:', err);
@@ -3159,11 +3196,31 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }
       }
 
+      const rawGroups = Array.isArray(order.stagedPrintGroups) ? order.stagedPrintGroups : [];
+      const validGroups = rawGroups
+        .filter((g: any) => g && Array.isArray(g.pageDocIds))
+        .map((g: any, idx: number) => ({
+          groupIndex: idx,
+          pageDocIds: g.pageDocIds.filter(
+            (id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id)
+          ),
+          color: g.color === 'Color' ? 'Color' : 'Black & White',
+          duplex: Boolean(g.duplex),
+          orientation: g.orientation === 'Landscape' ? 'Landscape' : 'Portrait',
+          paperSize: ['A4', 'A3', 'Legal', '6x4 Photo', '7x5 Photo', '8x6 Photo'].includes(String(g.paperSize))
+            ? String(g.paperSize)
+            : 'A4',
+          paperType: g.paperType === 'Glossy' ? 'Glossy' : 'Plain',
+          fitToPage: g.fitToPage !== false,
+          copies: Math.max(1, Math.min(50, Math.round(Number(g.copies) || 1))),
+        }))
+        .filter((g: any) => g.pageDocIds.length > 0);
+
       const rawIds = Array.isArray(order.stagedPageDocIds) ? order.stagedPageDocIds : [];
       const pageDocIds = rawIds.filter(
         (id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id)
       );
-      if (pageDocIds.length === 0) {
+      if (validGroups.length === 0 && pageDocIds.length === 0) {
         return { dispatched: false };
       }
 
@@ -3171,23 +3228,72 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const cleanOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
       if (!cleanShopId || !cleanOrderId) return { dispatched: false };
 
-      const jobId = `oj_${cleanOrderId}`;
+      const baseJobId = `oj_${cleanOrderId}`;
       const relayDocId = `relay_${cleanShopId}`;
-      const relayDoc = await getFirestoreDoc('device_sessions', relayDocId);
+      const [relayDoc, shopDoc] = await Promise.all([
+        getFirestoreDoc('device_sessions', relayDocId),
+        getFirestoreDoc('shops', cleanShopId).catch(() => null),
+      ]);
 
-      let targetPrinter = '';
+      let relayPrinters: any[] = [];
       if (typeof relayDoc?.printersJson === 'string') {
         try {
           const arr = JSON.parse(relayDoc.printersJson);
-          if (Array.isArray(arr) && arr.length > 0) {
-            const ready =
-              arr.find((p: any) => p?.isReady && p?.isDefault) ||
-              arr.find((p: any) => p?.isReady) ||
-              arr[0];
-            targetPrinter = String(ready?.name || '');
-          }
+          if (Array.isArray(arr)) relayPrinters = arr;
         } catch {}
       }
+      const shopPrinters: Array<{ name?: string; mappedServices?: string[] }> = Array.isArray(shopDoc?.printers)
+        ? shopDoc.printers
+        : [];
+
+      const pickPrinterForGroup = (g: { color: string; paperSize?: string; paperType?: string }): string => {
+        const readyRelay = relayPrinters.filter((p: any) => p?.name && p.isReady !== false);
+        const allRelay = relayPrinters.filter((p: any) => p?.name);
+        const findRelay = (name?: string) => {
+          if (!name) return null;
+          const low = name.toLowerCase();
+          return (
+            readyRelay.find((p: any) => String(p.name).toLowerCase() === low) ||
+            allRelay.find((p: any) => String(p.name).toLowerCase() === low) ||
+            null
+          );
+        };
+        const isColor = g.color === 'Color';
+        const isPhoto =
+          g.paperType === 'Glossy' || String(g.paperSize || '').toLowerCase().includes('photo');
+        const requiredSvc = isColor ? 'Color Printing' : 'Black & White Printing';
+
+        if (shopPrinters.length > 0) {
+          if (isPhoto) {
+            const photoMatch = shopPrinters.find(
+              (p) =>
+                p?.name &&
+                p.mappedServices?.includes('Photo Printing') &&
+                (!isColor || p.mappedServices?.includes('Color Printing')) &&
+                (readyRelay.length === 0 || Boolean(findRelay(p.name)))
+            );
+            if (photoMatch?.name) return String(photoMatch.name);
+          }
+          const matches = shopPrinters.filter(
+            (p) =>
+              p?.name &&
+              p.mappedServices?.includes(requiredSvc) &&
+              (readyRelay.length === 0 || Boolean(findRelay(p.name)))
+          );
+          if (matches.length > 0) {
+            const dedicated = matches.find((p) => {
+              const svcs = p.mappedServices || [];
+              return isColor
+                ? !svcs.includes('Black & White Printing') || matches.length === 1
+                : !svcs.includes('Color Printing') || matches.length === 1;
+            });
+            return String((dedicated || matches[0]).name || '');
+          }
+        }
+        const fallback =
+          readyRelay.find((p: any) => p?.isDefault) || readyRelay[0] || allRelay[0];
+        return String(fallback?.name || '');
+      };
 
       let existingQueue: any[] = [];
       if (typeof relayDoc?.orderQueueJson === 'string') {
@@ -3197,53 +3303,95 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             const cutoff = Date.now() - 5 * 60_000;
             existingQueue = parsedQ
               .filter((q: any) => q && q.id && Number(q.requestedAt || 0) > cutoff)
-              .slice(-9);
+              .slice(-18);
           }
         } catch {}
       }
 
       // Avoid double-queuing the exact same orderId / deterministic jobId if already present in queue
-      if (existingQueue.some((q: any) => q?.orderId === orderId || q?.id === jobId)) {
-        return { dispatched: true, jobId, printerName: targetPrinter };
+      if (
+        existingQueue.some(
+          (q: any) => q?.orderId === orderId || q?.id === baseJobId || q?.id === `${baseJobId}_g0`
+        )
+      ) {
+        const defaultPrn = pickPrinterForGroup({ color: 'Black & White' });
+        return { dispatched: true, jobId: baseJobId, printerName: defaultPrn };
       }
 
-      const settings = order.settings || order.files?.[0]?.settings || {};
-      const copies = Math.max(
+      const fallbackSettings = order.settings || order.files?.[0]?.settings || {};
+      const hasAnyColor =
+        fallbackSettings.color === 'Color' ||
+        (Array.isArray(order.files) && order.files.some((f: any) => f?.settings?.color === 'Color'));
+      const fallbackCopies = Math.max(
         1,
-        Math.min(50, Math.round(Number(order.stagedCopiesForDriver) || Number(settings.copies) || 1))
+        Math.min(50, Math.round(Number(order.stagedCopiesForDriver) || Number(fallbackSettings.copies) || 1))
       );
-      const jobPayload = {
-        id: jobId,
-        orderId,
-        orderToken: String(order.token || ''),
-        token: '',
-        printerName: targetPrinter,
-        copies,
-        duplex: settings.sides === 'Double',
-        orientation: settings.orientation || 'Portrait',
-        color: settings.color || 'Black & White',
-        fitToPage: settings.fitToPage !== false,
-        pageDocIds,
-        requestedAt: Date.now(),
-      };
 
-      const updatedQueue = [...existingQueue, jobPayload].slice(-10);
+      const effectiveGroups =
+        validGroups.length > 0
+          ? validGroups
+          : [
+              {
+                groupIndex: 0,
+                pageDocIds,
+                color: hasAnyColor ? 'Color' : 'Black & White',
+                duplex: fallbackSettings.sides === 'Double',
+                orientation: fallbackSettings.orientation === 'Landscape' ? 'Landscape' : 'Portrait',
+                paperSize: fallbackSettings.paperSize || 'A4',
+                paperType: fallbackSettings.paperType === 'Glossy' ? 'Glossy' : 'Plain',
+                fitToPage: fallbackSettings.fitToPage !== false,
+                copies: fallbackCopies,
+              },
+            ];
+
+      const nowMs = Date.now();
+      let primaryPrinter = '';
+      const newJobs = effectiveGroups.map((g: any, gi: number) => {
+        const targetPrinter = pickPrinterForGroup(g);
+        if (!primaryPrinter) primaryPrinter = targetPrinter;
+        return {
+          id: effectiveGroups.length === 1 ? baseJobId : `${baseJobId}_g${gi}`,
+          orderId,
+          orderToken: String(order.token || ''),
+          groupIndex: gi,
+          totalGroups: effectiveGroups.length,
+          token: '',
+          printerName: targetPrinter,
+          copies: g.copies,
+          duplex: Boolean(g.duplex),
+          orientation: g.orientation || 'Portrait',
+          color: g.color === 'Color' ? 'Color' : 'Black & White',
+          paperSize: g.paperSize || 'A4',
+          paperType: g.paperType || 'Plain',
+          fitToPage: g.fitToPage !== false,
+          isPartJob: gi > 0,
+          isManualReprint: false,
+          isReprint: gi > 0,
+          pageDocIds: g.pageDocIds,
+          requestedAt: nowMs + gi,
+        };
+      });
+
+      const updatedQueue = [...existingQueue, ...newJobs].slice(-20);
       await updateFirestoreDoc('device_sessions', relayDocId, {
-        orderJobJson: JSON.stringify(jobPayload),
+        orderJobJson: JSON.stringify(newJobs[0]),
         orderQueueJson: JSON.stringify(updatedQueue),
       });
 
       if (!options?.alreadyClaimedLock) {
         await updateFirestoreDoc('orders', orderId, {
           printJobDispatched: true,
-          printJobId: jobId,
+          printJobId: baseJobId,
           printJobQueuedAt: Date.now(),
           updatedAt: Date.now(),
         });
       }
 
-      console.log(`[SERVER AUTO-DISPATCH] Queued paid order ${orderId} (${pageDocIds.length} staged pages, jobId=${jobId}) -> ${targetPrinter || 'Shop Printer'}`);
-      return { dispatched: true, jobId, printerName: targetPrinter };
+      const totalPages = newJobs.reduce((acc: number, j: any) => acc + j.pageDocIds.length, 0);
+      console.log(
+        `[SERVER AUTO-DISPATCH] Queued order ${orderId} (${newJobs.length} group(s), ${totalPages} staged pages, jobId=${baseJobId}) -> ${primaryPrinter || 'Shop Printer'}`
+      );
+      return { dispatched: true, jobId: baseJobId, printerName: primaryPrinter };
     } catch (err: any) {
       console.warn('[SERVER AUTO-DISPATCH] Non-fatal dispatch error:', err?.message || err);
       return { dispatched: false };
