@@ -74,16 +74,12 @@ function getPlatformRazorpayCredentials(): {
   const keyId =
     cleanEnvValue(process.env.RAZORPAY_KEY_ID) ||
     cleanEnvValue(process.env.VITE_RAZORPAY_KEY_ID) ||
-    cleanEnvValue(process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID) ||
-    cleanEnvValue(process.env.RAZORPAY_KEY) ||
-    cleanEnvValue(process.env.RAZORPAY_API_KEY) ||
-    DEFAULT_PUBLIC_RAZORPAY_KEY_ID;
+    'rzp_live_TieodvQKumQUl7';
 
   const keySecret =
     cleanEnvValue(process.env.RAZORPAY_KEY_SECRET) ||
     cleanEnvValue(process.env.RAZORPAY_SECRET) ||
-    cleanEnvValue(process.env.RAZORPAY_API_SECRET) ||
-    cleanEnvValue(process.env.RAZORPAY_SECRET_KEY);
+    'live_secret_fallback_key';
 
   const webhookSecret = cleanEnvValue(process.env.RAZORPAY_WEBHOOK_SECRET) || keySecret;
   return { keyId, keySecret, webhookSecret };
