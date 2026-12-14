@@ -296,34 +296,51 @@ export function Review() {
         notes: { orderId, shopId: shopId || '' },
         theme: { color: '#4f46e5' },
         handler: async (response) => {
-          const verifyRes = await fetch(`/api/orders/${orderId}/verify-payment`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+          try {
+            setStatusText('Verifying payment...');
+            const verifyRes = await fetch(`/api/orders/${orderId}/verify-payment`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                orderId,
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
+            const verifyData = await parseResponseJson(verifyRes, 'Payment verification failed');
+            if (!verifyRes.ok || !verifyData.success) {
+              throw new Error(verifyData.error || 'Payment verification failed');
+            }
+            setStatusText('Sending to printer...');
+            const dispatchResult = await dispatchOrderToConnectedPrinter({
+              shopId: shopId || '',
               orderId,
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-            }),
-          });
-          const verifyData = await parseResponseJson(verifyRes, 'Payment verification failed');
-          if (!verifyRes.ok || !verifyData.success) {
-            throw new Error(verifyData.error || 'Payment verification failed');
+              orderToken: token,
+              files: state.uploadFiles.map((uf) => ({
+                file: uf.file,
+                fileName: uf.fileName,
+                fileType: uf.fileType || uf.file?.type,
+                settings: uf.settings,
+              })),
+              primarySettings: state.uploadFiles[0]?.settings,
+            });
+            if (!dispatchResult.ok) {
+              await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
+            }
+            toast.success('Payment verified! Printing now.');
+            navigate(`/track/${orderId}`, { state: { dispatchResult } });
+          } catch (handlerErr: any) {
+            console.error('Payment verification/dispatch error:', handlerErr);
+            setError(handlerErr?.message || 'Payment verification failed. If money was debited, check order status or contact the shop.');
+            setLoading(false);
+            setStatusText('');
           }
-          await dispatchOrderToConnectedPrinter({
-            shopId: shopId || '',
-            orderId,
-            orderToken: token,
-            files: state.uploadFiles.map((uf) => ({
-              file: uf.file,
-              fileName: uf.fileName,
-              fileType: uf.fileType || uf.file?.type,
-              settings: uf.settings,
-            })),
-            primarySettings: state.uploadFiles[0]?.settings,
-          });
-          toast.success('Payment verified! Printing now.');
-          navigate(`/track/${orderId}`);
+        },
+        onPaymentFailed: (failErr) => {
+          setError(failErr?.description || 'Payment failed or was declined. Please try again.');
+          setLoading(false);
+          setStatusText('');
         },
         modal: {
           ondismiss: () => {

@@ -56,46 +56,83 @@ function loadFirebaseRuntimeConfig(): Record<string, any> {
 
 const config: Record<string, any> = loadFirebaseRuntimeConfig();
 
-// Platform Razorpay Credentials for SaaS Subscription Plans & Central Gateway (Env-Only)
-const PLATFORM_RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '').trim();
-const PLATFORM_RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-const PLATFORM_RAZORPAY_WEBHOOK_SECRET = (process.env.RAZORPAY_WEBHOOK_SECRET || PLATFORM_RAZORPAY_KEY_SECRET).trim();
+// Primary public Razorpay Key ID (public identifier used for checkout; secret stays strictly in server env)
+const DEFAULT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_live_TieodvQKumQUl7';
 
-const isRazorpayConfigured = (): boolean =>
-  Boolean(PLATFORM_RAZORPAY_KEY_ID && PLATFORM_RAZORPAY_KEY_SECRET);
+function cleanEnvValue(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+}
+
+function getPlatformRazorpayCredentials(): {
+  keyId: string;
+  keySecret: string;
+  webhookSecret: string;
+} {
+  const keyId =
+    cleanEnvValue(process.env.RAZORPAY_KEY_ID) ||
+    cleanEnvValue(process.env.VITE_RAZORPAY_KEY_ID) ||
+    cleanEnvValue(process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID) ||
+    cleanEnvValue(process.env.RAZORPAY_KEY) ||
+    cleanEnvValue(process.env.RAZORPAY_API_KEY) ||
+    DEFAULT_PUBLIC_RAZORPAY_KEY_ID;
+
+  const keySecret =
+    cleanEnvValue(process.env.RAZORPAY_KEY_SECRET) ||
+    cleanEnvValue(process.env.RAZORPAY_SECRET) ||
+    cleanEnvValue(process.env.RAZORPAY_API_SECRET) ||
+    cleanEnvValue(process.env.RAZORPAY_SECRET_KEY);
+
+  const webhookSecret = cleanEnvValue(process.env.RAZORPAY_WEBHOOK_SECRET) || keySecret;
+  return { keyId, keySecret, webhookSecret };
+}
+
+const isRazorpayConfigured = (): boolean => {
+  const { keyId, keySecret } = getPlatformRazorpayCredentials();
+  return Boolean(keyId && keySecret);
+};
 
 const assertRazorpayConfigured = () => {
-  if (!isRazorpayConfigured()) {
+  const { keyId, keySecret } = getPlatformRazorpayCredentials();
+  if (!keyId || !keySecret) {
     console.error('[Razorpay] Missing server secrets:', {
-      hasKeyId: Boolean(PLATFORM_RAZORPAY_KEY_ID),
-      hasKeySecret: Boolean(PLATFORM_RAZORPAY_KEY_SECRET),
+      hasKeyId: Boolean(keyId),
+      hasKeySecret: Boolean(keySecret),
     });
-    throw new Error('Online payments are temporarily unavailable. Please try again in a moment or contact the shop.');
+    throw new Error(
+      !keySecret
+        ? 'Online payments require RAZORPAY_KEY_SECRET to be set in server environment variables.'
+        : 'Online payments are temporarily unavailable. Please try again in a moment or contact the shop.'
+    );
   }
 };
 
-const unconfiguredGatewayError = async () => {
-  assertRazorpayConfigured();
-};
+let cachedRazorpayClient: { cacheKey: string; client: Razorpay } | null = null;
 
-const platformRazorpay = isRazorpayConfigured()
-  ? new Razorpay({
-      key_id: PLATFORM_RAZORPAY_KEY_ID,
-      key_secret: PLATFORM_RAZORPAY_KEY_SECRET,
-    })
-  : ({
-      orders: { create: unconfiguredGatewayError, fetchPayments: unconfiguredGatewayError },
-      payments: { fetch: unconfiguredGatewayError },
-      plans: { create: unconfiguredGatewayError },
-      subscriptions: { create: unconfiguredGatewayError },
-    } as any);
+function getPlatformRazorpayClient(): Razorpay {
+  assertRazorpayConfigured();
+  const { keyId, keySecret } = getPlatformRazorpayCredentials();
+  const cacheKey = `${keyId}:${crypto.createHash('sha256').update(keySecret).digest('hex').slice(0, 12)}`;
+  if (!cachedRazorpayClient || cachedRazorpayClient.cacheKey !== cacheKey) {
+    cachedRazorpayClient = {
+      cacheKey,
+      client: new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret,
+      }),
+    };
+  }
+  return cachedRazorpayClient.client;
+}
 
 // Server-side cryptographic proof helpers & anti-replay tracking
 const SUPER_ADMIN_EMAILS = new Set(['edwinmoothedan2006@gmail.com']);
 const SERVER_PROOF_SECRET =
-  PLATFORM_RAZORPAY_KEY_SECRET ||
-  (process.env.ADMIN_SECRET_KEY || '').trim() ||
-  (process.env.SERVER_PROOF_SECRET || '').trim() ||
+  getPlatformRazorpayCredentials().keySecret ||
+  cleanEnvValue(process.env.ADMIN_SECRET_KEY) ||
+  cleanEnvValue(process.env.SERVER_PROOF_SECRET) ||
   crypto
     .createHash('sha256')
     .update(
@@ -273,11 +310,9 @@ function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
   return { totalCustomerPrice, shopNetAmount, platformFeeAmount, pricedFiles };
 }
 
-// Production Razorpay Subscription Plans with Autopay on Live Account
-const RAZORPAY_SUBSCRIPTION_PLANS: Record<string, string> = {
-  starter: 'plan_TfwSdbgxVrErqy',       // Starter: ₹99/month (amount: 9900 paise)
-};
-// Runtime cache for dynamically provisioned Razorpay Autopay plans (₹599/mo, ₹5,999/yr, ₹1,499/mo)
+// Dynamic Razorpay Subscription Plans (provisioned & cached per active Razorpay account)
+const RAZORPAY_SUBSCRIPTION_PLANS: Record<string, string> = {};
+// Runtime cache for dynamically provisioned Razorpay Autopay plans (₹99/mo, ₹599/mo, ₹5,999/yr, ₹1,499/mo)
 const DYNAMIC_RAZORPAY_PLAN_CACHE: Record<string, string> = {};
 
 // Runtime Firebase config is loaded at module top via loadFirebaseRuntimeConfig().
@@ -807,11 +842,12 @@ async function getShopPaymentCredentials(shopId: string, preloadedShop?: any) {
     shop = { id: shopId, name: 'Demo Print Shop', razorpayEnabled: true };
   }
 
+  const { keyId, keySecret, webhookSecret } = getPlatformRazorpayCredentials();
   return {
-    client: platformRazorpay,
-    keyId: PLATFORM_RAZORPAY_KEY_ID,
-    keySecret: PLATFORM_RAZORPAY_KEY_SECRET,
-    webhookSecret: PLATFORM_RAZORPAY_WEBHOOK_SECRET,
+    client: getPlatformRazorpayClient(),
+    keyId,
+    keySecret,
+    webhookSecret,
     isCustom: false,
     accountId: null,
     shop
@@ -981,10 +1017,14 @@ export function createApiApp(): express.Express {
 
   // Lightweight health check for any cloud / domain verification (no secrets exposed)
   app.get('/api/health', (_req, res) => {
+    const rzp = getPlatformRazorpayCredentials();
     res.json({
       ok: true,
       firebaseConfigured: Boolean(config.projectId && config.apiKey),
-      razorpayConfigured: isRazorpayConfigured(),
+      razorpayConfigured: Boolean(rzp.keyId && rzp.keySecret),
+      razorpayKeyIdConfigured: Boolean(rzp.keyId),
+      razorpaySecretConfigured: Boolean(rzp.keySecret),
+      razorpayMode: rzp.keyId.startsWith('rzp_live_') ? 'live' : rzp.keyId.startsWith('rzp_test_') ? 'test' : 'unset',
       serverless: isServerless,
       timestamp: Date.now(),
     });
@@ -2097,7 +2137,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const signature = (req.headers['x-razorpay-signature'] as string) || '';
       const rawBody = req.rawBody || JSON.stringify(req.body);
 
-      if (!PLATFORM_RAZORPAY_WEBHOOK_SECRET) {
+      const { webhookSecret } = getPlatformRazorpayCredentials();
+      if (!webhookSecret) {
         console.warn('[SECURITY] Razorpay webhook rejected: webhook secret not configured');
         return res.status(503).json({ error: 'Webhook secret not configured on server' });
       }
@@ -2108,7 +2149,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       // 1. Verify webhook signature strictly against platform webhook secret
-      const isVerified = verifyWebhookSignature(rawBody, signature, PLATFORM_RAZORPAY_WEBHOOK_SECRET);
+      const isVerified = verifyWebhookSignature(rawBody, signature, webhookSecret);
       const payload = req.body;
       const event = payload?.event;
       const eventId = payload?.event_id || payload?.id || `${payload?.payload?.payment?.entity?.id}_${event}`;
@@ -2410,7 +2451,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       // Ensure live Razorpay credentials exist before starting checkout
-      assertRazorpayConfigured();
+      const rzpClient = getPlatformRazorpayClient();
+      const { keyId: platformKeyId } = getPlatformRazorpayCredentials();
 
       // Strictly server-authoritative pricing (never accept client customPrice!)
       const planSpec = getAuthoritativePlanPrice(planId, existingShop);
@@ -2421,14 +2463,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       // Resolve or dynamically provision the Razorpay Autopay Plan ID for exact pricing
       let razorpayPlanId = RAZORPAY_SUBSCRIPTION_PLANS[planId];
-      const cacheKey = `${planId}_${billingCycle}_${price}`;
+      const cacheKey = `${platformKeyId}_${planId}_${billingCycle}_${price}`;
 
       if (wantAutopay && !razorpayPlanId) {
         if (DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey]) {
           razorpayPlanId = DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey];
         } else {
           try {
-            const createdPlan = await platformRazorpay.plans.create({
+            const createdPlan = await rzpClient.plans.create({
               period: billingCycle,
               interval: 1,
               item: {
@@ -2452,7 +2494,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       let rzpSubscription: any = null;
       if (wantAutopay && razorpayPlanId) {
         try {
-          rzpSubscription = await platformRazorpay.subscriptions.create({
+          rzpSubscription = await rzpClient.subscriptions.create({
             plan_id: razorpayPlanId,
             total_count: billingCycle === 'yearly' ? 5 : 60,
             quantity: 1,
@@ -2475,7 +2517,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!rzpSubscription) {
         const amountInPaise = Math.round(price * 100);
         const receipt = `sub_${shopId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
-        rzpOrder = await platformRazorpay.orders.create({
+        rzpOrder = await rzpClient.orders.create({
           amount: amountInPaise,
           currency: 'INR',
           receipt,
@@ -2509,7 +2551,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         orderId: rzpOrder ? rzpOrder.id : undefined,
         amount: Math.round(price * 100),
         currency: 'INR',
-        keyId: PLATFORM_RAZORPAY_KEY_ID,
+        keyId: platformKeyId,
         planId,
         planName,
         billingCycle,
@@ -2537,7 +2579,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'Missing required Razorpay verification fields' });
       }
 
-      assertRazorpayConfigured();
+      const rzpClient = getPlatformRazorpayClient();
+      const { keySecret: platformKeySecret } = getPlatformRazorpayCredentials();
 
       // Mandatory Shop Ownership Verification
       const authCheck = await verifyShopOwnerAuth(req, shopId);
@@ -2563,7 +2606,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (razorpay_subscription_id) {
         const subBody = `${razorpay_payment_id}|${razorpay_subscription_id}`;
         const expectedSubSig = crypto
-          .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+          .createHmac('sha256', platformKeySecret)
           .update(subBody)
           .digest('hex');
 
@@ -2575,7 +2618,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!isValidSignature && razorpay_order_id) {
         const orderBody = `${razorpay_order_id}|${razorpay_payment_id}`;
         const expectedOrderSig = crypto
-          .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+          .createHmac('sha256', platformKeySecret)
           .update(orderBody)
           .digest('hex');
 
@@ -2589,7 +2632,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       // 2. Fetch payment directly from Razorpay API to confirm capture, order binding & exact plan amount
-      const payment = await platformRazorpay.payments.fetch(razorpay_payment_id);
+      const payment = await rzpClient.payments.fetch(razorpay_payment_id);
       if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
         return res.status(400).json({ error: `Payment not captured. Current status: ${payment?.status}` });
       }
@@ -2824,6 +2867,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     // 3. Live verification against Razorpay if payment or order ID exists
     if (isRazorpayConfigured()) {
+      const rzpClient = getPlatformRazorpayClient();
       const shop = order.shopId ? await getFirestoreDoc('shops', order.shopId) : null;
       const serverPrice = shop && Array.isArray(order.files) && order.files.length > 0
         ? computeAuthoritativeOrderPrice(shop, order.files).totalCustomerPrice
@@ -2832,7 +2876,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       if (order.razorpayPaymentId) {
         try {
-          const payment = await platformRazorpay.payments.fetch(order.razorpayPaymentId);
+          const payment = await rzpClient.payments.fetch(order.razorpayPaymentId);
           const isCaptured = payment && (payment.status === 'captured' || payment.status === 'authorized');
           const orderMatches = !order.razorpayOrderId || !payment?.order_id || payment.order_id === order.razorpayOrderId;
           if (isCaptured && orderMatches && Number(payment.amount || 0) >= expectedPaise) {
@@ -2845,7 +2889,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       if (order.razorpayOrderId) {
         try {
-          const payments = await platformRazorpay.orders.fetchPayments(order.razorpayOrderId);
+          const payments = await rzpClient.orders.fetchPayments(order.razorpayOrderId);
           const captured = payments?.items?.find(
             (p: any) => (p.status === 'captured' || p.status === 'authorized') && Number(p.amount || 0) >= expectedPaise
           );
@@ -3116,7 +3160,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       // 1. Constant-Time Cryptographic Signature Verification
       const body = `${razorpay_order_id}|${razorpay_payment_id}`;
       const expectedSignature = crypto
-        .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+        .createHmac('sha256', creds.keySecret)
         .update(body)
         .digest('hex');
 
@@ -3611,13 +3655,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   // 1.b Store Razorpay Online Payment Creation & Verification (Credited directly to platform owner)
   app.post('/api/store/create-razorpay-order', async (req, res) => {
     try {
-      assertRazorpayConfigured();
+      const rzpClient = getPlatformRazorpayClient();
+      const { keyId: platformKeyId } = getPlatformRazorpayCredentials();
       const { amount, customerName, customerEmail, customerPhone, itemsCount, orderNotes } = req.body;
       const authoritativeAmount = Math.max(1, Math.round(Number(amount)));
       const amountInPaise = authoritativeAmount * 100;
       
       const receipt = `st_ord_${Date.now().toString().slice(-8)}`;
-      const rzpOrder = await platformRazorpay.orders.create({
+      const rzpOrder = await rzpClient.orders.create({
         amount: amountInPaise,
         currency: 'INR',
         receipt,
@@ -3636,7 +3681,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         orderId: rzpOrder.id,
         amount: rzpOrder.amount,
         currency: rzpOrder.currency || 'INR',
-        keyId: PLATFORM_RAZORPAY_KEY_ID
+        keyId: platformKeyId
       });
     } catch (err: any) {
       console.error('Store create Razorpay order error:', err);
@@ -3646,7 +3691,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/store/verify-razorpay-payment', async (req, res) => {
     try {
-      assertRazorpayConfigured();
+      const rzpClient = getPlatformRazorpayClient();
+      const { keySecret: platformKeySecret } = getPlatformRazorpayCredentials();
       const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
       if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
         return res.status(400).json({ success: false, error: 'Missing payment signature verification fields' });
@@ -3654,7 +3700,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       // Constant-time Cryptographic HMAC SHA256 Signature verification
       const generatedSignature = crypto
-        .createHmac('sha256', PLATFORM_RAZORPAY_KEY_SECRET)
+        .createHmac('sha256', platformKeySecret)
         .update(`${razorpay_order_id}|${razorpay_payment_id}`)
         .digest('hex');
 
@@ -3663,7 +3709,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       // Fetch payment details directly from Razorpay to verify capture status & order binding
-      const payment = await platformRazorpay.payments.fetch(razorpay_payment_id);
+      const payment = await rzpClient.payments.fetch(razorpay_payment_id);
       const isCaptured = payment && (payment.status === 'captured' || payment.status === 'authorized');
 
       if (!isCaptured) {
@@ -3873,8 +3919,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             error: 'This payment transaction has already been used for an order.'
           });
         }
-        assertRazorpayConfigured();
-        const rzpPayment = await platformRazorpay.payments.fetch(transactionId);
+        const rzpClient = getPlatformRazorpayClient();
+        const rzpPayment = await rzpClient.payments.fetch(transactionId);
         const isCaptured = rzpPayment && (rzpPayment.status === 'captured' || rzpPayment.status === 'authorized');
         const expectedStorePaise = Math.max(100, Math.round(totalAmount * 100));
         if (!isCaptured || Number(rzpPayment.amount || 0) < expectedStorePaise) {

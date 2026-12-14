@@ -35,6 +35,7 @@ export function loadRazorpayScript(): Promise<boolean> {
     };
     script.onerror = () => {
       console.error('Failed to load Razorpay SDK checkout.js');
+      razorpayScriptPromise = null;
       resolve(false);
     };
     document.body.appendChild(script);
@@ -75,6 +76,7 @@ export interface RazorpayCheckoutOptions {
     razorpay_signature: string;
   }) => void | Promise<void>;
   onDismiss?: () => void;
+  onPaymentFailed?: (error: { code?: string; description?: string; reason?: string }) => void;
   modal?: {
     ondismiss?: () => void;
     escape?: boolean;
@@ -89,18 +91,22 @@ export async function openRazorpayModal(options: RazorpayCheckoutOptions): Promi
       return { success: false, error: 'Razorpay SDK could not be loaded. Please check your internet connection.' };
     }
 
+    const { onPaymentFailed, onSuccess, onDismiss, ...restOptions } = options;
     const config = {
-      ...options,
-      handler: options.handler || options.onSuccess,
+      ...restOptions,
+      handler: options.handler || onSuccess,
       modal: {
         ...options.modal,
-        ondismiss: options.modal?.ondismiss || options.onDismiss,
+        ondismiss: options.modal?.ondismiss || onDismiss,
       },
     };
     const rzp = new window.Razorpay(config);
     
     rzp.on('payment.failed', function (response: any) {
-      console.warn('Razorpay payment failed:', response.error);
+      console.warn('Razorpay payment failed:', response?.error);
+      if (typeof onPaymentFailed === 'function') {
+        onPaymentFailed(response?.error || {});
+      }
     });
 
     rzp.open();
