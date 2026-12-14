@@ -4,13 +4,15 @@ import toast from 'react-hot-toast';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { PrintOrder } from '../types';
-import { Loader2, CheckCircle2, Clock, Printer, Plus } from 'lucide-react';
+import { Loader2, CheckCircle2, Clock, Printer, Plus, RefreshCw } from 'lucide-react';
+import { clearPendingPayment, syncAndRecoverOrderPayment } from '../utils/pendingPayment';
 
 export function Track() {
   const { orderId } = useParams();
   const location = useLocation();
   const [order, setOrder] = useState<PrintOrder | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [syncingPayment, setSyncingPayment] = useState<boolean>(false);
   const prevStatus = useRef<string | null>(null);
 
   const dispatchResult = (location.state as any)?.dispatchResult;
@@ -24,6 +26,9 @@ export function Track() {
         if (docSnap.exists()) {
           const data = docSnap.data() as PrintOrder;
           setOrder({ id: docSnap.id, ...data });
+          if (data.paymentStatus === 'PAID') {
+            clearPendingPayment(docSnap.id);
+          }
           if (prevStatus.current && prevStatus.current !== data.status) {
             toast.success(`Order status: ${data.status}`);
           }
@@ -39,6 +44,32 @@ export function Track() {
     );
     return () => unsubscribe();
   }, [orderId]);
+
+  // If the customer landed on Track while order is still PAYMENT_PENDING, automatically sync with Razorpay
+  useEffect(() => {
+    if (!orderId || !order) return;
+    if (order.paymentStatus === 'PAID' || (order as any).testModeNoPayment) return;
+
+    let cancelled = false;
+    const poll = async () => {
+      setSyncingPayment(true);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (cancelled) return;
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 3000));
+        const res = await syncAndRecoverOrderPayment(orderId, order.shopId);
+        if (!cancelled && res.paid) {
+          toast.success('Payment verified! Printing now.');
+          setSyncingPayment(false);
+          return;
+        }
+      }
+      if (!cancelled) setSyncingPayment(false);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+    };
+  }, [orderId, order?.paymentStatus, order?.shopId]);
 
   if (error) {
     return (
@@ -63,6 +94,8 @@ export function Track() {
       </div>
     );
   }
+
+  const isPaymentPending = order.paymentStatus !== 'PAID' && !(order as any).testModeNoPayment;
 
   const steps = [
     { label: 'Order Placed', match: ['Uploaded', 'Payment Complete', 'Waiting'] },
@@ -92,6 +125,38 @@ export function Track() {
           <p className="text-xs text-slate-600 pt-1">{dispatchResult.message}</p>
         ) : null}
       </div>
+
+      {isPaymentPending && (
+        <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center justify-between gap-3">
+          <div className="text-xs text-indigo-900">
+            <p className="font-semibold">
+              {syncingPayment ? 'Confirming UPI payment...' : 'Waiting for UPI confirmation'}
+            </p>
+            <p className="text-indigo-700 mt-0.5">
+              Printing starts automatically once UPI confirms.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncingPayment}
+            onClick={async () => {
+              if (!orderId) return;
+              setSyncingPayment(true);
+              const res = await syncAndRecoverOrderPayment(orderId, order.shopId);
+              setSyncingPayment(false);
+              if (res.paid) {
+                toast.success('Payment verified! Printing now.');
+              } else {
+                toast('Still waiting for UPI confirmation. Try again in a few seconds.');
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingPayment ? 'animate-spin' : ''}`} />
+            <span>{syncingPayment ? 'Checking' : 'Verify'}</span>
+          </button>
+        </div>
+      )}
 
       <div className="space-y-4 pt-2">
         {steps.map((step, i) => {

@@ -20,11 +20,19 @@ import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
   dispatchOrderToConnectedPrinter,
+  stageOrderPrintPages,
   getTestDemoRemainingMs,
   formatDemoCountdown,
   evaluateRelayPrinterReadiness,
   PrinterReadinessState,
 } from '../utils/printDispatch';
+import {
+  savePendingPayment,
+  getPendingPayment,
+  clearPendingPayment,
+  syncAndRecoverOrderPayment,
+  PendingPaymentRecord,
+} from '../utils/pendingPayment';
 import {
   FilePreviewModal,
   FilePreviewSource,
@@ -103,6 +111,13 @@ export function Review() {
     token: string;
     price: number;
   } | null>(null);
+  const activePaymentOrderRef = useRef<{ orderId: string; token: string } | null>(null);
+  const paymentHandledRef = useRef<boolean>(false);
+
+  const [pendingRecovery, setPendingRecovery] = useState<PendingPaymentRecord | null>(() =>
+    getPendingPayment(shopId)
+  );
+  const [checkingRecovery, setCheckingRecovery] = useState<boolean>(false);
 
   // Preload Razorpay Checkout script immediately & ensure page scroll is always unlocked
   useEffect(() => {
@@ -118,6 +133,67 @@ export function Review() {
       unlockPageScroll(true);
     }
   }, [loading]);
+
+  // Auto-recover payment when returning from a mobile UPI app (GPay / PhonePe / Paytm)
+  useEffect(() => {
+    let cancelled = false;
+
+    const checkActiveOrPending = async (targetOrderId: string) => {
+      if (cancelled || paymentHandledRef.current) return false;
+      const sync = await syncAndRecoverOrderPayment(targetOrderId, shopId);
+      if (!cancelled && sync.paid && !paymentHandledRef.current) {
+        paymentHandledRef.current = true;
+        activePaymentOrderRef.current = null;
+        createdOrderRef.current = null;
+        setPendingRecovery(null);
+        unlockPageScroll(true);
+        toast.success('Payment confirmed! Printing now.');
+        navigate(`/track/${targetOrderId}`, {
+          replace: true,
+          state: { dispatchResult: sync.dispatchResult },
+        });
+        return true;
+      }
+      return false;
+    };
+
+    // Case 1: Page reloaded after UPI app switch and React Router state was lost
+    const hasFiles = Boolean(state && state.uploadFiles && state.uploadFiles.length > 0);
+    if (!hasFiles && pendingRecovery?.orderId) {
+      setCheckingRecovery(true);
+      const runRetries = async () => {
+        const delays = [0, 2000, 3000];
+        for (const ms of delays) {
+          if (cancelled || paymentHandledRef.current) return;
+          if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+          const recovered = await checkActiveOrPending(pendingRecovery.orderId);
+          if (recovered) return;
+        }
+        if (!cancelled) setCheckingRecovery(false);
+      };
+      void runRetries();
+    }
+
+    // Case 2: User returned from UPI app while Review page stayed open
+    const handleReturnFromUpiApp = () => {
+      if (document.visibilityState === 'hidden') return;
+      const targetId = activePaymentOrderRef.current?.orderId || pendingRecovery?.orderId;
+      if (!targetId || paymentHandledRef.current) return;
+      window.setTimeout(() => {
+        void checkActiveOrPending(targetId);
+      }, 1200);
+    };
+
+    document.addEventListener('visibilitychange', handleReturnFromUpiApp);
+    window.addEventListener('focus', handleReturnFromUpiApp);
+    window.addEventListener('pageshow', handleReturnFromUpiApp);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleReturnFromUpiApp);
+      window.removeEventListener('focus', handleReturnFromUpiApp);
+      window.removeEventListener('pageshow', handleReturnFromUpiApp);
+    };
+  }, [shopId, pendingRecovery?.orderId, state, navigate]);
 
   useEffect(() => {
     if (!shopId || shopId === 'demo-local-shop') return;
@@ -177,6 +253,68 @@ export function Review() {
       : evaluateRelayPrinterReadiness(relayData, nowTick);
 
   if (!state || !state.uploadFiles || state.uploadFiles.length === 0) {
+    const handleManualVerifyRecovery = async () => {
+      if (!pendingRecovery?.orderId) return;
+      setCheckingRecovery(true);
+      const sync = await syncAndRecoverOrderPayment(pendingRecovery.orderId, shopId);
+      if (sync.paid) {
+        paymentHandledRef.current = true;
+        setPendingRecovery(null);
+        unlockPageScroll(true);
+        toast.success('Payment confirmed! Printing now.');
+        navigate(`/track/${pendingRecovery.orderId}`, {
+          replace: true,
+          state: { dispatchResult: sync.dispatchResult },
+        });
+        return;
+      }
+      setCheckingRecovery(false);
+      toast('Payment not confirmed by UPI yet. If money was debited, wait a few seconds and tap again.');
+    };
+
+    if (pendingRecovery) {
+      return (
+        <div className="max-w-md mx-auto mt-12 p-8 bg-white rounded-2xl border border-indigo-200 text-center space-y-4">
+          {checkingRecovery ? (
+            <>
+              <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mx-auto" />
+              <h2 className="text-base font-bold text-slate-900">Verifying your UPI payment...</h2>
+              <p className="text-xs text-slate-500">
+                Checking order <span className="font-mono font-semibold">#{pendingRecovery.token}</span> (₹{pendingRecovery.price.toFixed(2)}). Your print will start automatically as soon as UPI confirms.
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-base font-bold text-slate-900">Did you just complete UPI payment?</h2>
+              <p className="text-xs text-slate-500">
+                Order <span className="font-mono font-semibold">#{pendingRecovery.token}</span> · ₹{pendingRecovery.price.toFixed(2)}
+              </p>
+              <div className="flex flex-col gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleManualVerifyRecovery}
+                  className="w-full px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer"
+                >
+                  Verify Payment &amp; Print Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearPendingPayment(pendingRecovery.orderId);
+                    setPendingRecovery(null);
+                    navigate(shopId ? `/shop/${shopId}/upload` : '/');
+                  }}
+                  className="w-full px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-sm font-semibold transition cursor-pointer"
+                >
+                  Start New Upload
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="max-w-md mx-auto mt-12 p-8 bg-white rounded-2xl border border-slate-200 text-center space-y-4">
         <p className="text-sm font-semibold text-slate-700">No files selected yet.</p>
@@ -198,8 +336,26 @@ export function Review() {
 
     const orderRef = doc(collection(db, 'orders'));
 
+    // Pre-stage crisp printable pages in Firestore IN PARALLEL with uploads BEFORE payment.
+    // Ensures printing succeeds even if the customer's mobile browser reloads/closes after UPI payment
+    // and guarantees reliability on serverless hosting where /tmp uploads are ephemeral.
+    const stagePromise =
+      !requestDemoMode && shopId && shopId !== 'demo-local-shop'
+        ? stageOrderPrintPages({
+            shopId,
+            orderId: orderRef.id,
+            files: state.uploadFiles.map((uf) => ({
+              file: uf.file,
+              fileName: uf.fileName,
+              fileType: uf.fileType || uf.file?.type,
+              settings: uf.settings,
+            })),
+            primarySettings: state.uploadFiles[0]?.settings,
+          })
+        : Promise.resolve({ stagedPageDocIds: [] as string[], stagedCopiesForDriver: 1 });
+
     // Upload files and generate lightweight preview thumbnails IN PARALLEL for fast checkout
-    const uploadedFiles = await Promise.all(
+    const uploadedFilesPromise = Promise.all(
       state.uploadFiles.map(async (uf, idx) => {
         const inferredType =
           uf.fileType ||
@@ -219,7 +375,11 @@ export function Review() {
                   formData.append('orderId', orderRef.id);
                   formData.append('shopId', shopId || '');
                   formData.append('purpose', 'print_order');
-                  const apiRes = await fetch('/api/upload', { method: 'POST', body: formData });
+                  const apiRes = await fetch('/api/upload', {
+                    method: 'POST',
+                    body: formData,
+                    signal: AbortSignal.timeout(5000),
+                  });
                   const apiData = await parseResponseJson(apiRes, `Upload failed for ${uf.fileName}`);
                   return {
                     url: apiData.url || `/uploads/${uf.file.name}`,
@@ -253,6 +413,8 @@ export function Review() {
       })
     );
 
+    const [uploadedFiles, stagedResult] = await Promise.all([uploadedFilesPromise, stagePromise]);
+
     const payload = sanitizeForFirestore({
       id: orderRef.id,
       customerId,
@@ -263,6 +425,8 @@ export function Review() {
       settings: state.uploadFiles[0]?.settings
         ? sanitizeForFirestore(state.uploadFiles[0].settings)
         : {},
+      stagedPageDocIds: stagedResult.stagedPageDocIds,
+      stagedCopiesForDriver: stagedResult.stagedCopiesForDriver,
     });
 
     const createRes = await fetch('/api/orders/create', {
@@ -407,6 +571,17 @@ export function Review() {
         paymentData = data;
       }
 
+      // Persist pending payment BEFORE opening Razorpay so mobile UPI app switch / tab reload / Back press never loses the order
+      paymentHandledRef.current = false;
+      activePaymentOrderRef.current = { orderId, token };
+      savePendingPayment({
+        orderId,
+        razorpayOrderId: paymentData.orderId,
+        shopId: shopId || '',
+        token,
+        price: Number(createdOrderRef.current?.price ?? state.price),
+      });
+
       const checkoutResult = await openRazorpayModal({
         key: paymentData.keyId,
         amount: paymentData.amount,
@@ -414,9 +589,13 @@ export function Review() {
         name: paymentData.shopName || shop?.name || 'EaziPrints',
         description: `Print Order (₹${state.price.toFixed(2)})`,
         order_id: paymentData.orderId,
+        upiOnly: true,
         notes: { orderId, shopId: shopId || '' },
         theme: { color: '#4f46e5' },
         handler: async (response) => {
+          if (paymentHandledRef.current) return;
+          paymentHandledRef.current = true;
+          activePaymentOrderRef.current = null;
           try {
             setStatusText('Verifying payment...');
             const verifyRes = await fetch(`/api/orders/${orderId}/verify-payment`, {
@@ -434,51 +613,100 @@ export function Review() {
               throw new Error(verifyData.error || 'Payment verification failed');
             }
             createdOrderRef.current = null;
-            setStatusText('Sending to printer...');
-            const dispatchResult = await dispatchOrderToConnectedPrinter({
-              shopId: shopId || '',
-              orderId,
-              orderToken: token,
-              files: state.uploadFiles.map((uf) => ({
-                file: uf.file,
-                fileName: uf.fileName,
-                fileType: uf.fileType || uf.file?.type,
-                settings: uf.settings,
-              })),
-              primarySettings: state.uploadFiles[0]?.settings,
-            });
-            if (!dispatchResult.ok) {
-              await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
+            clearPendingPayment(orderId);
+
+            let dispatchResult: any;
+            if (verifyData.serverDispatched) {
+              dispatchResult = {
+                ok: true,
+                channel: 'cloud',
+                printerName: verifyData.printerName || 'Shop Printer',
+                pageCount: state.uploadFiles.length,
+                agentOnline: true,
+                message: `Sent to ${verifyData.printerName || 'Shop Printer'}`,
+              };
+            } else {
+              setStatusText('Sending to printer...');
+              dispatchResult = await dispatchOrderToConnectedPrinter({
+                shopId: shopId || '',
+                orderId,
+                orderToken: token,
+                files: state.uploadFiles.map((uf) => ({
+                  file: uf.file,
+                  fileName: uf.fileName,
+                  fileType: uf.fileType || uf.file?.type,
+                  settings: uf.settings,
+                })),
+                primarySettings: state.uploadFiles[0]?.settings,
+              });
+              if (!dispatchResult.ok) {
+                await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
+              }
             }
             unlockPageScroll(true);
             toast.success('Payment verified! Printing now.');
             navigate(`/track/${orderId}`, { state: { dispatchResult } });
           } catch (handlerErr: any) {
             console.error('Payment verification/dispatch error:', handlerErr);
+            // Double-check directly against Razorpay via server sync before showing an error
+            const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
+            if (recovered.paid) {
+              createdOrderRef.current = null;
+              unlockPageScroll(true);
+              toast.success('Payment verified! Printing now.');
+              navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
+              return;
+            }
+            paymentHandledRef.current = false;
             unlockPageScroll(true);
             setError(handlerErr?.message || 'Payment verification failed. If money was debited, check order status or contact the shop.');
             setLoading(false);
             setStatusText('');
           }
         },
-        onPaymentFailed: (failErr) => {
+        onPaymentFailed: async (failErr) => {
           unlockPageScroll(true);
-          setError(failErr?.description || 'Payment failed or was declined. Please try again.');
+          // Some UPI apps settle right as modal reports error — check server once before failing
+          const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
+          if (recovered.paid && !paymentHandledRef.current) {
+            paymentHandledRef.current = true;
+            activePaymentOrderRef.current = null;
+            createdOrderRef.current = null;
+            toast.success('Payment confirmed! Printing now.');
+            navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
+            return;
+          }
+          setError(failErr?.description || 'UPI payment failed or was declined. Please try again.');
           setLoading(false);
           setStatusText('');
         },
         modal: {
-          ondismiss: () => {
+          ondismiss: async () => {
             unlockPageScroll(true);
+            // If user closed modal right after paying in UPI app, still detect & print!
+            if (!paymentHandledRef.current) {
+              setStatusText('Checking payment...');
+              const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
+              if (recovered.paid && !paymentHandledRef.current) {
+                paymentHandledRef.current = true;
+                activePaymentOrderRef.current = null;
+                createdOrderRef.current = null;
+                toast.success('Payment confirmed! Printing now.');
+                navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
+                return;
+              }
+            }
             setLoading(false);
             setStatusText('');
           },
         },
       });
       if (!checkoutResult.success) {
+        activePaymentOrderRef.current = null;
         throw new Error(checkoutResult.error || 'Could not open checkout');
       }
     } catch (e: any) {
+      activePaymentOrderRef.current = null;
       unlockPageScroll(true);
       setError(e?.message || 'Payment failed');
       setLoading(false);
@@ -677,7 +905,7 @@ export function Review() {
                 ) : (
                   <>
                     <CreditCard className="w-4 h-4" />
-                    <span>Pay ₹{state.price.toFixed(2)} &amp; Print</span>
+                    <span>Pay ₹{state.price.toFixed(2)} via UPI &amp; Print</span>
                   </>
                 )}
               </button>

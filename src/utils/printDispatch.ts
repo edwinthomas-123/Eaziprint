@@ -667,13 +667,175 @@ export async function dispatchOrderToConnectedPrinter(params: {
 }
 
 /**
- * Helper for ShopDashboard to print an existing Firestore PrintOrder directly.
+ * Pre-renders an order's files into crisp printable page images and stages them
+ * as `pjob_stg_<orderId>_<idx>` docs in Firestore BEFORE opening Razorpay Checkout.
+ * Does NOT touch `orderJobJson` / `orderQueueJson`, so the printer CANNOT print until
+ * payment is cryptographically verified. Guarantees printing succeeds even if the
+ * customer's mobile browser reloads/closes during UPI app switching or on Vercel serverless.
+ */
+export async function stageOrderPrintPages(params: {
+  shopId: string;
+  orderId: string;
+  files: PrintableFileInput[];
+  primarySettings?: PrintSettings;
+}): Promise<{ stagedPageDocIds: string[]; stagedCopiesForDriver: number }> {
+  const { shopId, orderId, files, primarySettings } = params;
+  const settings: PrintSettings = primarySettings || files[0]?.settings || {
+    color: 'Black & White',
+    paperSize: 'A4',
+    paperType: 'Plain',
+    orientation: 'Portrait',
+    sides: 'Single',
+    copies: 1,
+    pages: 'All',
+    fitToPage: true,
+  };
+
+  const stagedCopiesForDriver =
+    files.length === 1 ? Math.max(1, Math.min(50, Number(settings.copies || 1))) : 1;
+
+  if (!shopId || shopId === 'demo-local-shop' || !orderId) {
+    return { stagedPageDocIds: [], stagedCopiesForDriver };
+  }
+
+  try {
+    const pagesBase64: string[] = [];
+    for (const f of files) {
+      const rendered = await renderPrintableFilesToPages([f]);
+      const perFileCopies = files.length > 1 ? Math.max(1, Math.min(20, Number(f.settings?.copies || 1))) : 1;
+      for (let c = 0; c < perFileCopies; c++) {
+        pagesBase64.push(...rendered);
+      }
+      if (pagesBase64.length >= 40) break;
+    }
+
+    const cappedPages = pagesBase64.slice(0, 40);
+    if (cappedPages.length === 0) {
+      return { stagedPageDocIds: [], stagedCopiesForDriver };
+    }
+
+    const cleanOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const stagedPageDocIds: string[] = new Array(cappedPages.length);
+
+    // Write page chunks in parallel batches of 6 to avoid mobile network congestion
+    const BATCH_SIZE = 6;
+    for (let start = 0; start < cappedPages.length; start += BATCH_SIZE) {
+      const slice = cappedPages.slice(start, start + BATCH_SIZE);
+      await Promise.all(
+        slice.map(async (b64, offset) => {
+          const idx = start + offset;
+          const chunkId = `pjob_stg_${cleanOrderId}_${idx}`;
+          stagedPageDocIds[idx] = chunkId;
+          await setDoc(doc(db, 'device_sessions', chunkId), {
+            data: b64,
+            orderId,
+            shopId,
+            staged: true,
+            createdAt: Date.now(),
+          });
+        })
+      );
+    }
+
+    return { stagedPageDocIds, stagedCopiesForDriver };
+  } catch (err) {
+    console.warn('Pre-staging print pages failed (non-fatal):', err);
+    return { stagedPageDocIds: [], stagedCopiesForDriver };
+  }
+}
+
+/**
+ * Helper for ShopDashboard & payment recovery to print an existing Firestore PrintOrder directly.
+ * Uses pre-staged Firestore page docs when available for instant, serverless-safe printing.
  */
 export async function dispatchExistingOrderToPrinter(
   order: PrintOrder,
   shopId: string,
   preferredPrinterName?: string
 ): Promise<PrintDispatchResult> {
+  const stagedIds: string[] = Array.isArray((order as any).stagedPageDocIds)
+    ? (order as any).stagedPageDocIds.filter(
+        (id: unknown): id is string => typeof id === 'string' && id.startsWith('pjob_')
+      )
+    : [];
+
+  // Fast-path: Order already has pre-staged full-res printable pages in Firestore
+  if (stagedIds.length > 0 && order.id && shopId && shopId !== 'demo-local-shop') {
+    try {
+      const settings: PrintSettings = order.settings || order.files?.[0]?.settings || {
+        color: 'Black & White',
+        paperSize: 'A4',
+        paperType: 'Plain',
+        orientation: 'Portrait',
+        sides: 'Single',
+        copies: 1,
+        pages: 'All',
+        fitToPage: true,
+      };
+      const copiesForDriver = Math.max(
+        1,
+        Math.min(50, Number((order as any).stagedCopiesForDriver || settings.copies || 1))
+      );
+      const localToken = getOrCreateLocalAgentToken(shopId);
+      const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
+      const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
+      const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
+
+      const jobId = `oj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const jobPayload = {
+        id: jobId,
+        orderId: order.id,
+        orderToken: order.token,
+        token: localToken,
+        printerName: targetPrinter,
+        copies: copiesForDriver,
+        duplex: settings.sides === 'Double',
+        orientation: settings.orientation || 'Portrait',
+        color: settings.color || 'Black & White',
+        fitToPage: settings.fitToPage !== false,
+        pageDocIds: stagedIds,
+        requestedAt: Date.now(),
+      };
+
+      const updatedQueue = [...relayInfo.existingQueue.filter((q: any) => q?.orderId !== order.id), jobPayload].slice(-10);
+
+      await setDoc(
+        doc(db, 'device_sessions', getRelayDocId(shopId)),
+        {
+          orderJobJson: JSON.stringify(jobPayload),
+          orderQueueJson: JSON.stringify(updatedQueue),
+        },
+        { merge: true }
+      );
+
+      await updateDoc(doc(db, 'orders', order.id), {
+        printJobDispatched: true,
+        printJobId: jobId,
+        printJobQueuedAt: Date.now(),
+        updatedAt: Date.now(),
+      }).catch(() => {});
+
+      const finalPrinter = targetPrinter || 'Shop Printer';
+      return {
+        ok: true,
+        channel: relayInfo.online ? 'cloud' : 'queued',
+        printerName: finalPrinter,
+        pageCount: stagedIds.length,
+        agentOnline: relayInfo.online,
+        agentVersion: relayInfo.version,
+        needsAgentUpdate: needsUpdate,
+        jobId,
+        message: needsUpdate
+          ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v4.4.0 to enable auto-printing.`
+          : relayInfo.online
+          ? `Sent ${stagedIds.length} page(s) to ${finalPrinter}`
+          : 'Order queued — will print as soon as the shop printer is online.',
+      };
+    } catch (stagedErr) {
+      console.warn('Staged print dispatch fallback to file render:', stagedErr);
+    }
+  }
+
   const inputs: PrintableFileInput[] = (order.files || [])
     .filter((f: any) => Boolean(f?.fileUrl) || (Array.isArray(f?.previewPages) && f.previewPages.length > 0))
     .map((f: any) => ({

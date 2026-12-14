@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   LayoutGrid,
 } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { getPdfPageCount, parsePageRange } from '../utils';
 import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
@@ -25,6 +26,12 @@ import {
   evaluateRelayPrinterReadiness,
   PrinterReadinessState,
 } from '../utils/printDispatch';
+import {
+  getPendingPayment,
+  clearPendingPayment,
+  syncAndRecoverOrderPayment,
+  PendingPaymentRecord,
+} from '../utils/pendingPayment';
 import { applyPlatformPriceDistribution } from '../utils/pricingAdjustment';
 import {
   PdfSheetPreview,
@@ -77,6 +84,58 @@ export function Upload() {
   const [printerChecking, setPrinterChecking] = useState<boolean>(
     () => Boolean(shopId && shopId !== 'demo-local-shop')
   );
+  const [pendingPayment, setPendingPayment] = useState<PendingPaymentRecord | null>(() =>
+    getPendingPayment(shopId)
+  );
+  const [checkingPendingPayment, setCheckingPendingPayment] = useState<boolean>(false);
+
+  // If the customer's mobile browser popped back to /upload after completing UPI payment,
+  // automatically verify with Razorpay, print the staged pages, and redirect to Track!
+  useEffect(() => {
+    let cancelled = false;
+
+    const verifyPending = async (showSpinner: boolean) => {
+      const latest = getPendingPayment(shopId);
+      if (!latest) {
+        if (!cancelled) setPendingPayment(null);
+        return;
+      }
+      if (!cancelled) setPendingPayment(latest);
+      if (showSpinner && !cancelled) setCheckingPendingPayment(true);
+
+      const delays = showSpinner ? [0, 2200] : [0];
+      for (const ms of delays) {
+        if (cancelled) return;
+        if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+        const sync = await syncAndRecoverOrderPayment(latest.orderId, shopId);
+        if (!cancelled && sync.paid) {
+          setPendingPayment(null);
+          setCheckingPendingPayment(false);
+          toast.success('Payment confirmed! Printing your document now.');
+          navigate(`/track/${latest.orderId}`, {
+            replace: true,
+            state: { dispatchResult: sync.dispatchResult },
+          });
+          return;
+        }
+      }
+      if (!cancelled) setCheckingPendingPayment(false);
+    };
+
+    void verifyPending(true);
+
+    const handleReturn = () => {
+      if (document.visibilityState === 'hidden') return;
+      void verifyPending(false);
+    };
+    document.addEventListener('visibilitychange', handleReturn);
+    window.addEventListener('pageshow', handleReturn);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleReturn);
+      window.removeEventListener('pageshow', handleReturn);
+    };
+  }, [shopId, navigate]);
 
   useEffect(() => {
     if (!shopId || shopId === 'demo-local-shop') {
@@ -569,6 +628,65 @@ export function Upload() {
           </button>
         </div>
       </div>
+
+      {pendingPayment && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            {checkingPendingPayment ? (
+              <Loader2 className="w-5 h-5 text-indigo-600 animate-spin shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5">
+              <p className="text-sm font-bold text-indigo-950">
+                {checkingPendingPayment
+                  ? 'Checking your recent UPI payment...'
+                  : `Just paid ₹${pendingPayment.price.toFixed(2)} for Order #${pendingPayment.token}?`}
+              </p>
+              <p className="text-xs text-indigo-800">
+                {checkingPendingPayment
+                  ? 'Your print will start automatically as soon as payment confirms.'
+                  : 'Tap Verify & Print to confirm your UPI payment and start printing immediately.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={checkingPendingPayment}
+              onClick={async () => {
+                setCheckingPendingPayment(true);
+                const sync = await syncAndRecoverOrderPayment(pendingPayment.orderId, shopId);
+                if (sync.paid) {
+                  setPendingPayment(null);
+                  toast.success('Payment confirmed! Printing now.');
+                  navigate(`/track/${pendingPayment.orderId}`, {
+                    replace: true,
+                    state: { dispatchResult: sync.dispatchResult },
+                  });
+                } else {
+                  setCheckingPendingPayment(false);
+                  toast('Payment not received by Razorpay yet. Wait a few seconds and tap again if debited.');
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-60"
+            >
+              {checkingPendingPayment ? 'Checking...' : 'Verify & Print'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearPendingPayment(pendingPayment.orderId);
+                setPendingPayment(null);
+              }}
+              className="p-2 rounded-lg text-indigo-500 hover:bg-indigo-100 transition cursor-pointer"
+              title="Dismiss"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {!printerChecking && !printerReadiness.ready && (
         <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex items-start gap-3">

@@ -102,6 +102,8 @@ export interface RazorpayCheckoutOptions {
   order_id?: string;
   subscription_id?: string; // Razorpay Subscriptions / Autopay Mandates
   recurring?: boolean;
+  /** Restrict Razorpay checkout strictly to UPI apps / QR / UPI ID (hides cards, EMI, netbanking, wallets, paylater) */
+  upiOnly?: boolean;
   prefill?: {
     name?: string;
     email?: string;
@@ -154,7 +156,7 @@ export async function openRazorpayModal(
       };
     }
 
-    const { onPaymentFailed, onSuccess, onDismiss, ...restOptions } = options;
+    const { onPaymentFailed, onSuccess, onDismiss, upiOnly, ...restOptions } = options;
     const rawHandler = options.handler || onSuccess;
     const rawDismiss = options.modal?.ondismiss || onDismiss;
 
@@ -186,8 +188,40 @@ export async function openRazorpayModal(
     window.addEventListener('popstate', handleBackOrRestore);
     document.addEventListener('visibilitychange', handleVisibilityReturn);
 
+    const upiOnlyConfig = upiOnly
+      ? {
+          method: {
+            upi: true,
+            card: false,
+            netbanking: false,
+            wallet: false,
+            emi: false,
+            paylater: false,
+          },
+          config: {
+            display: {
+              blocks: {
+                upi_apps: {
+                  name: 'Pay via UPI App',
+                  instruments: [
+                    {
+                      method: 'upi',
+                    },
+                  ],
+                },
+              },
+              sequence: ['block.upi_apps'],
+              preferences: {
+                show_default_blocks: false,
+              },
+            },
+          },
+        }
+      : {};
+
     const config = {
       ...restOptions,
+      ...upiOnlyConfig,
       handler: (response: any) => {
         cleanupLifecycle();
         return rawHandler?.(response);

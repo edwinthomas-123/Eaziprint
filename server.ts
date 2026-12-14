@@ -2194,6 +2194,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const isGenuineAdminDemo =
         Boolean(orderData.requestDemoMode) && Number(shop.testDemoUntil || 0) > nowMs;
 
+      const rawStagedIds = Array.isArray(orderData.stagedPageDocIds) ? orderData.stagedPageDocIds : [];
+      const sanitizedStagedIds = rawStagedIds
+        .filter((id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id))
+        .slice(0, 40);
+      const stagedCopiesForDriver = Math.max(
+        1,
+        Math.min(50, Math.round(Number(orderData.stagedCopiesForDriver) || Number(orderData.settings?.copies) || 1))
+      );
+
       const finalOrder: Record<string, any> = {
         id: orderId,
         customerId: String(orderData.customerId || `guest_${crypto.randomBytes(4).toString('hex')}`),
@@ -2205,6 +2214,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         estimatedPrice: computed.totalCustomerPrice,
         printJobDispatched: false,
         autoPrinted: false,
+        ...(sanitizedStagedIds.length > 0
+          ? { stagedPageDocIds: sanitizedStagedIds, stagedCopiesForDriver }
+          : {}),
       };
 
       let paymentPayload: {
@@ -2538,6 +2550,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                 paymentStatus: 'PAID',
                 paymentMethod: paymentEntity.method || 'razorpay',
                 source: 'customer_order'
+              });
+              await dispatchStagedOrderOnServer({
+                ...order,
+                id: orderId,
+                status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+                paymentStatus: 'PAID',
               });
               console.log(`[ORDER PAID] Order ${orderId} marked PAID via webhook`);
             }
@@ -3089,6 +3107,110 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   });
 
   // ==========================================
+  // SERVER-SIDE AUTO-DISPATCH FOR PRE-STAGED PRINT PAGES
+  // Ensures mobile UPI reloads / closed tabs STILL print immediately once payment clears
+  // ==========================================
+  const dispatchStagedOrderOnServer = async (order: any): Promise<{
+    dispatched: boolean;
+    jobId?: string;
+    printerName?: string;
+  }> => {
+    try {
+      if (!order?.id || !order?.shopId || order.shopId === 'demo-local-shop') {
+        return { dispatched: false };
+      }
+      if (order.printJobDispatched || order.autoPrinted) {
+        return { dispatched: false };
+      }
+      const rawIds = Array.isArray(order.stagedPageDocIds) ? order.stagedPageDocIds : [];
+      const pageDocIds = rawIds.filter(
+        (id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id)
+      );
+      if (pageDocIds.length === 0) {
+        return { dispatched: false };
+      }
+
+      const cleanShopId = String(order.shopId).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!cleanShopId) return { dispatched: false };
+
+      const relayDocId = `relay_${cleanShopId}`;
+      const relayDoc = await getFirestoreDoc('device_sessions', relayDocId);
+
+      let targetPrinter = '';
+      if (typeof relayDoc?.printersJson === 'string') {
+        try {
+          const arr = JSON.parse(relayDoc.printersJson);
+          if (Array.isArray(arr) && arr.length > 0) {
+            const ready =
+              arr.find((p: any) => p?.isReady && p?.isDefault) ||
+              arr.find((p: any) => p?.isReady) ||
+              arr[0];
+            targetPrinter = String(ready?.name || '');
+          }
+        } catch {}
+      }
+
+      let existingQueue: any[] = [];
+      if (typeof relayDoc?.orderQueueJson === 'string') {
+        try {
+          const parsedQ = JSON.parse(relayDoc.orderQueueJson);
+          if (Array.isArray(parsedQ)) {
+            const cutoff = Date.now() - 5 * 60_000;
+            existingQueue = parsedQ
+              .filter((q: any) => q && q.id && Number(q.requestedAt || 0) > cutoff)
+              .slice(-9);
+          }
+        } catch {}
+      }
+
+      // Avoid double-queuing the exact same orderId if already present in queue
+      if (existingQueue.some((q: any) => q?.orderId === order.id)) {
+        return { dispatched: true, printerName: targetPrinter };
+      }
+
+      const settings = order.settings || order.files?.[0]?.settings || {};
+      const copies = Math.max(
+        1,
+        Math.min(50, Math.round(Number(order.stagedCopiesForDriver) || Number(settings.copies) || 1))
+      );
+      const jobId = `oj_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const jobPayload = {
+        id: jobId,
+        orderId: order.id,
+        orderToken: String(order.token || ''),
+        token: '',
+        printerName: targetPrinter,
+        copies,
+        duplex: settings.sides === 'Double',
+        orientation: settings.orientation || 'Portrait',
+        color: settings.color || 'Black & White',
+        fitToPage: settings.fitToPage !== false,
+        pageDocIds,
+        requestedAt: Date.now(),
+      };
+
+      const updatedQueue = [...existingQueue, jobPayload].slice(-10);
+      await updateFirestoreDoc('device_sessions', relayDocId, {
+        orderJobJson: JSON.stringify(jobPayload),
+        orderQueueJson: JSON.stringify(updatedQueue),
+      });
+
+      await updateFirestoreDoc('orders', order.id, {
+        printJobDispatched: true,
+        printJobId: jobId,
+        printJobQueuedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      console.log(`[SERVER AUTO-DISPATCH] Queued paid order ${order.id} (${pageDocIds.length} staged pages) -> ${targetPrinter || 'Shop Printer'}`);
+      return { dispatched: true, jobId, printerName: targetPrinter };
+    } catch (err: any) {
+      console.warn('[SERVER AUTO-DISPATCH] Non-fatal dispatch error:', err?.message || err);
+      return { dispatched: false };
+    }
+  };
+
+  // ==========================================
   // AUTHORITATIVE ORDER PAYMENT VERIFICATION GATE
   // Used before printing, downloading PDFs, or syncing paid status
   // ==========================================
@@ -3096,6 +3218,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     authorized: boolean;
     reason?: string;
     healed?: boolean;
+    serverDispatched?: boolean;
+    printerName?: string;
   }> => {
     if (!order || !order.id) {
       return { authorized: false, reason: 'Order not found.' };
@@ -3126,12 +3250,57 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         : Number(order.price || 0);
       const expectedPaise = Math.max(100, Math.round(Math.max(Number(order.price || 0), serverPrice) * 100));
 
+      const healOrderPaid = async (captured: any) => {
+        const proof = signOrderPaymentProof(order.id, order.shopId || '', captured.id, 'PAID');
+        usedOrderPaymentIds.add(captured.id);
+        const nextStatus = order.status === 'Completed' ? 'Completed' : 'Payment Complete';
+        await updateFirestoreDoc('orders', order.id, {
+          status: nextStatus,
+          paymentStatus: 'PAID',
+          paidAt: Date.now(),
+          paymentMethod: captured.method || 'razorpay',
+          razorpayPaymentId: captured.id,
+          amountPaid: Number(captured.amount || 0) / 100,
+          settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+          paymentProof: proof,
+        });
+        void logPaymentAudit({
+          orderId: order.id,
+          shopId: order.shopId || '',
+          customerId: order.customerId,
+          razorpayOrderId: order.razorpayOrderId || captured.order_id || '',
+          razorpayPaymentId: captured.id,
+          razorpayMerchantId: order.razorpayMerchantId || getPlatformRazorpayCredentials().keyId,
+          amount: Number(captured.amount || 0) / 100,
+          currency: captured.currency || 'INR',
+          paymentStatus: 'PAID',
+          paymentMethod: captured.method || 'razorpay',
+          source: 'customer_order'
+        }).catch(() => {});
+
+        const dispatchRes = await dispatchStagedOrderOnServer({
+          ...order,
+          status: nextStatus,
+          paymentStatus: 'PAID',
+          paymentProof: proof,
+        });
+        return {
+          authorized: true,
+          healed: true,
+          serverDispatched: dispatchRes.dispatched,
+          printerName: dispatchRes.printerName,
+        };
+      };
+
       if (order.razorpayPaymentId) {
         try {
           const payment = await rzpClient.payments.fetch(order.razorpayPaymentId);
           const isCaptured = payment && (payment.status === 'captured' || payment.status === 'authorized');
           const orderMatches = !order.razorpayOrderId || !payment?.order_id || payment.order_id === order.razorpayOrderId;
           if (isCaptured && orderMatches && Number(payment.amount || 0) >= expectedPaise) {
+            if (order.paymentStatus !== 'PAID' || !verifyOrderPaymentProof(order)) {
+              return await healOrderPaid(payment);
+            }
             return { authorized: true };
           }
         } catch (err) {
@@ -3139,26 +3308,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }
       }
 
-      if (order.razorpayOrderId) {
+      if (order.razorpayOrderId && !String(order.razorpayOrderId).startsWith('order_fallback_')) {
         try {
           const payments = await rzpClient.orders.fetchPayments(order.razorpayOrderId);
           const captured = payments?.items?.find(
             (p: any) => (p.status === 'captured' || p.status === 'authorized') && Number(p.amount || 0) >= expectedPaise
           );
           if (captured) {
-            const proof = signOrderPaymentProof(order.id, order.shopId || '', captured.id, 'PAID');
-            usedOrderPaymentIds.add(captured.id);
-            await updateFirestoreDoc('orders', order.id, {
-              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
-              paymentStatus: 'PAID',
-              paidAt: Date.now(),
-              paymentMethod: captured.method || 'razorpay',
-              razorpayPaymentId: captured.id,
-              amountPaid: Number(captured.amount || 0) / 100,
-              settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
-              paymentProof: proof,
-            });
-            return { authorized: true, healed: true };
+            return await healOrderPaid(captured);
           }
         } catch (err) {
           console.warn('[AuthPrint] Live order fetchPayments failed:', err);
@@ -3484,8 +3641,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         paymentProof,
       });
 
-      // 5. Update Immutable Payment Audit Trail
-      await logPaymentAudit({
+      // 5. Update Immutable Payment Audit Trail (non-blocking) & immediately auto-dispatch pre-staged pages
+      void logPaymentAudit({
         orderId,
         shopId: order.shopId,
         customerId: order.customerId,
@@ -3497,9 +3654,24 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         paymentStatus: 'PAID',
         paymentMethod: payment.method || 'razorpay',
         source: 'customer_order'
+      }).catch(() => {});
+
+      const serverDispatch = await dispatchStagedOrderOnServer({
+        ...order,
+        id: orderId,
+        status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+        paymentStatus: 'PAID',
+        paymentProof,
       });
 
-      res.json({ success: true, orderId, paymentStatus: 'PAID', verified: true });
+      res.json({
+        success: true,
+        orderId,
+        paymentStatus: 'PAID',
+        verified: true,
+        serverDispatched: Boolean(serverDispatch.dispatched),
+        printerName: serverDispatch.printerName || '',
+      });
     } catch (err: any) {
       console.error('Verify customer order payment error:', err);
       res.status(500).json({ error: err.message || 'Payment verification failed' });
@@ -3547,12 +3719,25 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       const authCheck = await isOrderPaymentAuthorized(order);
       if (authCheck.authorized) {
+        let serverDispatched = Boolean(authCheck.serverDispatched || order.printJobDispatched || order.autoPrinted);
+        let printerName = authCheck.printerName || order.printedOnPrinter || '';
+        if (!serverDispatched && Array.isArray(order.stagedPageDocIds) && order.stagedPageDocIds.length > 0) {
+          const disp = await dispatchStagedOrderOnServer({
+            ...order,
+            status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+            paymentStatus: 'PAID',
+          });
+          serverDispatched = Boolean(disp.dispatched);
+          if (disp.printerName) printerName = disp.printerName;
+        }
         return res.json({
           paid: true,
           status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
           paymentStatus: 'PAID',
           orderId,
-          recovered: Boolean(authCheck.healed)
+          recovered: Boolean(authCheck.healed),
+          serverDispatched,
+          printerName,
         });
       }
 
@@ -3561,7 +3746,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         status: order.status,
         paymentStatus: order.paymentStatus === 'PAID' ? 'PAYMENT_PENDING' : (order.paymentStatus || 'CREATED'),
         orderId,
-        recovered: false
+        recovered: false,
+        serverDispatched: false,
       });
     } catch (err: any) {
       console.error('Payment recovery error:', err);
@@ -3571,6 +3757,50 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.get('/api/orders/:orderId/payment-status', handleSyncPaymentStatus);
   app.post('/api/orders/:orderId/sync-payment-status', handleSyncPaymentStatus);
+
+  // Shop Owner endpoint: reconcile recent PAYMENT_PENDING orders directly against Razorpay API
+  // Recovers mobile UPI payments even if the customer closed their phone right after paying
+  app.post('/api/shops/:shopId/reconcile-pending-payments', authenticateShopOwner, async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      if (!shopId || !isRazorpayConfigured()) {
+        return res.json({ success: true, checked: 0, reconciledOrderIds: [] });
+      }
+      const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+      const recentOrders = await queryFirestoreOrders(shopId, twoHoursAgo);
+      const candidates = recentOrders
+        .filter(
+          (ord: any) =>
+            ord &&
+            ord.id &&
+            ord.paymentStatus !== 'PAID' &&
+            ord.status !== 'Cancelled' &&
+            ord.razorpayOrderId &&
+            !String(ord.razorpayOrderId).startsWith('order_fallback_')
+        )
+        .sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+        .slice(0, 8);
+
+      const reconciledOrderIds: string[] = [];
+      for (const ord of candidates) {
+        try {
+          const check = await isOrderPaymentAuthorized(ord);
+          if (check.authorized) {
+            reconciledOrderIds.push(ord.id);
+          }
+        } catch {}
+      }
+
+      return res.json({
+        success: true,
+        checked: candidates.length,
+        reconciledOrderIds,
+      });
+    } catch (err: any) {
+      console.error('Reconcile pending payments error:', err);
+      return res.status(500).json({ error: err?.message || 'Reconciliation failed' });
+    }
+  });
 
   // ==========================================
   // PAYMENT AUDIT LOG APIs

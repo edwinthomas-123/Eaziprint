@@ -571,6 +571,43 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     };
   }, [user, authLoading]);
 
+  // Background Razorpay reconciliation for recent PAYMENT_PENDING orders (recovers mobile UPI payments even if customer closed their browser)
+  const lastReconcileAtRef = useRef<number>(0);
+  useEffect(() => {
+    if (!user || !shop?.id) return;
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    const hasRecentPending = orders.some(
+      (ord) =>
+        ord.paymentStatus !== 'PAID' &&
+        ord.status !== 'Cancelled' &&
+        Number(ord.createdAt || 0) > cutoff &&
+        Boolean((ord as any).razorpayOrderId)
+    );
+    if (!hasRecentPending) return;
+
+    const runReconcile = async () => {
+      const now = Date.now();
+      if (now - lastReconcileAtRef.current < 14_000) return;
+      lastReconcileAtRef.current = now;
+      try {
+        const idToken = await user.getIdToken();
+        await fetch(`/api/shops/${encodeURIComponent(shop.id)}/reconcile-pending-payments`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+      } catch {}
+    };
+
+    void runReconcile();
+    const timer = setInterval(() => {
+      void runReconcile();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [user, shop?.id, orders]);
+
   // Real-Time Firestore Relay Sync + Local Agent Check
   useEffect(() => {
     const t = setInterval(() => setPrinterNowTick(Date.now()), 10_000);
