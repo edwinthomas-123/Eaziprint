@@ -3,8 +3,6 @@
 // Orientation, Page Ranges, Fit-to-Page, Duplex & Copies) and dispatches silently to the
 // connected physical printer via Local Bridge (127.0.0.1:17777) OR Firestore Cloud Sync.
 
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { PrintOrder, PrintSettings } from '../types';
@@ -14,7 +12,19 @@ import {
   getRelayDocId,
 } from './printerConnectorScripts';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+let pdfjsLibPromise: Promise<typeof import('pdfjs-dist')> | null = null;
+async function getPdfJsLib() {
+  if (!pdfjsLibPromise) {
+    pdfjsLibPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([lib, workerMod]) => {
+      lib.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return lib;
+    });
+  }
+  return pdfjsLibPromise;
+}
 
 /**
  * Global testing payment bypass is disabled in favor of per-shop 10-minute
@@ -343,6 +353,7 @@ async function renderPdfBufferToJpegPages(
   buffer: ArrayBuffer,
   settings?: PrintSettings
 ): Promise<string[]> {
+  const pdfjsLib = await getPdfJsLib();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdf = await loadingTask.promise;
   const pageNums = parseSelectedPageNumbers(settings?.pages, pdf.numPages);

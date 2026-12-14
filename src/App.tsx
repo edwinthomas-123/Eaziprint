@@ -14,6 +14,7 @@ import { EaziPrintAppIcon } from './components/EaziPrintAppIcon';
 import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
+import { unlockPageScroll } from './utils/razorpay';
 
 // Route-level code splitting so scanning a Counter QR (/shop/:shopId/upload)
 // downloads only the tiny core shell + Upload page instead of all 36 pages.
@@ -76,6 +77,11 @@ function AppContent() {
   const [signingIn, setSigningIn] = useState(false);
   const [showDesktopLogin, setShowDesktopLogin] = useState(false);
   const [isAdminUser, setIsAdminUser] = useState(false);
+
+  // Ensure mobile scrolling is never left locked after navigating back from payment or modal overlays
+  useEffect(() => {
+    unlockPageScroll(true);
+  }, [location.pathname]);
 
   useEffect(() => {
     let active = true;

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { collection, doc, getDoc, onSnapshot, updateDoc } from 'firebase/firestore';
 import {
@@ -15,7 +15,7 @@ import toast from 'react-hot-toast';
 import { auth, db } from '../firebase';
 import { PrintSettings, Shop } from '../types';
 import { parseResponseJson } from '../utils/api';
-import { openRazorpayModal } from '../utils/razorpay';
+import { loadRazorpayScript, openRazorpayModal, unlockPageScroll } from '../utils/razorpay';
 import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
@@ -70,9 +70,26 @@ export function Review() {
   const location = useLocation();
   const navigate = useNavigate();
 
+  const state = location.state as {
+    uploadFiles: ReviewFile[];
+    shop?: Shop | null;
+    price: number;
+    shopNetAmount?: number;
+    platformFeeAmount?: number;
+  } | null;
+
   const [loading, setLoading] = useState(false);
   const [statusText, setStatusText] = useState('');
-  const [shop, setShop] = useState<Shop | null>(null);
+  const [shop, setShop] = useState<Shop | null>(() => {
+    if (state?.shop && state.shop.id === shopId) return state.shop;
+    if (shopId && shopId !== 'demo-local-shop') {
+      try {
+        const cached = sessionStorage.getItem(`eaziprints_shop_${shopId}`);
+        if (cached) return JSON.parse(cached) as Shop;
+      } catch {}
+    }
+    return null;
+  });
   const [error, setError] = useState<string | null>(null);
   const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -80,19 +97,39 @@ export function Review() {
   const [printerChecking, setPrinterChecking] = useState<boolean>(
     () => Boolean(shopId && shopId !== 'demo-local-shop')
   );
-
-  const state = location.state as {
-    uploadFiles: ReviewFile[];
+  // Reuse already-uploaded order on payment retry so users don't wait for re-upload
+  const createdOrderRef = useRef<{
+    orderId: string;
+    token: string;
     price: number;
-    shopNetAmount?: number;
-    platformFeeAmount?: number;
-  } | null;
+  } | null>(null);
+
+  // Preload Razorpay Checkout script immediately & ensure page scroll is always unlocked
+  useEffect(() => {
+    unlockPageScroll(true);
+    void loadRazorpayScript();
+    return () => {
+      unlockPageScroll(true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!loading) {
+      unlockPageScroll(true);
+    }
+  }, [loading]);
 
   useEffect(() => {
     if (!shopId || shopId === 'demo-local-shop') return;
     getDoc(doc(db, 'shops', shopId))
       .then((snap) => {
-        if (snap.exists()) setShop({ id: snap.id, ...snap.data() } as Shop);
+        if (snap.exists()) {
+          const loadedShop = { id: snap.id, ...snap.data() } as Shop;
+          setShop(loadedShop);
+          try {
+            sessionStorage.setItem(`eaziprints_shop_${shopId}`, JSON.stringify(loadedShop));
+          } catch {}
+        }
       })
       .catch(() => {});
   }, [shopId]);
@@ -119,7 +156,7 @@ export function Review() {
 
   useEffect(() => {
     const isDemoCounting = Boolean(shop?.testDemoUntil && shop.testDemoUntil > Date.now());
-    const intervalMs = isDemoCounting ? 1000 : 5000;
+    const intervalMs = isDemoCounting ? 1000 : 15000;
     const t = setInterval(() => setNowTick(Date.now()), intervalMs);
     return () => clearInterval(t);
   }, [shop?.testDemoUntil]);
@@ -154,69 +191,67 @@ export function Review() {
     );
   }
 
-  const createOrderAndUpload = async (requestDemoMode: boolean) => {
+  const createOrderAndUpload = async (requestDemoMode: boolean, initiatePayment = false) => {
     const token = Math.random().toString(36).substring(2, 8).toUpperCase();
     const customerId =
       auth.currentUser?.uid || 'guest_' + Math.random().toString(36).substring(2, 9);
 
     const orderRef = doc(collection(db, 'orders'));
-    const uploadedFiles = [];
 
-    for (const uf of state.uploadFiles) {
-      let uploadedUrl = uf.fileUrl || '';
-      let uploadedPath = uf.filePath || '';
-      const inferredType =
-        uf.fileType ||
-        uf.file?.type ||
-        (uf.fileName?.toLowerCase().endsWith('.png')
-          ? 'image/png'
-          : uf.fileName?.toLowerCase().endsWith('.jpg') || uf.fileName?.toLowerCase().endsWith('.jpeg')
-          ? 'image/jpeg'
-          : 'application/pdf');
+    // Upload files and generate lightweight preview thumbnails IN PARALLEL for fast checkout
+    const uploadedFiles = await Promise.all(
+      state.uploadFiles.map(async (uf, idx) => {
+        const inferredType =
+          uf.fileType ||
+          uf.file?.type ||
+          (uf.fileName?.toLowerCase().endsWith('.png')
+            ? 'image/png'
+            : uf.fileName?.toLowerCase().endsWith('.jpg') || uf.fileName?.toLowerCase().endsWith('.jpeg')
+            ? 'image/jpeg'
+            : 'application/pdf');
 
-      // Vercel & serverless proxies cap single HTTP bodies around 4.5MB; files > 4MB still print directly via Firestore page rendering
-      if (uf.file && uf.file.size <= 4 * 1024 * 1024) {
-        try {
-          const formData = new FormData();
-          formData.append('file', uf.file);
-          formData.append('orderId', orderRef.id);
-          formData.append('shopId', shopId || '');
-          formData.append('purpose', 'print_order');
-          const apiRes = await fetch('/api/upload', { method: 'POST', body: formData });
-          const apiData = await parseResponseJson(apiRes, `Upload failed for ${uf.fileName}`);
-          uploadedUrl = apiData.url || `/uploads/${uf.file.name}`;
-          uploadedPath = apiData.path || `uploads/${uf.file.name}`;
-        } catch (uploadErr) {
-          console.warn('File upload fallback:', uploadErr);
-        }
-      }
+        const uploadPromise =
+          uf.file && uf.file.size <= 4 * 1024 * 1024
+            ? (async () => {
+                try {
+                  const formData = new FormData();
+                  formData.append('file', uf.file);
+                  formData.append('orderId', orderRef.id);
+                  formData.append('shopId', shopId || '');
+                  formData.append('purpose', 'print_order');
+                  const apiRes = await fetch('/api/upload', { method: 'POST', body: formData });
+                  const apiData = await parseResponseJson(apiRes, `Upload failed for ${uf.fileName}`);
+                  return {
+                    url: apiData.url || `/uploads/${uf.file.name}`,
+                    path: apiData.path || `uploads/${uf.file.name}`,
+                  };
+                } catch (uploadErr) {
+                  console.warn('File upload fallback:', uploadErr);
+                  return { url: uf.fileUrl || '', path: uf.filePath || '' };
+                }
+              })()
+            : Promise.resolve({ url: uf.fileUrl || '', path: uf.filePath || '' });
 
-      let compactPreviews: string[] = [];
-      if (uf.file && uploadedFiles.length < 4) {
-        const rawPreviews = await generateCompactPreviewPages(
-          uf.file,
-          state.uploadFiles.length > 2 ? 1 : 2
-        );
-        // Keep Firestore order document comfortably under the 1 MiB limit
-        let budget = 180_000;
-        for (const p of rawPreviews) {
-          if (p.length <= budget) {
-            compactPreviews.push(p);
-            budget -= p.length;
-          }
-        }
-      }
+        const previewPromise =
+          uf.file && idx < 4
+            ? generateCompactPreviewPages(uf.file, 1)
+                .then((raw) => raw.filter((p) => p.length <= 160_000))
+                .catch(() => [] as string[])
+            : Promise.resolve([] as string[]);
 
-      uploadedFiles.push({
-        fileName: uf.fileName || uf.file?.name || 'Document.pdf',
-        fileType: inferredType,
-        fileUrl: uploadedUrl,
-        filePath: uploadedPath,
-        pageCount: Number(uf.pagesCount) || 1,
-        previewPages: compactPreviews,
-        settings: uf.settings ? sanitizeForFirestore(uf.settings) : {},
-      });
-    }
+        const [uploadRes, compactPreviews] = await Promise.all([uploadPromise, previewPromise]);
+
+        return {
+          fileName: uf.fileName || uf.file?.name || 'Document.pdf',
+          fileType: inferredType,
+          fileUrl: uploadRes.url,
+          filePath: uploadRes.path,
+          pageCount: Number(uf.pagesCount) || 1,
+          previewPages: compactPreviews,
+          settings: uf.settings ? sanitizeForFirestore(uf.settings) : {},
+        };
+      })
+    );
 
     const payload = sanitizeForFirestore({
       id: orderRef.id,
@@ -233,7 +268,7 @@ export function Review() {
     const createRes = await fetch('/api/orders/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderData: payload }),
+      body: JSON.stringify({ orderData: payload, initiatePayment }),
     });
     const createData = await parseResponseJson(createRes, 'Could not create print order');
     if (!createRes.ok || !createData.success) {
@@ -259,6 +294,7 @@ export function Review() {
       token: finalToken,
       price: Number(createData.price ?? state.price),
       isDemoFree: Boolean(createData.isDemoFree),
+      payment: createData.payment || null,
     };
   };
 
@@ -330,26 +366,54 @@ export function Review() {
     setLoading(true);
     setError(null);
     try {
-      setStatusText('Preparing order...');
-      const { orderId, token } = await createOrderAndUpload(false);
+      let orderId: string;
+      let token: string;
+      let paymentData: {
+        orderId: string;
+        amount: number;
+        currency?: string;
+        keyId: string;
+        shopName?: string;
+      } | null = null;
 
-      const res = await fetch(`/api/orders/${orderId}/create-payment`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderId }),
-      });
-      const data = await parseResponseJson(res, 'Payment initiation failed');
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to start payment');
+      if (createdOrderRef.current) {
+        // Instant retry path: reuse uploaded order and only refresh payment session
+        orderId = createdOrderRef.current.orderId;
+        token = createdOrderRef.current.token;
+        setStatusText('Opening payment...');
+      } else {
+        setStatusText('Preparing payment...');
+        const created = await createOrderAndUpload(false, true);
+        orderId = created.orderId;
+        token = created.token;
+        paymentData = created.payment;
+        createdOrderRef.current = {
+          orderId,
+          token,
+          price: created.price,
+        };
+      }
+
+      if (!paymentData) {
+        const res = await fetch(`/api/orders/${orderId}/create-payment`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId }),
+        });
+        const data = await parseResponseJson(res, 'Payment initiation failed');
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'Failed to start payment');
+        }
+        paymentData = data;
       }
 
       const checkoutResult = await openRazorpayModal({
-        key: data.keyId,
-        amount: data.amount,
-        currency: data.currency || 'INR',
-        name: data.shopName || shop?.name || 'EaziPrints',
+        key: paymentData.keyId,
+        amount: paymentData.amount,
+        currency: paymentData.currency || 'INR',
+        name: paymentData.shopName || shop?.name || 'EaziPrints',
         description: `Print Order (₹${state.price.toFixed(2)})`,
-        order_id: data.orderId,
+        order_id: paymentData.orderId,
         notes: { orderId, shopId: shopId || '' },
         theme: { color: '#4f46e5' },
         handler: async (response) => {
@@ -369,6 +433,7 @@ export function Review() {
             if (!verifyRes.ok || !verifyData.success) {
               throw new Error(verifyData.error || 'Payment verification failed');
             }
+            createdOrderRef.current = null;
             setStatusText('Sending to printer...');
             const dispatchResult = await dispatchOrderToConnectedPrinter({
               shopId: shopId || '',
@@ -385,22 +450,26 @@ export function Review() {
             if (!dispatchResult.ok) {
               await updateDoc(doc(db, 'orders', orderId), { printJobDispatched: false }).catch(() => {});
             }
+            unlockPageScroll(true);
             toast.success('Payment verified! Printing now.');
             navigate(`/track/${orderId}`, { state: { dispatchResult } });
           } catch (handlerErr: any) {
             console.error('Payment verification/dispatch error:', handlerErr);
+            unlockPageScroll(true);
             setError(handlerErr?.message || 'Payment verification failed. If money was debited, check order status or contact the shop.');
             setLoading(false);
             setStatusText('');
           }
         },
         onPaymentFailed: (failErr) => {
+          unlockPageScroll(true);
           setError(failErr?.description || 'Payment failed or was declined. Please try again.');
           setLoading(false);
           setStatusText('');
         },
         modal: {
           ondismiss: () => {
+            unlockPageScroll(true);
             setLoading(false);
             setStatusText('');
           },
@@ -410,6 +479,7 @@ export function Review() {
         throw new Error(checkoutResult.error || 'Could not open checkout');
       }
     } catch (e: any) {
+      unlockPageScroll(true);
       setError(e?.message || 'Payment failed');
       setLoading(false);
       setStatusText('');
@@ -434,9 +504,12 @@ export function Review() {
       />
       <button
         type="button"
-        onClick={() =>
-          navigate(`/shop/${shopId}/upload`, { state: { uploadFiles: state.uploadFiles } })
-        }
+        onClick={() => {
+          unlockPageScroll(true);
+          navigate(`/shop/${shopId}/upload`, {
+            state: { uploadFiles: state.uploadFiles, shop },
+          });
+        }}
         className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 transition cursor-pointer"
       >
         <ArrowLeft className="w-4 h-4" />

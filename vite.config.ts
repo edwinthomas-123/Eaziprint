@@ -26,7 +26,9 @@ export default defineConfig(() => {
           manualChunks(id) {
             if (!id.includes('node_modules')) return;
             if (id.includes('firebase')) return 'vendor-firebase';
-            if (id.includes('pdfjs-dist') || id.includes('pdf-lib') || id.includes('jspdf')) return 'vendor-pdf';
+            if (id.includes('pdfjs-dist')) return 'vendor-pdfjs';
+            if (id.includes('pdf-lib')) return 'vendor-pdflib';
+            if (id.includes('jspdf')) return 'vendor-jspdf';
             if (id.includes('lucide-react')) return 'vendor-icons';
             if (id.includes('react-router') || id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
           },

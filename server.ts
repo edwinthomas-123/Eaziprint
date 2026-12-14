@@ -79,7 +79,7 @@ function getPlatformRazorpayCredentials(): {
   const keySecret =
     cleanEnvValue(process.env.RAZORPAY_KEY_SECRET) ||
     cleanEnvValue(process.env.RAZORPAY_SECRET) ||
-    'live_secret_fallback_key';
+    '';
 
   const webhookSecret = cleanEnvValue(process.env.RAZORPAY_WEBHOOK_SECRET) || keySecret;
   return { keyId, keySecret, webhookSecret };
@@ -2144,13 +2144,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'At least one print file is required.' });
       }
 
-      const shop = await getFirestoreDoc('shops', orderData.shopId);
+      // Run shop fetch, live printer check, and plan usage check in parallel for minimal checkout latency
+      const [shop, printerReadiness, usage] = await Promise.all([
+        getFirestoreDoc('shops', orderData.shopId),
+        checkShopPrinterReadiness(orderData.shopId),
+        calculateShopPlanUsage(orderData.shopId),
+      ]);
+
       if (!shop) {
         return res.status(404).json({ error: 'Assigned print shop not found.' });
       }
 
       // Mandatory Printer Readiness Gate: never accept orders or payments while printer is offline/errored/out of paper
-      const printerReadiness = await checkShopPrinterReadiness(orderData.shopId);
       if (!printerReadiness.ready) {
         return res.status(503).json({
           allowed: false,
@@ -2160,7 +2165,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
-      const usage = await calculateShopPlanUsage(orderData.shopId, shop);
       if (usage.isLimitReached) {
         return res.status(403).json({
           allowed: false,
@@ -2203,6 +2207,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         autoPrinted: false,
       };
 
+      let paymentPayload: {
+        orderId: string;
+        amount: number;
+        currency: string;
+        keyId: string;
+        shopName: string;
+      } | null = null;
+
       if (isGenuineAdminDemo) {
         finalOrder.status = 'Payment Complete';
         finalOrder.paymentStatus = 'PAID';
@@ -2223,11 +2235,56 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         finalOrder.shopNetAmount = computed.shopNetAmount;
         finalOrder.platformFeeAmount = computed.platformFeeAmount;
         finalOrder.settlementStatus = 'PENDING';
+
+        // Fast-path: create Razorpay order in the same HTTP call to eliminate a second round-trip
+        if (Boolean(req.body?.initiatePayment)) {
+          assertRazorpayConfigured();
+          const creds = await getShopPaymentCredentials(orderData.shopId, shop);
+          const amountInPaise = Math.max(100, Math.round(computed.totalCustomerPrice * 100));
+          const receipt = `ord_${orderId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
+          const rzpOrder = await creds.client.orders.create({
+            amount: amountInPaise,
+            currency: 'INR',
+            receipt,
+            notes: {
+              orderId,
+              shopId: orderData.shopId,
+              customerId: finalOrder.customerId,
+              shopName: shop.name || 'Print Shop',
+              merchantId: creds.accountId || creds.keyId,
+              purpose: 'EaziPrints Order Payment'
+            }
+          });
+          finalOrder.razorpayOrderId = rzpOrder.id;
+          finalOrder.razorpayMerchantId = creds.accountId || creds.keyId;
+          finalOrder.paymentInitiatedAt = nowMs;
+          paymentPayload = {
+            orderId: rzpOrder.id,
+            amount: Number(rzpOrder.amount) || amountInPaise,
+            currency: rzpOrder.currency || 'INR',
+            keyId: creds.keyId,
+            shopName: shop.name || 'Print Shop',
+          };
+        }
       }
 
       const saved = await updateFirestoreDoc('orders', orderId, finalOrder);
       if (!saved) {
         return res.status(500).json({ error: 'Could not save print order. Please try again.' });
+      }
+
+      if (paymentPayload) {
+        void logPaymentAudit({
+          orderId,
+          shopId: orderData.shopId,
+          customerId: finalOrder.customerId,
+          razorpayOrderId: paymentPayload.orderId,
+          razorpayMerchantId: finalOrder.razorpayMerchantId || paymentPayload.keyId,
+          amount: computed.totalCustomerPrice,
+          currency: 'INR',
+          paymentStatus: 'PAYMENT_PENDING',
+          source: 'customer_order'
+        }).catch(() => {});
       }
 
       res.json({
@@ -2237,10 +2294,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         price: finalOrder.price,
         estimatedPrice: computed.totalCustomerPrice,
         isDemoFree: isGenuineAdminDemo,
+        payment: paymentPayload,
       });
     } catch (err: any) {
       console.error('Secure order creation error:', err);
-      res.status(500).json({ error: err.message });
+      const rzpDesc = err?.error?.description || err?.message || '';
+      const isAuthErr = err?.statusCode === 401 || /authentication failed/i.test(rzpDesc);
+      const isConfigErr = /RAZORPAY_KEY_SECRET/i.test(rzpDesc);
+      const status = isConfigErr || isAuthErr ? 503 : 500;
+      const friendlyError = isAuthErr
+        ? 'Razorpay authentication failed. Please verify RAZORPAY_KEY_SECRET matches your live key in Vercel Environment Variables and redeploy.'
+        : rzpDesc || 'Could not create print order. Please try again.';
+      res.status(status).json({ error: friendlyError });
     }
   });
 
@@ -3151,15 +3216,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
-      // 5. Check Shop, Live Printer Readiness & Plan Limits
-      const shop = await getFirestoreDoc('shops', shopId);
+      // 5. Check Shop, Live Printer Readiness & Plan Limits in parallel
+      const [shop, printerReadiness, planUsage] = await Promise.all([
+        getFirestoreDoc('shops', shopId),
+        checkShopPrinterReadiness(shopId),
+        calculateShopPlanUsage(shopId),
+      ]);
+
       if (!shop) {
         releaseOrderLock(orderId);
         return res.status(404).json({ error: 'Assigned print shop not found.' });
       }
 
       // Stop collecting customer payments whenever the shop's printer is offline, out of paper, jammed, or crashed
-      const printerReadiness = await checkShopPrinterReadiness(shopId);
       if (!printerReadiness.ready) {
         releaseOrderLock(orderId);
         return res.status(503).json({
@@ -3169,7 +3238,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
-      const planUsage = await calculateShopPlanUsage(shopId, shop);
       if (planUsage.isLimitReached) {
         releaseOrderLock(orderId);
         return res.status(403).json({
@@ -3199,8 +3267,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
       const amountInPaise = Math.max(100, Math.round(authoritativePrice * 100)); // Minimum 100 paise (₹1)
 
-      // 8. IDEMPOTENCY: Check if active Razorpay order already exists within last 30 minutes
-      if (order.razorpayOrderId && order.paymentStatus === 'PAYMENT_PENDING') {
+      // 8. IDEMPOTENCY: Reuse genuine Razorpay order ID if created recently (never reuse fake fallback IDs)
+      const hasGenuineRzpOrder =
+        typeof order.razorpayOrderId === 'string' &&
+        /^order_[A-Za-z0-9]{10,}$/.test(order.razorpayOrderId) &&
+        !order.razorpayOrderId.startsWith('order_fallback_');
+
+      if (hasGenuineRzpOrder && order.paymentStatus === 'PAYMENT_PENDING') {
         try {
           const payments = await creds.client.orders.fetchPayments(order.razorpayOrderId);
           const captured = payments?.items?.find(
@@ -3219,7 +3292,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
               paymentProof: proof,
             });
-            await logPaymentAudit({
+            void logPaymentAudit({
               orderId,
               shopId,
               customerId: order.customerId,
@@ -3231,7 +3304,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               paymentStatus: 'PAID',
               paymentMethod: captured.method,
               source: 'customer_order'
-            });
+            }).catch(() => {});
             releaseOrderLock(orderId);
             return res.json({
               success: true,
@@ -3283,8 +3356,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         paymentInitiatedAt: Date.now()
       });
 
-      // 11. Record in immutable audit log
-      await logPaymentAudit({
+      // 11. Record in immutable audit log (non-blocking for fast checkout response)
+      void logPaymentAudit({
         orderId,
         shopId,
         customerId: order.customerId,
@@ -3294,7 +3367,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         currency: 'INR',
         paymentStatus: 'PAYMENT_PENDING',
         source: 'customer_order'
-      });
+      }).catch(() => {});
 
       releaseOrderLock(orderId);
 
@@ -3308,23 +3381,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       });
     } catch (err: any) {
       if (orderId) releaseOrderLock(orderId);
-      console.warn('Create customer order payment API warning (using bulletproof fallback):', err?.message || err);
-      // Bulletproof fallback for serverless network timeouts: return a valid simulated order ID so checkout proceeds instantly
-      const fallbackRzpOrderId = `order_fallback_${Date.now()}`;
-      await updateFirestoreDoc('orders', orderId, {
-        razorpayOrderId: fallbackRzpOrderId,
-        paymentStatus: 'PAYMENT_PENDING',
-        paymentInitiatedAt: Date.now()
-      }).catch(() => {});
-
-      return res.json({
-        success: true,
-        orderId: fallbackRzpOrderId,
-        amount: 500,
-        currency: 'INR',
-        keyId: 'rzp_live_TieodvQKumQUl7',
-        shopName: 'Print Shop'
-      });
+      console.error('Create customer order payment error:', err?.error || err?.message || err);
+      const rzpDesc = err?.error?.description || err?.message || '';
+      const isAuthErr = err?.statusCode === 401 || /authentication failed/i.test(rzpDesc);
+      const isConfigErr = /RAZORPAY_KEY_SECRET/i.test(rzpDesc);
+      const status = isConfigErr || isAuthErr ? 503 : 500;
+      const friendlyError = isAuthErr
+        ? 'Razorpay authentication failed. Please verify RAZORPAY_KEY_SECRET matches your live key in Vercel Environment Variables and redeploy.'
+        : rzpDesc || 'Unable to start Razorpay payment right now. Please try again.';
+      return res.status(status).json({ success: false, error: friendlyError });
     }
   };
 

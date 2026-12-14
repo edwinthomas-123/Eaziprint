@@ -1,6 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   X,
   ChevronLeft,
@@ -16,7 +14,19 @@ import {
 } from 'lucide-react';
 import { PrintSettings } from '../types';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+let pdfjsLibPromise: Promise<typeof import('pdfjs-dist')> | null = null;
+async function getPdfJs() {
+  if (!pdfjsLibPromise) {
+    pdfjsLibPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([lib, workerMod]) => {
+      lib.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return lib;
+    });
+  }
+  return pdfjsLibPromise;
+}
 
 function safeDestroyPdf(pdfDoc: any) {
   try {
@@ -90,7 +100,7 @@ export function isImageFile(fileName?: string, fileType?: string): boolean {
  */
 export async function generateCompactPreviewPages(
   file: File,
-  maxPages = 2
+  maxPages = 1
 ): Promise<string[]> {
   try {
     if (isImageFile(file.name, file.type)) {
@@ -102,7 +112,7 @@ export async function generateCompactPreviewPages(
           el.onerror = reject;
           el.src = url;
         });
-        const maxDim = 540;
+        const maxDim = 380;
         const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(img.width * scale));
@@ -112,21 +122,21 @@ export async function generateCompactPreviewPages(
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        return [canvas.toDataURL('image/jpeg', 0.68)];
+        return [canvas.toDataURL('image/jpeg', 0.6)];
       } finally {
         URL.revokeObjectURL(url);
       }
     }
 
     if (isPdfFile(file.name, file.type)) {
-      const ab = await file.arrayBuffer();
+      const [ab, pdfjsLib] = await Promise.all([file.arrayBuffer(), getPdfJs()]);
       const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise;
       const out: string[] = [];
       const count = Math.min(pdf.numPages, maxPages);
       for (let p = 1; p <= count; p++) {
         const page = await pdf.getPage(p);
         const baseVp = page.getViewport({ scale: 1 });
-        const scale = Math.min(1.1, 480 / Math.max(baseVp.width, 1));
+        const scale = Math.min(0.95, 360 / Math.max(baseVp.width, 1));
         const vp = page.getViewport({ scale });
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(vp.width));
@@ -136,7 +146,7 @@ export async function generateCompactPreviewPages(
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport: vp, canvas } as any).promise;
-        out.push(canvas.toDataURL('image/jpeg', 0.65));
+        out.push(canvas.toDataURL('image/jpeg', 0.58));
       }
       safeDestroyPdf(pdf);
       return out;
@@ -159,7 +169,7 @@ interface PdfSheetPreviewProps {
  * Renders the actual PDF page inside a live A4 paper frame reflecting
  * Color/B&W, Portrait/Landscape, Fit-to-Page/Actual Size, and selected page range.
  */
-export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = ({
+export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
   file,
   settings,
   totalPages,
@@ -189,9 +199,8 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = ({
     setPageImageUrl('');
     setPageIdx(0);
 
-    file
-      .arrayBuffer()
-      .then((ab) => pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise)
+    Promise.all([file.arrayBuffer(), getPdfJs()])
+      .then(([ab, pdfjsLib]) => pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise)
       .then((doc) => {
         if (cancelled) {
           safeDestroyPdf(doc);
@@ -228,8 +237,8 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = ({
       .then((page: any) => {
         if (cancelled) return;
         const baseVp = page.getViewport({ scale: 1 });
-        const targetWidth = 420;
-        const scale = Math.min(2, Math.max(0.6, targetWidth / Math.max(baseVp.width, 1)));
+        const targetWidth = 260;
+        const scale = Math.min(1.5, Math.max(0.5, targetWidth / Math.max(baseVp.width, 1)));
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement('canvas');
@@ -338,7 +347,7 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = ({
       )}
     </div>
   );
-};
+});
 
 export interface FilePreviewSource {
   file?: File;
@@ -421,7 +430,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           }
 
           if (wantPdf) {
-            const ab = await source.file.arrayBuffer();
+            const [ab, pdfjsLib] = await Promise.all([source.file.arrayBuffer(), getPdfJs()]);
             const doc = await pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise;
             if (cancelled) {
               safeDestroyPdf(doc);
@@ -479,7 +488,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           }
 
           if (treatAsPdf) {
-            const ab = await blob.arrayBuffer();
+            const [ab, pdfjsLib] = await Promise.all([blob.arrayBuffer(), getPdfJs()]);
             const doc = await pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise;
             if (cancelled) {
               safeDestroyPdf(doc);

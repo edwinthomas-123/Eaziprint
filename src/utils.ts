@@ -1,4 +1,3 @@
-import { PDFDocument } from 'pdf-lib';
 import { Shop } from './types';
 
 export function isShopCurrentlyOpen(shop: Shop): boolean {
@@ -26,7 +25,10 @@ export async function getPdfPageCount(file: File): Promise<number> {
   const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   if (!isPdf) return 1;
   try {
-    const buffer = await file.arrayBuffer();
+    const [buffer, { PDFDocument }] = await Promise.all([
+      file.arrayBuffer(),
+      import('pdf-lib'),
+    ]);
     const pdf = await PDFDocument.load(buffer, { ignoreEncryption: true });
     return pdf.getPageCount();
   } catch (e) {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -17,8 +17,6 @@ import {
   LayoutGrid,
 } from 'lucide-react';
 import { getPdfPageCount, parsePageRange } from '../utils';
-import { IDCardPrintWorkflow } from '../components/IDCardPrintWorkflow';
-import { CollagePrintWorkflow } from '../components/CollagePrintWorkflow';
 import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
@@ -35,6 +33,13 @@ import {
   isPdfFile,
 } from '../components/FilePreviewModal';
 
+const IDCardPrintWorkflow = lazy(() =>
+  import('../components/IDCardPrintWorkflow').then((m) => ({ default: m.IDCardPrintWorkflow }))
+);
+const CollagePrintWorkflow = lazy(() =>
+  import('../components/CollagePrintWorkflow').then((m) => ({ default: m.CollagePrintWorkflow }))
+);
+
 export type UploadFile = {
   id: string;
   file: File;
@@ -50,8 +55,18 @@ export function Upload() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [shop, setShop] = useState<Shop | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [shop, setShop] = useState<Shop | null>(() => {
+    const passedShop = (location.state as any)?.shop as Shop | undefined;
+    if (passedShop && passedShop.id === shopId) return passedShop;
+    if (shopId && shopId !== 'demo-local-shop') {
+      try {
+        const cached = sessionStorage.getItem(`eaziprints_shop_${shopId}`);
+        if (cached) return JSON.parse(cached) as Shop;
+      } catch {}
+    }
+    return null;
+  });
+  const [loading, setLoading] = useState<boolean>(() => !shop);
   const [processingFiles, setProcessingFiles] = useState(false);
   const [activeTab, setActiveTab] = useState<'upload' | 'idcard' | 'collage'>('upload');
   const [copiesInputs, setCopiesInputs] = useState<Record<string, string>>({});
@@ -85,7 +100,7 @@ export function Upload() {
 
   useEffect(() => {
     const isDemoCounting = Boolean(shop?.testDemoUntil && shop.testDemoUntil > Date.now());
-    const intervalMs = isDemoCounting ? 1000 : 5000;
+    const intervalMs = isDemoCounting ? 1000 : 15000;
     const t = setInterval(() => setNowTick(Date.now()), intervalMs);
     return () => clearInterval(t);
   }, [shop?.testDemoUntil]);
@@ -181,12 +196,16 @@ export function Upload() {
       try {
         const docSnap = await getDoc(doc(db, 'shops', shopId));
         if (docSnap.exists()) {
-          setShop({ id: docSnap.id, ...docSnap.data() } as Shop);
+          const loadedShop = { id: docSnap.id, ...docSnap.data() } as Shop;
+          setShop(loadedShop);
+          try {
+            sessionStorage.setItem(`eaziprints_shop_${shopId}`, JSON.stringify(loadedShop));
+          } catch {}
         } else {
           setError('Shop not found.');
         }
       } catch {
-        setError('Could not load shop details.');
+        if (!shop) setError('Could not load shop details.');
       } finally {
         setLoading(false);
       }
@@ -236,21 +255,22 @@ export function Upload() {
     }
 
     setProcessingFiles(true);
-    const newUploads: UploadFile[] = [];
-    for (const file of validFiles) {
-      const pagesCount = await getPdfPageCount(file);
-      let previewUrl: string | undefined;
-      if (file.type.startsWith('image/')) {
-        previewUrl = URL.createObjectURL(file);
-      }
-      newUploads.push({
-        id: Math.random().toString(36).substring(7),
-        file,
-        pagesCount,
-        settings: { ...defaultSettings },
-        previewUrl,
-      });
-    }
+    const newUploads: UploadFile[] = await Promise.all(
+      validFiles.map(async (file) => {
+        const pagesCount = await getPdfPageCount(file);
+        let previewUrl: string | undefined;
+        if (file.type.startsWith('image/')) {
+          previewUrl = URL.createObjectURL(file);
+        }
+        return {
+          id: Math.random().toString(36).substring(7),
+          file,
+          pagesCount,
+          settings: { ...defaultSettings },
+          previewUrl,
+        };
+      })
+    );
     setUploadFiles((prev) => [...prev, ...newUploads]);
     setProcessingFiles(false);
     e.target.value = '';
@@ -369,54 +389,65 @@ export function Upload() {
     setActiveTab('upload');
   };
 
-  const calculateFilePrice = (uf: UploadFile) => {
-    if (!shop) return 0;
+  const { rawFilePrices, priceDistribution } = useMemo(() => {
+    if (!shop || uploadFiles.length === 0) {
+      return {
+        rawFilePrices: [] as number[],
+        priceDistribution: applyPlatformPriceDistribution([]),
+      };
+    }
+
     const pricing = shop.pricing || {
       bwBase: 2,
       bwDoubleSide: 3,
       colorBase: 10,
       colorDoubleSide: 15,
     };
-    const { settings, pagesCount } = uf;
-    let pagesToPrint = pagesCount;
-    if (settings.pages && settings.pages.toLowerCase() !== 'all') {
-      pagesToPrint = parsePageRange(settings.pages, pagesCount);
-    }
 
-    const isColor = settings.color === 'Color';
-    const isDouble = settings.sides === 'Double';
+    let totalColorPages = 0;
+    let totalBwPages = 0;
+    const perFilePages = uploadFiles.map((uf) => {
+      let pagesToPrint = uf.pagesCount;
+      if (uf.settings.pages && uf.settings.pages.toLowerCase() !== 'all') {
+        pagesToPrint = parsePageRange(uf.settings.pages, uf.pagesCount);
+      }
+      const weighted = pagesToPrint * uf.settings.copies;
+      if (uf.settings.color === 'Color') totalColorPages += weighted;
+      else totalBwPages += weighted;
+      return pagesToPrint;
+    });
 
-    const totalMatchingPages = uploadFiles
-      .filter((f) => (f.settings.color === 'Color') === isColor)
-      .reduce((acc, f) => {
-        let p = f.pagesCount;
-        if (f.settings.pages && f.settings.pages.toLowerCase() !== 'all') {
-          p = parsePageRange(f.settings.pages, f.pagesCount);
-        }
-        return acc + p * f.settings.copies;
-      }, 0);
+    const raw = uploadFiles.map((uf, idx) => {
+      const { settings } = uf;
+      const pagesToPrint = perFilePages[idx];
+      const isColor = settings.color === 'Color';
+      const isDouble = settings.sides === 'Double';
+      const totalMatchingPages = isColor ? totalColorPages : totalBwPages;
 
-    let sheetPrice = 0;
-    if (isColor) {
-      const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
-      const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
-      const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
-      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
-      sheetPrice = isDouble ? pricing.colorDoubleSide || base * 1.5 : base;
-    } else {
-      const p1 = pricing.bwPage1 ?? pricing.bwBase ?? 5;
-      const p2 = pricing.bwPage2To15 ?? pricing.bwBase ?? 3;
-      const p16 = pricing.bwPage16Plus ?? pricing.bwBase ?? 2;
-      const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
-      sheetPrice = isDouble ? pricing.bwDoubleSide || base * 1.5 : base;
-    }
+      let sheetPrice = 0;
+      if (isColor) {
+        const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
+        const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
+        const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+        const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+        sheetPrice = isDouble ? pricing.colorDoubleSide || base * 1.5 : base;
+      } else {
+        const p1 = pricing.bwPage1 ?? pricing.bwBase ?? 5;
+        const p2 = pricing.bwPage2To15 ?? pricing.bwBase ?? 3;
+        const p16 = pricing.bwPage16Plus ?? pricing.bwBase ?? 2;
+        const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
+        sheetPrice = isDouble ? pricing.bwDoubleSide || base * 1.5 : base;
+      }
 
-    const sheets = isDouble ? Math.ceil(pagesToPrint / 2) : pagesToPrint;
-    return sheetPrice * sheets * settings.copies;
-  };
+      const sheets = isDouble ? Math.ceil(pagesToPrint / 2) : pagesToPrint;
+      return sheetPrice * sheets * settings.copies;
+    });
 
-  const rawFilePrices = uploadFiles.map((uf) => calculateFilePrice(uf));
-  const priceDistribution = applyPlatformPriceDistribution(rawFilePrices);
+    return {
+      rawFilePrices: raw,
+      priceDistribution: applyPlatformPriceDistribution(raw),
+    };
+  }, [shop, uploadFiles]);
 
   const handleContinue = () => {
     if (uploadFiles.length === 0) return;
@@ -433,8 +464,8 @@ export function Upload() {
       fileType: uf.file.type || 'application/octet-stream',
       pagesCount: uf.pagesCount,
       settings: uf.settings,
-      price: priceDistribution.adjustedFilePrices[idx] ?? calculateFilePrice(uf),
-      shopPrice: priceDistribution.rawFilePrices[idx] ?? calculateFilePrice(uf),
+      price: priceDistribution.adjustedFilePrices[idx] ?? rawFilePrices[idx] ?? 0,
+      shopPrice: priceDistribution.rawFilePrices[idx] ?? rawFilePrices[idx] ?? 0,
       fileUrl: '',
       filePath: '',
       isIdCard: uf.isIdCard,
@@ -443,6 +474,7 @@ export function Upload() {
     navigate(`/shop/${shopId}/review`, {
       state: {
         uploadFiles: filesForReview,
+        shop,
         price: priceDistribution.customerTotal,
         shopNetAmount: priceDistribution.shopNetTotal,
         platformFeeAmount: priceDistribution.platformFee,
@@ -554,19 +586,35 @@ export function Upload() {
 
       {/* ID Card Mode */}
       {activeTab === 'idcard' && (
-        <IDCardPrintWorkflow
-          onComplete={handleIDCardComplete}
-          onCancel={() => setActiveTab('upload')}
-        />
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center p-12 bg-white rounded-2xl border border-slate-200">
+              <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+            </div>
+          }
+        >
+          <IDCardPrintWorkflow
+            onComplete={handleIDCardComplete}
+            onCancel={() => setActiveTab('upload')}
+          />
+        </Suspense>
       )}
 
       {/* Collage Mode */}
       {activeTab === 'collage' && (
-        <CollagePrintWorkflow
-          shop={shop}
-          onComplete={handleCollageComplete}
-          onCancel={() => setActiveTab('upload')}
-        />
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center p-12 bg-white rounded-2xl border border-slate-200">
+              <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+            </div>
+          }
+        >
+          <CollagePrintWorkflow
+            shop={shop}
+            onComplete={handleCollageComplete}
+            onCancel={() => setActiveTab('upload')}
+          />
+        </Suspense>
       )}
 
       {/* Standard Document Mode */}

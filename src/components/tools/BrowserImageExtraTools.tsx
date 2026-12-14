@@ -62,7 +62,8 @@ export function BrowserImageExtraTool({ toolId, title, desc, onBack }: Props) {
   const [brightness, setBrightness] = useState(120);
   const [contrast, setContrast] = useState(110);
   const [blurPct, setBlurPct] = useState({ x: 20, y: 40, w: 60, h: 20 });
-  const [gridCols, setGridCols] = useState<2 | 3>(2);
+  const [gridSlots, setGridSlots] = useState<2 | 4 | 6 | 8 | 9 | 12>(4);
+  const [collageFitMode, setCollageFitMode] = useState<'fit' | 'fill'>('fit');
   const [tileGrid, setTileGrid] = useState<2 | 3>(2);
   const [svgScale, setSvgScale] = useState<number>(3);
   const [palette, setPalette] = useState<{ hex: string; cmyk: string }[]>([]);
@@ -161,14 +162,21 @@ export function BrowserImageExtraTool({ toolId, title, desc, onBack }: Props) {
 
     if (toolId === 'img-grid-collage') {
       const pageW = 1200;
-      const pageH = 1600;
+      const pageH = 1697; // A4 portrait ratio
       canvas.width = pageW;
       canvas.height = pageH;
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, pageW, pageH);
       const gap = 24;
-      const cols = gridCols;
-      const rows = gridCols;
+      const gridMap: Record<2 | 4 | 6 | 8 | 9 | 12, { cols: number; rows: number }> = {
+        2: { cols: 1, rows: 2 },
+        4: { cols: 2, rows: 2 },
+        6: { cols: 2, rows: 3 },
+        8: { cols: 2, rows: 4 },
+        9: { cols: 3, rows: 3 },
+        12: { cols: 3, rows: 4 },
+      };
+      const { cols, rows } = gridMap[gridSlots];
       const cellW = (pageW - gap * (cols + 1)) / cols;
       const cellH = (pageH - gap * (rows + 1)) / rows;
       const loadImgs = files.slice(0, cols * rows).map(
@@ -188,10 +196,20 @@ export function BrowserImageExtraTool({ toolId, title, desc, onBack }: Props) {
           const c = idx % cols;
           const x = gap + c * (cellW + gap);
           const y = gap + r * (cellH + gap);
-          const scale = Math.max(cellW / item.width, cellH / item.height);
-          const sw = cellW / scale;
-          const sh = cellH / scale;
-          ctx.drawImage(item, (item.width - sw) / 2, (item.height - sh) / 2, sw, sh, x, y, cellW, cellH);
+          if (collageFitMode === 'fill') {
+            const scale = Math.max(cellW / item.width, cellH / item.height);
+            const sw = cellW / scale;
+            const sh = cellH / scale;
+            ctx.drawImage(item, (item.width - sw) / 2, (item.height - sh) / 2, sw, sh, x, y, cellW, cellH);
+          } else {
+            // Default: show 100% full image inside its own equal area with zero cropping
+            const scale = Math.min(cellW / item.width, cellH / item.height);
+            const dw = item.width * scale;
+            const dh = item.height * scale;
+            const dx = x + (cellW - dw) / 2;
+            const dy = y + (cellH - dh) / 2;
+            ctx.drawImage(item, dx, dy, dw, dh);
+          }
         }
       });
       return;
@@ -285,7 +303,8 @@ export function BrowserImageExtraTool({ toolId, title, desc, onBack }: Props) {
     brightness,
     contrast,
     blurPct,
-    gridCols,
+    gridSlots,
+    collageFitMode,
     svgScale,
   ]);
 
@@ -460,20 +479,66 @@ export function BrowserImageExtraTool({ toolId, title, desc, onBack }: Props) {
         </div>
       )}
 
-      {(toolId === 'img-grid-collage' || toolId === 'img-poster-tile') && (
+      {toolId === 'img-grid-collage' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-2">
+            {([2, 4, 6, 8, 9, 12] as const).map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setGridSlots(n)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
+                  gridSlots === n
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                1/{n} ({n} per page)
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-slate-600">Image Fit:</span>
+            <button
+              type="button"
+              onClick={() => setCollageFitMode('fit')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                collageFitMode === 'fit'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              Full Image (No Crop)
+            </button>
+            <button
+              type="button"
+              onClick={() => setCollageFitMode('fill')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                collageFitMode === 'fill'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              Crop to Fill
+            </button>
+          </div>
+        </div>
+      )}
+
+      {toolId === 'img-poster-tile' && (
         <div className="flex gap-2">
           {([2, 3] as const).map((n) => (
             <button
               key={n}
               type="button"
-              onClick={() => (toolId === 'img-grid-collage' ? setGridCols(n) : setTileGrid(n))}
+              onClick={() => setTileGrid(n)}
               className={`px-4 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
-                (toolId === 'img-grid-collage' ? gridCols : tileGrid) === n
+                tileGrid === n
                   ? 'bg-indigo-600 text-white border-indigo-600'
                   : 'border-slate-200'
               }`}
             >
-              {n}×{n} Grid ({n * n} {toolId === 'img-poster-tile' ? 'A4 sheets' : 'slots'})
+              {n}×{n} Grid ({n * n} A4 sheets)
             </button>
           ))}
         </div>

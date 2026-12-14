@@ -49,8 +49,10 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
   const [currentSheetIndex, setCurrentSheetIndex] = useState<number>(0);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   
-  // File input ref
+  // File input & live preview canvas refs
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   // Compute effective images per page
   const effectivePerPage = useMemo(() => {
@@ -214,6 +216,223 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     return baseRate * totalSheets * copies;
   }, [shop, totalSheets, copies, colorMode, paperSize, paperType]);
 
+  const getPageDimensionsMm = (
+    size: 'A4' | 'A3' | '6x4 Photo',
+    ori: 'Portrait' | 'Landscape'
+  ) => {
+    let pageW = ori === 'Portrait' ? 210 : 297;
+    let pageH = ori === 'Portrait' ? 297 : 210;
+    if (size === 'A3') {
+      pageW = ori === 'Portrait' ? 297 : 420;
+      pageH = ori === 'Portrait' ? 420 : 297;
+    } else if (size === '6x4 Photo') {
+      pageW = ori === 'Portrait' ? 101.6 : 152.4;
+      pageH = ori === 'Portrait' ? 152.4 : 101.6;
+    }
+    return { pageW, pageH };
+  };
+
+  const loadCachedImage = (imgItem: CollageImage): Promise<HTMLImageElement> => {
+    const existing = imageCacheRef.current.get(imgItem.dataUrl);
+    if (existing && existing.complete && existing.naturalWidth > 0) {
+      return Promise.resolve(existing);
+    }
+    return new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        imageCacheRef.current.set(imgItem.dataUrl, img);
+        resolve(img);
+      };
+      img.onerror = reject;
+      img.src = imgItem.dataUrl;
+    });
+  };
+
+  // Shared WYSIWYG sheet renderer used by BOTH Live Print Sheet Preview and final PDF export
+  const renderSheetToCanvas = async (
+    canvas: HTMLCanvasElement,
+    sheetImgs: CollageImage[],
+    options: {
+      scaleFactor: number;
+      showSlotGuides: boolean;
+    }
+  ) => {
+    const { pageW, pageH } = getPageDimensionsMm(paperSize, orientation);
+    const { scaleFactor, showSlotGuides } = options;
+    const canvasW = Math.round(pageW * scaleFactor);
+    const canvasH = Math.round(pageH * scaleFactor);
+
+    if (canvas.width !== canvasW || canvas.height !== canvasH) {
+      canvas.width = canvasW;
+      canvas.height = canvasH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not initialize canvas context');
+
+    // Clear canvas with crisp white paper background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    const { cols, rows } = gridLayout;
+
+    // Margins and gaps in pixels
+    const marginPx = borderStyle === 'none' ? 0 : Math.round(6 * scaleFactor);
+    const gapPx = borderStyle === 'none' ? 0 : Math.round(4 * scaleFactor);
+
+    const availableW = canvasW - marginPx * 2 - (cols - 1) * gapPx;
+    const availableH = canvasH - marginPx * 2 - (rows - 1) * gapPx;
+
+    const cellW = availableW / cols;
+    const cellH = availableH / rows;
+    const totalSlots = Math.max(effectivePerPage, sheetImgs.length);
+
+    // Preload all images on this sheet in parallel
+    const loadedImgs = await Promise.all(
+      sheetImgs.map((item) => loadCachedImage(item).catch(() => null))
+    );
+
+    for (let idx = 0; idx < totalSlots; idx++) {
+      const colIdx = idx % cols;
+      const rowIdx = Math.floor(idx / cols);
+      if (rowIdx >= rows) break;
+
+      const cellX = marginPx + colIdx * (cellW + gapPx);
+      const cellY = marginPx + rowIdx * (cellH + gapPx);
+      const imgItem = sheetImgs[idx];
+      const imgEl = loadedImgs[idx];
+
+      if (!imgItem || !imgEl) {
+        if (showSlotGuides) {
+          ctx.save();
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(cellX, cellY, cellW, cellH);
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.lineWidth = Math.max(1, scaleFactor * 0.4);
+          ctx.setLineDash([scaleFactor * 2, scaleFactor * 1.5]);
+          ctx.strokeRect(cellX + 1, cellY + 1, cellW - 2, cellH - 2);
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = `600 ${Math.max(10, Math.round(Math.min(cellW, cellH) * 0.12))}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Empty', cellX + cellW / 2, cellY + cellH / 2);
+          ctx.restore();
+        }
+        continue;
+      }
+
+      ctx.save();
+
+      if (borderStyle === 'polaroid') {
+        const cardPad = Math.round(3 * scaleFactor);
+        const cardBottomPad = Math.round(8 * scaleFactor);
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.08)';
+        ctx.shadowBlur = 6;
+        ctx.fillRect(cellX, cellY, cellW, cellH);
+        ctx.shadowColor = 'transparent';
+
+        if (showSlotGuides) {
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.lineWidth = Math.max(1, scaleFactor * 0.35);
+          ctx.strokeRect(cellX, cellY, cellW, cellH);
+        }
+
+        const photoAreaX = cellX + cardPad;
+        const photoAreaY = cellY + cardPad;
+        const photoAreaW = Math.max(1, cellW - cardPad * 2);
+        const photoAreaH = Math.max(1, cellH - cardPad - cardBottomPad);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(photoAreaX, photoAreaY, photoAreaW, photoAreaH);
+
+        ctx.beginPath();
+        ctx.rect(photoAreaX, photoAreaY, photoAreaW, photoAreaH);
+        ctx.clip();
+
+        drawImageInBox(
+          ctx,
+          imgEl,
+          photoAreaX,
+          photoAreaY,
+          photoAreaW,
+          photoAreaH,
+          fitMode,
+          imgItem.rotation,
+          colorMode
+        );
+      } else {
+        // Subtle light slot boundary on live preview only (printed PDF stays pure white)
+        if (showSlotGuides) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(cellX, cellY, cellW, cellH);
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.lineWidth = Math.max(1, scaleFactor * 0.35);
+          ctx.strokeRect(cellX, cellY, cellW, cellH);
+        }
+
+        // Small breathing room inside cell in 'fit' mode (except edge-to-edge) so full images stay crisp inside their own equal area
+        const innerPad =
+          fitMode === 'fit' && borderStyle === 'neat'
+            ? Math.round(1.2 * scaleFactor)
+            : 0;
+        const boxX = cellX + innerPad;
+        const boxY = cellY + innerPad;
+        const boxW = Math.max(1, cellW - innerPad * 2);
+        const boxH = Math.max(1, cellH - innerPad * 2);
+
+        ctx.beginPath();
+        ctx.rect(boxX, boxY, boxW, boxH);
+        ctx.clip();
+
+        drawImageInBox(
+          ctx,
+          imgEl,
+          boxX,
+          boxY,
+          boxW,
+          boxH,
+          fitMode,
+          imgItem.rotation,
+          colorMode
+        );
+      }
+
+      ctx.restore();
+    }
+  };
+
+  // Keep Live Print Sheet Preview synced pixel-for-pixel with the PDF renderer
+  useEffect(() => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || images.length === 0) return;
+
+    let cancelled = false;
+    renderSheetToCanvas(canvas, currentSheetImages, {
+      scaleFactor: 3,
+      showSlotGuides: true,
+    }).catch((err) => {
+      if (!cancelled) console.warn('Live collage preview render note:', err);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    images,
+    currentSheetImages,
+    effectivePerPage,
+    gridLayout,
+    paperSize,
+    orientation,
+    borderStyle,
+    fitMode,
+    colorMode,
+  ]);
+
   // Generate high-resolution PDF for all collage sheets
   const handleGenerateCollage = async () => {
     if (images.length === 0) {
@@ -225,17 +444,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     const toastId = toast.loading('Rendering high-resolution collage print sheets...');
 
     try {
-      // Dimensions in mm
-      let pageW = orientation === 'Portrait' ? 210 : 297;
-      let pageH = orientation === 'Portrait' ? 297 : 210;
-      
-      if (paperSize === 'A3') {
-        pageW = orientation === 'Portrait' ? 297 : 420;
-        pageH = orientation === 'Portrait' ? 420 : 297;
-      } else if (paperSize === '6x4 Photo') {
-        pageW = orientation === 'Portrait' ? 101.6 : 152.4;
-        pageH = orientation === 'Portrait' ? 152.4 : 101.6;
-      }
+      const { pageW, pageH } = getPageDimensionsMm(paperSize, orientation);
 
       const pdf = new jsPDF({
         orientation: orientation === 'Portrait' ? 'p' : 'l',
@@ -243,18 +452,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
         format: [pageW, pageH]
       });
 
-      // Canvas for rendering each page at crisp high-res 150-200 DPI
-      const scaleFactor = 6; // 1mm = 6px -> ~150 DPI
-      const canvasW = Math.round(pageW * scaleFactor);
-      const canvasH = Math.round(pageH * scaleFactor);
-
+      // Offscreen high-resolution canvas (~150 DPI)
       const canvas = document.createElement('canvas');
-      canvas.width = canvasW;
-      canvas.height = canvasH;
-      const ctx = canvas.getContext('2d');
-
-      if (!ctx) throw new Error('Could not initialize canvas context');
-
       let firstPagePreviewUrl = '';
 
       for (let s = 0; s < totalSheets; s++) {
@@ -262,76 +461,11 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
           pdf.addPage([pageW, pageH], orientation === 'Portrait' ? 'p' : 'l');
         }
 
-        // Clear canvas with white background
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvasW, canvasH);
-
         const sheetImgs = images.slice(s * effectivePerPage, (s + 1) * effectivePerPage);
-        const { cols, rows } = gridLayout;
-
-        // Margins and gap in pixels
-        const marginPx = borderStyle === 'none' ? 0 : Math.round(6 * scaleFactor);
-        const gapPx = borderStyle === 'none' ? 0 : Math.round(4 * scaleFactor);
-
-        const availableW = canvasW - (marginPx * 2) - ((cols - 1) * gapPx);
-        const availableH = canvasH - (marginPx * 2) - ((rows - 1) * gapPx);
-
-        const cellW = availableW / cols;
-        const cellH = availableH / rows;
-
-        // Render each image in its grid box
-        for (let idx = 0; idx < sheetImgs.length; idx++) {
-          const imgItem = sheetImgs[idx];
-          const colIdx = idx % cols;
-          const rowIdx = Math.floor(idx / cols);
-
-          const cellX = marginPx + colIdx * (cellW + gapPx);
-          const cellY = marginPx + rowIdx * (cellH + gapPx);
-
-          // Load image element
-          const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const img = new Image();
-            img.crossOrigin = 'anonymous';
-            img.onload = () => resolve(img);
-            img.onerror = reject;
-            img.src = imgItem.dataUrl;
-          });
-
-          ctx.save();
-
-          // Polaroid border effect
-          if (borderStyle === 'polaroid') {
-            const cardPad = Math.round(3 * scaleFactor);
-            const cardBottomPad = Math.round(8 * scaleFactor);
-
-            ctx.fillStyle = '#f8fafc';
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.08)';
-            ctx.shadowBlur = 6;
-            ctx.fillRect(cellX, cellY, cellW, cellH);
-            ctx.shadowColor = 'transparent';
-
-            // Inner photo area
-            const photoAreaX = cellX + cardPad;
-            const photoAreaY = cellY + cardPad;
-            const photoAreaW = cellW - (cardPad * 2);
-            const photoAreaH = cellH - cardPad - cardBottomPad;
-
-            ctx.beginPath();
-            ctx.rect(photoAreaX, photoAreaY, photoAreaW, photoAreaH);
-            ctx.clip();
-
-            drawImageInBox(ctx, imgEl, photoAreaX, photoAreaY, photoAreaW, photoAreaH, fitMode, imgItem.rotation, colorMode);
-          } else {
-            // Standard / Neat grid cell
-            ctx.beginPath();
-            ctx.rect(cellX, cellY, cellW, cellH);
-            ctx.clip();
-
-            drawImageInBox(ctx, imgEl, cellX, cellY, cellW, cellH, fitMode, imgItem.rotation, colorMode);
-          }
-
-          ctx.restore();
-        }
+        await renderSheetToCanvas(canvas, sheetImgs, {
+          scaleFactor: 6,
+          showSlotGuides: false,
+        });
 
         // Export page image to PDF
         const pageDataUrl = canvas.toDataURL('image/jpeg', 0.92);
@@ -393,9 +527,11 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
       ctx.filter = 'none';
     }
 
+    const natW = img.naturalWidth || img.width || 1;
+    const natH = img.naturalHeight || img.height || 1;
     const isRotated90 = rotation === 90 || rotation === 270;
-    const origW = isRotated90 ? img.height : img.width;
-    const origH = isRotated90 ? img.width : img.height;
+    const origW = isRotated90 ? natH : natW;
+    const origH = isRotated90 ? natW : natH;
 
     let scale = 1;
     if (mode === 'fill') {
@@ -411,6 +547,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     const centerY = by + bh / 2;
 
     ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.translate(centerX, centerY);
     if (rotation !== 0) {
       ctx.rotate((rotation * Math.PI) / 180);
@@ -528,7 +666,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                         src={img.dataUrl} 
                         alt={img.name} 
                         style={{ transform: `rotate(${img.rotation}deg)` }}
-                        className="w-full h-full object-cover transition-transform duration-200"
+                        className="w-full h-full object-contain bg-white p-0.5 transition-transform duration-200"
                       />
                       <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.2 rounded-md">
                         #{idx + 1}
@@ -609,7 +747,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                   >
                     <span className="text-base font-black leading-none">{num}</span>
                     <span className="text-[9px] uppercase tracking-wider opacity-90">
-                      {num === 1 ? 'Photo' : 'Photos'}
+                      {num === 1 ? 'Full' : `1/${num} Area`}
                     </span>
                   </button>
                 );
@@ -699,9 +837,9 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                     className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
                       fitMode === 'fit' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
                     }`}
-                    title="Keep full image visible without cropping"
+                    title="Show complete uncropped image inside its own equal area"
                   >
-                    Fit (Full)
+                    Full Image
                   </button>
                   <button
                     type="button"
@@ -709,9 +847,9 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                     className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
                       fitMode === 'fill' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
                     }`}
-                    title="Crop equally to fill entire box"
+                    title="Crop edges to fill the entire cell"
                   >
-                    Fill (Crop)
+                    Crop to Fill
                   </button>
                 </div>
               </div>
@@ -907,7 +1045,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
               )}
             </div>
 
-            {/* The Sheet Canvas Container */}
+            {/* The Sheet Canvas Container (Exact WYSIWYG preview matching the printed PDF) */}
             <div className="bg-slate-100 rounded-xl p-3 flex items-center justify-center min-h-[300px] border border-slate-200/70">
               {images.length === 0 ? (
                 <div className="text-center text-slate-400 p-6">
@@ -916,55 +1054,16 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                   <p className="text-[11px] mt-0.5">Upload photos above to preview layout</p>
                 </div>
               ) : (
-                <div 
-                  className={`bg-white shadow-md border border-slate-200 transition-all duration-300 w-full rounded-sm overflow-hidden p-2 relative ${
-                    orientation === 'Portrait' ? 'aspect-[210/297] max-w-[280px]' : 'aspect-[297/210] max-w-[340px]'
+                <div
+                  className={`bg-white shadow-md border border-slate-200 rounded-sm overflow-hidden w-full ${
+                    orientation === 'Portrait' ? 'max-w-[300px]' : 'max-w-[360px]'
                   }`}
-                  style={{
-                    filter: colorMode === 'Black & White' ? 'grayscale(100%)' : 'none'
-                  }}
                 >
-                  {/* Grid layout inside sheet */}
-                  <div 
-                    className="w-full h-full grid"
-                    style={{
-                      gridTemplateColumns: `repeat(${gridLayout.cols}, minmax(0, 1fr))`,
-                      gridTemplateRows: `repeat(${gridLayout.rows}, minmax(0, 1fr))`,
-                      gap: borderStyle === 'none' ? '0px' : '4px'
-                    }}
-                  >
-                    {currentSheetImages.map((img, i) => (
-                      <div 
-                        key={img.id}
-                        className={`w-full h-full flex items-center justify-center overflow-hidden relative ${
-                          borderStyle === 'polaroid' 
-                            ? 'bg-slate-50 p-1 pb-3 shadow-2xs border border-slate-100' 
-                            : 'bg-slate-50'
-                        }`}
-                      >
-                        <img 
-                          src={img.dataUrl} 
-                          alt="preview"
-                          style={{
-                            transform: `rotate(${img.rotation}deg)`
-                          }}
-                          className={`w-full h-full ${
-                            fitMode === 'fill' ? 'object-cover' : 'object-contain'
-                          }`}
-                        />
-                      </div>
-                    ))}
-                    
-                    {/* Fill empty cells with clean placeholder if sheet is partially filled */}
-                    {Array.from({ length: Math.max(0, effectivePerPage - currentSheetImages.length) }).map((_, emptyIdx) => (
-                      <div 
-                        key={`empty-${emptyIdx}`}
-                        className="w-full h-full border border-dashed border-slate-200 bg-slate-50/40 rounded flex items-center justify-center text-[10px] text-slate-300 font-medium"
-                      >
-                        Empty
-                      </div>
-                    ))}
-                  </div>
+                  <canvas
+                    ref={previewCanvasRef}
+                    className="block w-full h-auto"
+                    aria-label="Live Print Sheet Preview"
+                  />
                 </div>
               )}
             </div>
