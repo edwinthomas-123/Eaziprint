@@ -48,6 +48,36 @@ try {
 
 import React, { Component, ReactNode } from 'react';
 
+function isDynamicChunkError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('ChunkLoadError')
+  );
+}
+
+function reloadOnceForStaleChunks(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const lastReload = Number(sessionStorage.getItem('eaziprints_chunk_reload_ts') || '0');
+    if (Date.now() - lastReload > 15_000) {
+      sessionStorage.setItem('eaziprints_chunk_reload_ts', String(Date.now()));
+      window.location.reload();
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    reloadOnceForStaleChunks();
+  });
+}
+
 interface ErrorBoundaryProps {
   children?: ReactNode;
 }
@@ -72,11 +102,14 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error('[EaziPrints] Startup rendering error:', error, errorInfo);
+    if (isDynamicChunkError(error)) {
+      reloadOnceForStaleChunks();
+    }
   }
 
   handleReload = () => {
     try {
-      sessionStorage.clear();
+      sessionStorage.removeItem('eaziprints_chunk_reload_ts');
     } catch (_) {}
     window.location.reload();
   };

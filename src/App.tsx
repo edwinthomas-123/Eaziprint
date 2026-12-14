@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState, ComponentType } from 'react';
 import { BrowserRouter, HashRouter, Routes, Route, Link, useLocation, useNavigate } from 'react-router-dom';
 import { Toaster, toast } from 'react-hot-toast';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -15,44 +15,88 @@ import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
 import { unlockPageScroll } from './utils/razorpay';
+import { Track } from './pages/Track';
+
+function isChunkLoadError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('ChunkLoadError')
+  );
+}
+
+/**
+ * Resilient React.lazy wrapper: retries once on brief mobile network blips,
+ * and if a fresh Vercel deploy replaced old chunk hashes, automatically reloads
+ * once (guarded by a 15s cooldown) so users never see an error screen.
+ */
+function lazyWithRetry<T extends ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (firstErr) {
+      if (!isChunkLoadError(firstErr)) throw firstErr;
+      // Retry once after a short delay (handles brief mobile reconnect after UPI switch)
+      await new Promise((r) => setTimeout(r, 350));
+      try {
+        return await factory();
+      } catch (secondErr) {
+        if (typeof window !== 'undefined' && isChunkLoadError(secondErr)) {
+          try {
+            const lastReload = Number(sessionStorage.getItem('eaziprints_chunk_reload_ts') || '0');
+            if (Date.now() - lastReload > 15_000) {
+              sessionStorage.setItem('eaziprints_chunk_reload_ts', String(Date.now()));
+              window.location.reload();
+              return new Promise<{ default: T }>(() => {});
+            }
+          } catch {}
+        }
+        throw secondErr;
+      }
+    }
+  });
+}
 
 // Route-level code splitting so scanning a Counter QR (/shop/:shopId/upload)
 // downloads only the tiny core shell + Upload page instead of all 36 pages.
-const Home = lazy(() => import('./pages/Home').then((m) => ({ default: m.Home })));
-const ShopProfile = lazy(() => import('./pages/ShopProfile').then((m) => ({ default: m.ShopProfile })));
-const Upload = lazy(() => import('./pages/Upload').then((m) => ({ default: m.Upload })));
-const Review = lazy(() => import('./pages/Review').then((m) => ({ default: m.Review })));
-const Track = lazy(() => import('./pages/Track').then((m) => ({ default: m.Track })));
-const Profile = lazy(() => import('./pages/Profile').then((m) => ({ default: m.Profile })));
-const ShopDashboard = lazy(() => import('./pages/ShopDashboard').then((m) => ({ default: m.ShopDashboard })));
-const ShopSetup = lazy(() => import('./pages/ShopSetup').then((m) => ({ default: m.ShopSetup })));
-const Tools = lazy(() => import('./pages/Tools').then((m) => ({ default: m.Tools })));
-const OrderCoverPage = lazy(() => import('./pages/OrderCoverPage').then((m) => ({ default: m.OrderCoverPage })));
-const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy })));
-const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions').then((m) => ({ default: m.TermsAndConditions })));
-const RefundPolicy = lazy(() => import('./pages/RefundPolicy').then((m) => ({ default: m.RefundPolicy })));
-const DataDeletion = lazy(() => import('./pages/DataDeletion').then((m) => ({ default: m.DataDeletion })));
-const AboutUs = lazy(() => import('./pages/AboutUs').then((m) => ({ default: m.AboutUs })));
-const ContactUs = lazy(() => import('./pages/ContactUs').then((m) => ({ default: m.ContactUs })));
-const CookiePolicy = lazy(() => import('./pages/CookiePolicy').then((m) => ({ default: m.CookiePolicy })));
-const AcceptableUsePolicy = lazy(() => import('./pages/AcceptableUsePolicy').then((m) => ({ default: m.AcceptableUsePolicy })));
-const Disclaimer = lazy(() => import('./pages/Disclaimer').then((m) => ({ default: m.Disclaimer })));
-const FAQ = lazy(() => import('./pages/FAQ').then((m) => ({ default: m.FAQ })));
-const ShopPricing = lazy(() => import('./pages/ShopPricing').then((m) => ({ default: m.ShopPricing })));
-const Pricing = lazy(() => import('./pages/Pricing').then((m) => ({ default: m.Pricing })));
-const StoreHome = lazy(() => import('./pages/store/StoreHome').then((m) => ({ default: m.StoreHome })));
-const StoreCategories = lazy(() => import('./pages/store/StoreCategories').then((m) => ({ default: m.StoreCategories })));
-const ProductDetails = lazy(() => import('./pages/store/ProductDetails').then((m) => ({ default: m.ProductDetails })));
-const StoreCart = lazy(() => import('./pages/store/StoreCart').then((m) => ({ default: m.StoreCart })));
-const StoreCheckout = lazy(() => import('./pages/store/StoreCheckout').then((m) => ({ default: m.StoreCheckout })));
-const MyStoreOrders = lazy(() => import('./pages/store/MyStoreOrders').then((m) => ({ default: m.MyStoreOrders })));
-const StoreOrderDetails = lazy(() => import('./pages/store/StoreOrderDetails').then((m) => ({ default: m.StoreOrderDetails })));
-const AdminStoreManagement = lazy(() => import('./pages/store/AdminStoreManagement').then((m) => ({ default: m.AdminStoreManagement })));
-const VendorDashboard = lazy(() => import('./pages/store/VendorDashboard').then((m) => ({ default: m.VendorDashboard })));
-const PartnerStore = lazy(() => import('./pages/store/PartnerStore').then((m) => ({ default: m.PartnerStore })));
-const MasterAdmin = lazy(() => import('./pages/MasterAdmin').then((m) => ({ default: m.MasterAdmin })));
-const DeviceAuth = lazy(() => import('./pages/DeviceAuth'));
-const DesktopLoginModal = lazy(() => import('./components/DesktopLoginModal'));
+const Home = lazyWithRetry(() => import('./pages/Home').then((m) => ({ default: m.Home })));
+const ShopProfile = lazyWithRetry(() => import('./pages/ShopProfile').then((m) => ({ default: m.ShopProfile })));
+const Upload = lazyWithRetry(() => import('./pages/Upload').then((m) => ({ default: m.Upload })));
+const Review = lazyWithRetry(() => import('./pages/Review').then((m) => ({ default: m.Review })));
+const Profile = lazyWithRetry(() => import('./pages/Profile').then((m) => ({ default: m.Profile })));
+const ShopDashboard = lazyWithRetry(() => import('./pages/ShopDashboard').then((m) => ({ default: m.ShopDashboard })));
+const ShopSetup = lazyWithRetry(() => import('./pages/ShopSetup').then((m) => ({ default: m.ShopSetup })));
+const Tools = lazyWithRetry(() => import('./pages/Tools').then((m) => ({ default: m.Tools })));
+const OrderCoverPage = lazyWithRetry(() => import('./pages/OrderCoverPage').then((m) => ({ default: m.OrderCoverPage })));
+const PrivacyPolicy = lazyWithRetry(() => import('./pages/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy })));
+const TermsAndConditions = lazyWithRetry(() => import('./pages/TermsAndConditions').then((m) => ({ default: m.TermsAndConditions })));
+const RefundPolicy = lazyWithRetry(() => import('./pages/RefundPolicy').then((m) => ({ default: m.RefundPolicy })));
+const DataDeletion = lazyWithRetry(() => import('./pages/DataDeletion').then((m) => ({ default: m.DataDeletion })));
+const AboutUs = lazyWithRetry(() => import('./pages/AboutUs').then((m) => ({ default: m.AboutUs })));
+const ContactUs = lazyWithRetry(() => import('./pages/ContactUs').then((m) => ({ default: m.ContactUs })));
+const CookiePolicy = lazyWithRetry(() => import('./pages/CookiePolicy').then((m) => ({ default: m.CookiePolicy })));
+const AcceptableUsePolicy = lazyWithRetry(() => import('./pages/AcceptableUsePolicy').then((m) => ({ default: m.AcceptableUsePolicy })));
+const Disclaimer = lazyWithRetry(() => import('./pages/Disclaimer').then((m) => ({ default: m.Disclaimer })));
+const FAQ = lazyWithRetry(() => import('./pages/FAQ').then((m) => ({ default: m.FAQ })));
+const ShopPricing = lazyWithRetry(() => import('./pages/ShopPricing').then((m) => ({ default: m.ShopPricing })));
+const Pricing = lazyWithRetry(() => import('./pages/Pricing').then((m) => ({ default: m.Pricing })));
+const StoreHome = lazyWithRetry(() => import('./pages/store/StoreHome').then((m) => ({ default: m.StoreHome })));
+const StoreCategories = lazyWithRetry(() => import('./pages/store/StoreCategories').then((m) => ({ default: m.StoreCategories })));
+const ProductDetails = lazyWithRetry(() => import('./pages/store/ProductDetails').then((m) => ({ default: m.ProductDetails })));
+const StoreCart = lazyWithRetry(() => import('./pages/store/StoreCart').then((m) => ({ default: m.StoreCart })));
+const StoreCheckout = lazyWithRetry(() => import('./pages/store/StoreCheckout').then((m) => ({ default: m.StoreCheckout })));
+const MyStoreOrders = lazyWithRetry(() => import('./pages/store/MyStoreOrders').then((m) => ({ default: m.MyStoreOrders })));
+const StoreOrderDetails = lazyWithRetry(() => import('./pages/store/StoreOrderDetails').then((m) => ({ default: m.StoreOrderDetails })));
+const AdminStoreManagement = lazyWithRetry(() => import('./pages/store/AdminStoreManagement').then((m) => ({ default: m.AdminStoreManagement })));
+const VendorDashboard = lazyWithRetry(() => import('./pages/store/VendorDashboard').then((m) => ({ default: m.VendorDashboard })));
+const PartnerStore = lazyWithRetry(() => import('./pages/store/PartnerStore').then((m) => ({ default: m.PartnerStore })));
+const MasterAdmin = lazyWithRetry(() => import('./pages/MasterAdmin').then((m) => ({ default: m.MasterAdmin })));
+const DeviceAuth = lazyWithRetry(() => import('./pages/DeviceAuth'));
+const DesktopLoginModal = lazyWithRetry(() => import('./components/DesktopLoginModal'));
 
 const isFileProtocol = typeof window !== 'undefined' && (
   window.location.protocol === 'file:' ||

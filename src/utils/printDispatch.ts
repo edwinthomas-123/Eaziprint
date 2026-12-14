@@ -277,15 +277,43 @@ function applyGrayscaleToCanvas(ctx: CanvasRenderingContext2D, width: number, he
   ctx.putImageData(imgData, 0, 0);
 }
 
-function canvasToCompactJpegBase64(canvas: HTMLCanvasElement, maxBytes = 520_000): string {
-  let quality = 0.86;
+function canvasToCompactJpegBase64(canvas: HTMLCanvasElement, maxBytes = 880_000): string {
+  // Start at high print quality (0.94) and step gently to avoid blocky JPEG artifacts on paper.
+  // Each Firestore page doc holds only 1 page + ~150 bytes metadata (limit 1,048,576 bytes).
+  let quality = 0.94;
   let dataUrl = canvas.toDataURL('image/jpeg', quality);
   let b64 = dataUrl.split(',')[1] || '';
-  while (b64.length > maxBytes && quality > 0.45) {
-    quality -= 0.12;
+
+  while (b64.length > maxBytes && quality > 0.78) {
+    quality = Math.max(0.78, Number((quality - 0.04).toFixed(2)));
     dataUrl = canvas.toDataURL('image/jpeg', quality);
     b64 = dataUrl.split(',')[1] || '';
   }
+
+  // If a very dense full-bleed photo at 300 DPI is still >880 KB at q=0.78,
+  // slightly reduce dimensions (~240 DPI) and re-encode at crisp q=0.88 rather than crushing JPEG quality.
+  if (b64.length > maxBytes && canvas.width > 1800) {
+    const scaled = document.createElement('canvas');
+    scaled.width = Math.round(canvas.width * 0.8);
+    scaled.height = Math.round(canvas.height * 0.8);
+    const sCtx = scaled.getContext('2d');
+    if (sCtx) {
+      sCtx.fillStyle = '#ffffff';
+      sCtx.fillRect(0, 0, scaled.width, scaled.height);
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = 'high';
+      sCtx.drawImage(canvas, 0, 0, scaled.width, scaled.height);
+      let q2 = 0.88;
+      dataUrl = scaled.toDataURL('image/jpeg', q2);
+      b64 = dataUrl.split(',')[1] || '';
+      while (b64.length > maxBytes && q2 > 0.68) {
+        q2 = Math.max(0.68, Number((q2 - 0.05).toFixed(2)));
+        dataUrl = scaled.toDataURL('image/jpeg', q2);
+        b64 = dataUrl.split(',')[1] || '';
+      }
+    }
+  }
+
   return b64;
 }
 
@@ -314,11 +342,11 @@ async function renderImageBlobToJpegBase64(
     });
 
     const isLandscape = settings?.orientation === 'Landscape';
-    // 150 DPI A4 canvas
-    const pageW = isLandscape ? 1754 : 1240;
-    const pageH = isLandscape ? 1240 : 1754;
+    // True 300 DPI A4 canvas (2480 x 3508) for crisp photo, ID card, collage, and document prints
+    const pageW = isLandscape ? 3508 : 2480;
+    const pageH = isLandscape ? 2480 : 3508;
     const fit = settings?.fitToPage !== false;
-    const margin = fit ? 45 : 0;
+    const margin = fit ? 90 : 0;
 
     const canvas = document.createElement('canvas');
     canvas.width = pageW;
@@ -328,6 +356,8 @@ async function renderImageBlobToJpegBase64(
 
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, pageW, pageH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     const maxW = pageW - margin * 2;
     const maxH = pageH - margin * 2;
@@ -343,7 +373,7 @@ async function renderImageBlobToJpegBase64(
       applyGrayscaleToCanvas(ctx, pageW, pageH);
     }
 
-    return canvasToCompactJpegBase64(canvas);
+    return canvasToCompactJpegBase64(canvas, 880_000);
   } finally {
     URL.revokeObjectURL(bitmapUrl);
   }
@@ -366,8 +396,8 @@ async function renderPdfBufferToJpegPages(
   for (const pageNum of limitedPages) {
     const page = await pdf.getPage(pageNum);
     const baseViewport = page.getViewport({ scale: 1 });
-    // Target ~1240px width (150 DPI on A4) for crisp text and compact payload
-    const targetScale = Math.min(2.2, Math.max(1.2, 1240 / Math.max(baseViewport.width, 1)));
+    // Target ~2200px width (~266 DPI on A4) for laser-sharp text, receipts, forms, and QR codes
+    const targetScale = Math.min(3.7, Math.max(2.0, 2200 / Math.max(baseViewport.width, 1)));
     const viewport = page.getViewport({ scale: targetScale });
 
     const canvas = document.createElement('canvas');
@@ -378,6 +408,8 @@ async function renderPdfBufferToJpegPages(
 
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
 
@@ -385,7 +417,7 @@ async function renderPdfBufferToJpegPages(
       applyGrayscaleToCanvas(ctx, canvas.width, canvas.height);
     }
 
-    pagesOut.push(canvasToCompactJpegBase64(canvas));
+    pagesOut.push(canvasToCompactJpegBase64(canvas, 880_000));
   }
 
   return pagesOut;
