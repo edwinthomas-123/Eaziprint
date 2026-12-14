@@ -2526,6 +2526,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             const paidPaise = Number(paymentEntity?.amount || 0);
             if (paidPaise >= expectedPaise && canTransitionPaymentStatus(order.paymentStatus, 'PAID')) {
               usedOrderPaymentIds.add(paymentEntity.id);
+              const hasStaged =
+                !order.printJobDispatched &&
+                !order.autoPrinted &&
+                Array.isArray(order.stagedPageDocIds) &&
+                order.stagedPageDocIds.length > 0;
+              const cleanOrderId = String(orderId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+              const claimFields = hasStaged
+                ? {
+                    printJobDispatched: true,
+                    printJobId: `oj_${cleanOrderId}`,
+                    printJobQueuedAt: Date.now(),
+                  }
+                : {};
               await updateFirestoreDoc('orders', orderId, {
                 status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
                 paymentStatus: 'PAID',
@@ -2536,6 +2549,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                 amountPaid: paidPaise / 100,
                 settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
                 paymentProof: signOrderPaymentProof(orderId, order.shopId || notes.shopId, paymentEntity.id, 'PAID'),
+                ...claimFields,
               });
 
               await logPaymentAudit({
@@ -2551,12 +2565,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                 paymentMethod: paymentEntity.method || 'razorpay',
                 source: 'customer_order'
               });
-              await dispatchStagedOrderOnServer({
-                ...order,
-                id: orderId,
-                status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
-                paymentStatus: 'PAID',
-              });
+              if (hasStaged) {
+                await dispatchStagedOrderOnServer(
+                  {
+                    ...order,
+                    id: orderId,
+                    status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+                    paymentStatus: 'PAID',
+                  },
+                  { alreadyClaimedLock: true }
+                );
+              }
               console.log(`[ORDER PAID] Order ${orderId} marked PAID via webhook`);
             }
           }
@@ -3108,20 +3127,38 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   // ==========================================
   // SERVER-SIDE AUTO-DISPATCH FOR PRE-STAGED PRINT PAGES
-  // Ensures mobile UPI reloads / closed tabs STILL print immediately once payment clears
+  // Uses deterministic jobId (oj_<orderId>) + in-memory & Firestore guards so an order NEVER prints twice
   // ==========================================
-  const dispatchStagedOrderOnServer = async (order: any): Promise<{
+  const serverDispatchLocks = new Set<string>();
+  const dispatchStagedOrderOnServer = async (
+    order: any,
+    options?: { alreadyClaimedLock?: boolean }
+  ): Promise<{
     dispatched: boolean;
     jobId?: string;
     printerName?: string;
   }> => {
+    const orderId = String(order?.id || '');
+    if (!orderId || !order?.shopId || order.shopId === 'demo-local-shop') {
+      return { dispatched: false };
+    }
+    if (serverDispatchLocks.has(orderId)) {
+      return { dispatched: true };
+    }
+    serverDispatchLocks.add(orderId);
     try {
-      if (!order?.id || !order?.shopId || order.shopId === 'demo-local-shop') {
-        return { dispatched: false };
+      // Re-read authoritative order doc unless caller just atomically claimed printJobDispatched
+      if (!options?.alreadyClaimedLock) {
+        const latestOrder = await getFirestoreDoc('orders', orderId);
+        if (latestOrder?.printJobDispatched || latestOrder?.autoPrinted) {
+          return {
+            dispatched: true,
+            jobId: latestOrder.printJobId,
+            printerName: latestOrder.printedOnPrinter || '',
+          };
+        }
       }
-      if (order.printJobDispatched || order.autoPrinted) {
-        return { dispatched: false };
-      }
+
       const rawIds = Array.isArray(order.stagedPageDocIds) ? order.stagedPageDocIds : [];
       const pageDocIds = rawIds.filter(
         (id: unknown): id is string => typeof id === 'string' && /^pjob_[a-zA-Z0-9_-]{4,100}$/.test(id)
@@ -3131,8 +3168,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       const cleanShopId = String(order.shopId).replace(/[^a-zA-Z0-9_-]/g, '');
-      if (!cleanShopId) return { dispatched: false };
+      const cleanOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      if (!cleanShopId || !cleanOrderId) return { dispatched: false };
 
+      const jobId = `oj_${cleanOrderId}`;
       const relayDocId = `relay_${cleanShopId}`;
       const relayDoc = await getFirestoreDoc('device_sessions', relayDocId);
 
@@ -3163,9 +3202,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         } catch {}
       }
 
-      // Avoid double-queuing the exact same orderId if already present in queue
-      if (existingQueue.some((q: any) => q?.orderId === order.id)) {
-        return { dispatched: true, printerName: targetPrinter };
+      // Avoid double-queuing the exact same orderId / deterministic jobId if already present in queue
+      if (existingQueue.some((q: any) => q?.orderId === orderId || q?.id === jobId)) {
+        return { dispatched: true, jobId, printerName: targetPrinter };
       }
 
       const settings = order.settings || order.files?.[0]?.settings || {};
@@ -3173,10 +3212,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         1,
         Math.min(50, Math.round(Number(order.stagedCopiesForDriver) || Number(settings.copies) || 1))
       );
-      const jobId = `oj_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       const jobPayload = {
         id: jobId,
-        orderId: order.id,
+        orderId,
         orderToken: String(order.token || ''),
         token: '',
         printerName: targetPrinter,
@@ -3195,18 +3233,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         orderQueueJson: JSON.stringify(updatedQueue),
       });
 
-      await updateFirestoreDoc('orders', order.id, {
-        printJobDispatched: true,
-        printJobId: jobId,
-        printJobQueuedAt: Date.now(),
-        updatedAt: Date.now(),
-      });
+      if (!options?.alreadyClaimedLock) {
+        await updateFirestoreDoc('orders', orderId, {
+          printJobDispatched: true,
+          printJobId: jobId,
+          printJobQueuedAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
 
-      console.log(`[SERVER AUTO-DISPATCH] Queued paid order ${order.id} (${pageDocIds.length} staged pages) -> ${targetPrinter || 'Shop Printer'}`);
+      console.log(`[SERVER AUTO-DISPATCH] Queued paid order ${orderId} (${pageDocIds.length} staged pages, jobId=${jobId}) -> ${targetPrinter || 'Shop Printer'}`);
       return { dispatched: true, jobId, printerName: targetPrinter };
     } catch (err: any) {
       console.warn('[SERVER AUTO-DISPATCH] Non-fatal dispatch error:', err?.message || err);
       return { dispatched: false };
+    } finally {
+      setTimeout(() => serverDispatchLocks.delete(orderId), 60_000);
     }
   };
 
@@ -3254,6 +3296,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         const proof = signOrderPaymentProof(order.id, order.shopId || '', captured.id, 'PAID');
         usedOrderPaymentIds.add(captured.id);
         const nextStatus = order.status === 'Completed' ? 'Completed' : 'Payment Complete';
+        const hasStaged =
+          !order.printJobDispatched &&
+          !order.autoPrinted &&
+          Array.isArray(order.stagedPageDocIds) &&
+          order.stagedPageDocIds.length > 0;
+        const cleanOrderId = String(order.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+        const claimFields = hasStaged
+          ? {
+              printJobDispatched: true,
+              printJobId: `oj_${cleanOrderId}`,
+              printJobQueuedAt: Date.now(),
+            }
+          : {};
         await updateFirestoreDoc('orders', order.id, {
           status: nextStatus,
           paymentStatus: 'PAID',
@@ -3263,6 +3318,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           amountPaid: Number(captured.amount || 0) / 100,
           settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
           paymentProof: proof,
+          ...claimFields,
         });
         void logPaymentAudit({
           orderId: order.id,
@@ -3278,12 +3334,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           source: 'customer_order'
         }).catch(() => {});
 
-        const dispatchRes = await dispatchStagedOrderOnServer({
-          ...order,
-          status: nextStatus,
-          paymentStatus: 'PAID',
-          paymentProof: proof,
-        });
+        const dispatchRes = hasStaged
+          ? await dispatchStagedOrderOnServer(
+              {
+                ...order,
+                status: nextStatus,
+                paymentStatus: 'PAID',
+                paymentProof: proof,
+              },
+              { alreadyClaimedLock: true }
+            )
+          : { dispatched: Boolean(order.printJobDispatched || order.autoPrinted), printerName: order.printedOnPrinter || '' };
         return {
           authorized: true,
           healed: true,
@@ -3573,9 +3634,16 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(404).json({ error: 'Order not found in database' });
       }
 
-      // Idempotency: Only return alreadyPaid if genuinely authorized
+      // Idempotency: Only return alreadyPaid if genuinely authorized (preserve serverDispatched so client doesn't double-print!)
       if (order.paymentStatus === 'PAID' && verifyOrderPaymentProof(order)) {
-        return res.json({ success: true, orderId, alreadyPaid: true, message: 'Payment already verified.' });
+        return res.json({
+          success: true,
+          orderId,
+          alreadyPaid: true,
+          serverDispatched: Boolean(order.printJobDispatched || order.autoPrinted),
+          printerName: order.printedOnPrinter || '',
+          message: 'Payment already verified.',
+        });
       }
 
       // Strict Order Binding: razorpay_order_id MUST match the exact Razorpay order created for THIS order
@@ -3628,7 +3696,21 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const paymentProof = signOrderPaymentProof(orderId, shopId, razorpay_payment_id, 'PAID');
       usedOrderPaymentIds.add(razorpay_payment_id);
 
-      // 4. Update order status in Firestore with unforgeable server paymentProof
+      const hasStaged =
+        !order.printJobDispatched &&
+        !order.autoPrinted &&
+        Array.isArray(order.stagedPageDocIds) &&
+        order.stagedPageDocIds.length > 0;
+      const cleanOrderId = String(orderId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const claimFields = hasStaged
+        ? {
+            printJobDispatched: true,
+            printJobId: `oj_${cleanOrderId}`,
+            printJobQueuedAt: Date.now(),
+          }
+        : {};
+
+      // 4. Update order status in Firestore atomically with printJobDispatched claim so ShopDashboard doesn't double-print
       await updateFirestoreDoc('orders', orderId, {
         status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
         paymentStatus: 'PAID',
@@ -3639,6 +3721,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         amountPaid: Number(payment.amount) / 100,
         settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
         paymentProof,
+        ...claimFields,
       });
 
       // 5. Update Immutable Payment Audit Trail (non-blocking) & immediately auto-dispatch pre-staged pages
@@ -3656,13 +3739,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         source: 'customer_order'
       }).catch(() => {});
 
-      const serverDispatch = await dispatchStagedOrderOnServer({
-        ...order,
-        id: orderId,
-        status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
-        paymentStatus: 'PAID',
-        paymentProof,
-      });
+      const serverDispatch = hasStaged
+        ? await dispatchStagedOrderOnServer(
+            {
+              ...order,
+              id: orderId,
+              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+              paymentStatus: 'PAID',
+              paymentProof,
+            },
+            { alreadyClaimedLock: true }
+          )
+        : { dispatched: Boolean(order.printJobDispatched || order.autoPrinted), printerName: order.printedOnPrinter || '' };
 
       res.json({
         success: true,

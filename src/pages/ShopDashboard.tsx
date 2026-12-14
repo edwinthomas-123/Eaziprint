@@ -419,7 +419,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       const dispatch = await dispatchExistingOrderToPrinter(
         order,
         shop?.id || user?.uid || '',
-        targetPrinter || undefined
+        targetPrinter || undefined,
+        forceManual
       );
 
       if (!dispatch.ok) {
@@ -557,7 +558,15 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           const isActive = ord.status !== 'Completed' && ord.status !== 'Cancelled';
 
           if (isPaid && notYetPrinted && isActive) {
-            triggerLiveAutoPrint(ord, false);
+            // If paid in the last 4 seconds, let customer/server atomic dispatch finish first to prevent racing
+            const paidAgeMs = Date.now() - Number((ord as any).paidAt || ord.createdAt || 0);
+            if (paidAgeMs >= 0 && paidAgeMs < 4000) {
+              setTimeout(() => {
+                triggerLiveAutoPrint(ord, false);
+              }, 3500);
+            } else {
+              triggerLiveAutoPrint(ord, false);
+            }
           }
         });
       }

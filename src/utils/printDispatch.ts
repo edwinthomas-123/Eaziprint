@@ -516,9 +516,12 @@ function isAgentSupportingAutoPrint(version?: string): boolean {
   return false;
 }
 
+const inFlightOrderDispatches = new Set<string>();
+
 /**
  * Dispatches an order's files directly to the shop's connected physical printer.
  * Works from BOTH the Customer Review page AND the Shop Dashboard (including inside iframes!).
+ * Uses deterministic jobId (`oj_<orderId>`) + Firestore guard so the same order never prints twice.
  */
 export async function dispatchOrderToConnectedPrinter(params: {
   shopId: string;
@@ -527,175 +530,235 @@ export async function dispatchOrderToConnectedPrinter(params: {
   files: PrintableFileInput[];
   primarySettings?: PrintSettings;
   preferredPrinterName?: string;
+  forceReprint?: boolean;
 }): Promise<PrintDispatchResult> {
-  const { shopId, orderId, orderToken, files, primarySettings, preferredPrinterName } = params;
-  const settings: PrintSettings = primarySettings || files[0]?.settings || {
-    color: 'Black & White',
-    paperSize: 'A4',
-    paperType: 'Plain',
-    orientation: 'Portrait',
-    sides: 'Single',
-    copies: 1,
-    pages: 'All',
-    fitToPage: true,
-  };
+  const { shopId, orderId, orderToken, files, primarySettings, preferredPrinterName, forceReprint = false } = params;
 
-  // 1. Render all files into crisp, settings-applied page images (honors B&W, Color, Orientation, Page Ranges, ID Cards, Collages)
-  const pagesBase64: string[] = [];
-  for (const f of files) {
-    const rendered = await renderPrintableFilesToPages([f]);
-    const perFileCopies = files.length > 1 ? Math.max(1, Math.min(20, Number(f.settings?.copies || 1))) : 1;
-    for (let c = 0; c < perFileCopies; c++) {
-      pagesBase64.push(...rendered);
+  // Prevent concurrent duplicate dispatches for the same order unless explicitly manually reprinted
+  if (!forceReprint && orderId) {
+    if (inFlightOrderDispatches.has(orderId)) {
+      return {
+        ok: true,
+        channel: 'cloud',
+        printerName: preferredPrinterName || 'Shop Printer',
+        pageCount: files.length || 1,
+        agentOnline: true,
+        message: 'Order already sent to printer.',
+      };
     }
+    inFlightOrderDispatches.add(orderId);
+    try {
+      const existingSnap = await getDoc(doc(db, 'orders', orderId));
+      const existingData = existingSnap.exists() ? (existingSnap.data() as any) : null;
+      if (existingData?.printJobDispatched || existingData?.autoPrinted) {
+        inFlightOrderDispatches.delete(orderId);
+        return {
+          ok: true,
+          channel: 'cloud',
+          printerName: existingData?.printedOnPrinter || preferredPrinterName || 'Shop Printer',
+          pageCount: files.length || 1,
+          agentOnline: true,
+          message: `Already sent to ${existingData?.printedOnPrinter || preferredPrinterName || 'Shop Printer'}`,
+        };
+      }
+    } catch {}
   }
 
-  if (pagesBase64.length === 0) {
+  try {
+    const settings: PrintSettings = primarySettings || files[0]?.settings || {
+      color: 'Black & White',
+      paperSize: 'A4',
+      paperType: 'Plain',
+      orientation: 'Portrait',
+      sides: 'Single',
+      copies: 1,
+      pages: 'All',
+      fitToPage: true,
+    };
+
+    // 1. Render all files into crisp, settings-applied page images (honors B&W, Color, Orientation, Page Ranges, ID Cards, Collages)
+    const pagesBase64: string[] = [];
+    for (const f of files) {
+      const rendered = await renderPrintableFilesToPages([f]);
+      const perFileCopies = files.length > 1 ? Math.max(1, Math.min(20, Number(f.settings?.copies || 1))) : 1;
+      for (let c = 0; c < perFileCopies; c++) {
+        pagesBase64.push(...rendered);
+      }
+    }
+
+    if (pagesBase64.length === 0) {
+      return {
+        ok: false,
+        channel: 'none',
+        printerName: preferredPrinterName || 'Printer',
+        pageCount: 0,
+        agentOnline: false,
+        message: 'No printable pages could be prepared from the uploaded file.',
+      };
+    }
+
+    const copiesForDriver = files.length === 1 ? Math.max(1, Math.min(50, Number(settings.copies || 1))) : 1;
+    const localToken = getOrCreateLocalAgentToken(shopId);
+    const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
+    const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
+    const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
+
+    // 2. Channel 1: Direct Local Agent (127.0.0.1:17777/print-pages — instant when top-level browser tab)
+    try {
+      const res = await fetch(`${LOCAL_AGENT_URL}/print-pages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-EaziPrints-Token': localToken,
+        },
+        body: JSON.stringify({
+          orderId,
+          orderToken,
+          printerName: targetPrinter,
+          copies: copiesForDriver,
+          duplex: settings.sides === 'Double',
+          orientation: settings.orientation || 'Portrait',
+          color: settings.color || 'Black & White',
+          fitToPage: settings.fitToPage !== false,
+          pages: pagesBase64,
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok) {
+          const finalPrinter = data.printerName || targetPrinter || 'Connected Printer';
+          await updateDoc(doc(db, 'orders', orderId), {
+            status: 'Printing Started',
+            autoPrinted: true,
+            printJobDispatched: true,
+            printedOnPrinter: finalPrinter,
+            printedAt: Date.now(),
+            updatedAt: Date.now(),
+          }).catch(() => {});
+          return {
+            ok: true,
+            channel: 'local',
+            printerName: finalPrinter,
+            pageCount: pagesBase64.length,
+            agentOnline: true,
+            message: `Printing ${pagesBase64.length} page(s) on ${finalPrinter}`,
+          };
+        }
+      }
+    } catch {}
+
+    // 3. Channel 2: Firestore Cloud Print Queue (works 100% inside preview iframes & from customer phones!)
+    if (shopId && shopId !== 'demo-local-shop') {
+      try {
+        const cleanOrderId = String(orderId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+        const jobId =
+          !forceReprint && cleanOrderId
+            ? `oj_${cleanOrderId}`
+            : `oj_${cleanOrderId || Date.now()}_r${Date.now().toString(36).slice(-4)}`;
+
+        // Skip if the exact same order is already sitting in the active relay queue
+        if (!forceReprint && relayInfo.existingQueue.some((q: any) => q?.orderId === orderId || q?.id === jobId)) {
+          return {
+            ok: true,
+            channel: relayInfo.online ? 'cloud' : 'queued',
+            printerName: targetPrinter || 'Shop Printer',
+            pageCount: pagesBase64.length,
+            agentOnline: relayInfo.online,
+            jobId,
+            message: `Already sent to ${targetPrinter || 'Shop Printer'}`,
+          };
+        }
+
+        const pageDocIds: string[] = [];
+
+        // Store each page as its own compact Firestore doc in parallel (auto-deleted by agent right after printing)
+        await Promise.all(
+          pagesBase64.map(async (b64, idx) => {
+            const chunkId = `pjob_${jobId}_${idx}`;
+            pageDocIds[idx] = chunkId;
+            await setDoc(doc(db, 'device_sessions', chunkId), {
+              data: b64,
+              orderId,
+              shopId,
+              createdAt: Date.now(),
+            });
+          })
+        );
+
+        const jobPayload = {
+          id: jobId,
+          orderId,
+          orderToken,
+          token: localToken,
+          printerName: targetPrinter,
+          copies: copiesForDriver,
+          duplex: settings.sides === 'Double',
+          orientation: settings.orientation || 'Portrait',
+          color: settings.color || 'Black & White',
+          fitToPage: settings.fitToPage !== false,
+          isReprint: forceReprint,
+          pageDocIds,
+          requestedAt: Date.now(),
+        };
+
+        const updatedQueue = [
+          ...relayInfo.existingQueue.filter((q: any) => forceReprint || q?.orderId !== orderId),
+          jobPayload,
+        ].slice(-10);
+
+        await setDoc(
+          doc(db, 'device_sessions', getRelayDocId(shopId)),
+          {
+            orderJobJson: JSON.stringify(jobPayload),
+            orderQueueJson: JSON.stringify(updatedQueue),
+          },
+          { merge: true }
+        );
+
+        await updateDoc(doc(db, 'orders', orderId), {
+          printJobDispatched: true,
+          printJobId: jobId,
+          printJobQueuedAt: Date.now(),
+          updatedAt: Date.now(),
+        }).catch(() => {});
+
+        const finalPrinter = targetPrinter || 'Shop Printer';
+        return {
+          ok: true,
+          channel: relayInfo.online ? 'cloud' : 'queued',
+          printerName: finalPrinter,
+          pageCount: pagesBase64.length,
+          agentOnline: relayInfo.online,
+          agentVersion: relayInfo.version,
+          needsAgentUpdate: needsUpdate,
+          jobId,
+          message: needsUpdate
+            ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v4.4.0 to enable auto-printing.`
+            : relayInfo.online
+            ? `Sent ${pagesBase64.length} page(s) to ${finalPrinter}`
+            : 'Order queued — will print as soon as the shop printer is online.',
+        };
+      } catch (err: any) {
+        console.error('Cloud print dispatch error:', err);
+      }
+    }
+
     return {
       ok: false,
       channel: 'none',
-      printerName: preferredPrinterName || 'Printer',
-      pageCount: 0,
-      agentOnline: false,
-      message: 'No printable pages could be prepared from the uploaded file.',
+      printerName: targetPrinter || 'Printer',
+      pageCount: pagesBase64.length,
+      agentOnline: relayInfo.online,
+      agentVersion: relayInfo.version,
+      needsAgentUpdate: needsUpdate,
+      message: 'Order saved, waiting for shop printer connection.',
     };
-  }
-
-  const copiesForDriver = files.length === 1 ? Math.max(1, Math.min(50, Number(settings.copies || 1))) : 1;
-  const localToken = getOrCreateLocalAgentToken(shopId);
-  const relayInfo = await resolveShopPrinterAndStatus(shopId, preferredPrinterName);
-  const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
-  const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
-
-  // 2. Channel 1: Direct Local Agent (127.0.0.1:17777/print-pages — instant when top-level browser tab)
-  try {
-    const res = await fetch(`${LOCAL_AGENT_URL}/print-pages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-EaziPrints-Token': localToken,
-      },
-      body: JSON.stringify({
-        orderId,
-        orderToken,
-        printerName: targetPrinter,
-        copies: copiesForDriver,
-        duplex: settings.sides === 'Double',
-        orientation: settings.orientation || 'Portrait',
-        color: settings.color || 'Black & White',
-        fitToPage: settings.fitToPage !== false,
-        pages: pagesBase64,
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.ok) {
-        const finalPrinter = data.printerName || targetPrinter || 'Connected Printer';
-        await updateDoc(doc(db, 'orders', orderId), {
-          status: 'Printing Started',
-          autoPrinted: true,
-          printJobDispatched: true,
-          printedOnPrinter: finalPrinter,
-          printedAt: Date.now(),
-          updatedAt: Date.now(),
-        }).catch(() => {});
-        return {
-          ok: true,
-          channel: 'local',
-          printerName: finalPrinter,
-          pageCount: pagesBase64.length,
-          agentOnline: true,
-          message: `Printing ${pagesBase64.length} page(s) on ${finalPrinter}`,
-        };
-      }
-    }
-  } catch {}
-
-  // 3. Channel 2: Firestore Cloud Print Queue (works 100% inside preview iframes & from customer phones!)
-  if (shopId && shopId !== 'demo-local-shop') {
-    try {
-      const jobId = `oj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const pageDocIds: string[] = [];
-
-      // Store each page as its own compact Firestore doc in parallel (auto-deleted by agent right after printing)
-      await Promise.all(
-        pagesBase64.map(async (b64, idx) => {
-          const chunkId = `pjob_${jobId}_${idx}`;
-          pageDocIds[idx] = chunkId;
-          await setDoc(doc(db, 'device_sessions', chunkId), {
-            data: b64,
-            orderId,
-            shopId,
-            createdAt: Date.now(),
-          });
-        })
-      );
-
-      const jobPayload = {
-        id: jobId,
-        orderId,
-        orderToken,
-        token: localToken,
-        printerName: targetPrinter,
-        copies: copiesForDriver,
-        duplex: settings.sides === 'Double',
-        orientation: settings.orientation || 'Portrait',
-        color: settings.color || 'Black & White',
-        fitToPage: settings.fitToPage !== false,
-        pageDocIds,
-        requestedAt: Date.now(),
-      };
-
-      const updatedQueue = [...relayInfo.existingQueue, jobPayload].slice(-10);
-
-      await setDoc(
-        doc(db, 'device_sessions', getRelayDocId(shopId)),
-        {
-          orderJobJson: JSON.stringify(jobPayload),
-          orderQueueJson: JSON.stringify(updatedQueue),
-        },
-        { merge: true }
-      );
-
-      await updateDoc(doc(db, 'orders', orderId), {
-        printJobDispatched: true,
-        printJobId: jobId,
-        printJobQueuedAt: Date.now(),
-        updatedAt: Date.now(),
-      }).catch(() => {});
-
-      const finalPrinter = targetPrinter || 'Shop Printer';
-      return {
-        ok: true,
-        channel: relayInfo.online ? 'cloud' : 'queued',
-        printerName: finalPrinter,
-        pageCount: pagesBase64.length,
-        agentOnline: relayInfo.online,
-        agentVersion: relayInfo.version,
-        needsAgentUpdate: needsUpdate,
-        jobId,
-        message: needsUpdate
-          ? `Order queued — update Windows Printer Connector from v${relayInfo.version || 'old'} to v4.4.0 to enable auto-printing.`
-          : relayInfo.online
-          ? `Sent ${pagesBase64.length} page(s) to ${finalPrinter}`
-          : 'Order queued — will print as soon as the shop printer is online.',
-      };
-    } catch (err: any) {
-      console.error('Cloud print dispatch error:', err);
+  } finally {
+    if (!forceReprint && orderId) {
+      setTimeout(() => inFlightOrderDispatches.delete(orderId), 30_000);
     }
   }
-
-  return {
-    ok: false,
-    channel: 'none',
-    printerName: targetPrinter || 'Printer',
-    pageCount: pagesBase64.length,
-    agentOnline: relayInfo.online,
-    agentVersion: relayInfo.version,
-    needsAgentUpdate: needsUpdate,
-    message: 'Order saved, waiting for shop printer connection.',
-  };
 }
 
 /**
@@ -783,8 +846,36 @@ export async function stageOrderPrintPages(params: {
 export async function dispatchExistingOrderToPrinter(
   order: PrintOrder,
   shopId: string,
-  preferredPrinterName?: string
+  preferredPrinterName?: string,
+  forceReprint = false
 ): Promise<PrintDispatchResult> {
+  if (!forceReprint && order.id) {
+    if (inFlightOrderDispatches.has(order.id) || (order as any).printJobDispatched || order.autoPrinted) {
+      return {
+        ok: true,
+        channel: 'cloud',
+        printerName: (order as any).printedOnPrinter || preferredPrinterName || 'Shop Printer',
+        pageCount: 1,
+        agentOnline: true,
+        message: 'Order already sent to printer.',
+      };
+    }
+    try {
+      const fresh = await getDoc(doc(db, 'orders', order.id));
+      const freshData = fresh.exists() ? (fresh.data() as any) : null;
+      if (freshData?.printJobDispatched || freshData?.autoPrinted) {
+        return {
+          ok: true,
+          channel: 'cloud',
+          printerName: freshData?.printedOnPrinter || preferredPrinterName || 'Shop Printer',
+          pageCount: 1,
+          agentOnline: true,
+          message: 'Order already sent to printer.',
+        };
+      }
+    } catch {}
+  }
+
   const stagedIds: string[] = Array.isArray((order as any).stagedPageDocIds)
     ? (order as any).stagedPageDocIds.filter(
         (id: unknown): id is string => typeof id === 'string' && id.startsWith('pjob_')
@@ -792,7 +883,8 @@ export async function dispatchExistingOrderToPrinter(
     : [];
 
   // Fast-path: Order already has pre-staged full-res printable pages in Firestore
-  if (stagedIds.length > 0 && order.id && shopId && shopId !== 'demo-local-shop') {
+  if (!forceReprint && stagedIds.length > 0 && order.id && shopId && shopId !== 'demo-local-shop') {
+    inFlightOrderDispatches.add(order.id);
     try {
       const settings: PrintSettings = order.settings || order.files?.[0]?.settings || {
         color: 'Black & White',
@@ -813,7 +905,21 @@ export async function dispatchExistingOrderToPrinter(
       const targetPrinter = preferredPrinterName || relayInfo.printerName || '';
       const needsUpdate = relayInfo.online && !isAgentSupportingAutoPrint(relayInfo.version);
 
-      const jobId = `oj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const cleanOrderId = String(order.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const jobId = `oj_${cleanOrderId}`;
+
+      if (relayInfo.existingQueue.some((q: any) => q?.orderId === order.id || q?.id === jobId)) {
+        return {
+          ok: true,
+          channel: relayInfo.online ? 'cloud' : 'queued',
+          printerName: targetPrinter || 'Shop Printer',
+          pageCount: stagedIds.length,
+          agentOnline: relayInfo.online,
+          jobId,
+          message: `Already sent to ${targetPrinter || 'Shop Printer'}`,
+        };
+      }
+
       const jobPayload = {
         id: jobId,
         orderId: order.id,
@@ -865,6 +971,8 @@ export async function dispatchExistingOrderToPrinter(
       };
     } catch (stagedErr) {
       console.warn('Staged print dispatch fallback to file render:', stagedErr);
+    } finally {
+      setTimeout(() => inFlightOrderDispatches.delete(order.id!), 30_000);
     }
   }
 
@@ -895,6 +1003,7 @@ export async function dispatchExistingOrderToPrinter(
     files: inputs,
     primarySettings: order.settings,
     preferredPrinterName,
+    forceReprint,
   });
 }
 

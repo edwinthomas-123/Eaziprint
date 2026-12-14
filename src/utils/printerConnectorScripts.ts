@@ -489,11 +489,18 @@ function Mark-OrderPrintedInFirestore($OrderId, $PrinterName) {
 
 $script:HandledTestId = ""
 $script:HandledOrderIds = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:HandledActualOrderIds = New-Object 'System.Collections.Generic.HashSet[string]'
 
 function Process-CloudOrderJob($oj) {
     if (-not $oj -or -not $oj.id) { return }
     $jobId = [string]$oj.id
+    $ordIdKey = if ($oj.orderId) { [string]$oj.orderId } else { "" }
+    $isReprint = [bool]$oj.isReprint
     if ($script:HandledOrderIds.Contains($jobId)) { return }
+    if (-not $isReprint -and $ordIdKey -and $script:HandledActualOrderIds.Contains($ordIdKey)) {
+        [void]$script:HandledOrderIds.Add($jobId)
+        return
+    }
     $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$oj.requestedAt
     if ($ageMs -gt 600000) {
         [void]$script:HandledOrderIds.Add($jobId)
@@ -509,6 +516,7 @@ function Process-CloudOrderJob($oj) {
     }
 
     [void]$script:HandledOrderIds.Add($jobId)
+    if ($ordIdKey) { [void]$script:HandledActualOrderIds.Add($ordIdKey) }
     Write-AgentLog ("Received cloud order job " + $jobId + " for order #" + [string]$oj.orderToken)
 
     $chunkList = @($oj.pageDocIds)
