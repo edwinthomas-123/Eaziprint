@@ -3,7 +3,7 @@ import { User } from 'firebase/auth';
 import React, { useEffect, useState, useRef } from 'react';
 import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, signInWithGoogle, logOut } from '../firebase';
-import { PrintOrder, Shop, UserProfile, SubscriptionPlanId, PARTNER_PLANS } from '../types';
+import { PrintOrder, PrintSettings, Shop, UserProfile, SubscriptionPlanId, PARTNER_PLANS } from '../types';
 import { 
   Loader2, QrCode, Printer, Check, Settings, FileText, Store, Clock, Eye, 
   CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw
@@ -14,7 +14,7 @@ import { parseResponseJson } from '../utils/api';
 import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
-import { FilePreviewModal, FilePreviewSource } from '../components/FilePreviewModal';
+import { FilePreviewModal, FilePreviewSource, isImageFile } from '../components/FilePreviewModal';
 import { ShopSettlementsPanel } from '../components/ShopSettlementsPanel';
 import { getOrderSettlementBreakdown } from '../utils/pricingAdjustment';
 import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames } from '../components/WindowsPrinterManager';
@@ -28,6 +28,7 @@ import {
 } from '../utils/printerConnectorScripts';
 import {
   dispatchExistingOrderToPrinter,
+  dispatchSingleOrderFileToPrinter,
   isPaidOrder,
   isSuccessfulPrintOrder,
   evaluateRelayPrinterReadiness,
@@ -194,8 +195,10 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const [dashboardPreview, setDashboardPreview] = useState<{
     source: FilePreviewSource;
     order: PrintOrder;
+    fileIndex: number;
   } | null>(null);
   const [compilingOrderId, setCompilingOrderId] = useState<string | null>(null);
+  const [printingFileKey, setPrintingFileKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'overview' | 'companion' | 'payments' | 'pricing' | 'settings' | 'plans'>('overview');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [partnerSigningIn, setPartnerSigningIn] = useState(false);
@@ -503,6 +506,88 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     } catch (err: any) {
       console.error('Auto-print error:', err);
       toast.error(`Print failed for #${order.token}: ${err?.message || 'Check printer connection'}`, { id: toastId });
+    }
+  };
+
+  // Print a SINGLE specific file from a customer order (with its own exact color/size/copies settings)
+  const handlePrintSingleFile = async (order: PrintOrder, fileIndex: number) => {
+    if (!order.id) return;
+    const fileEntry = order.files?.[fileIndex];
+    if (!fileEntry) return;
+
+    const currentReadiness = evaluateRelayPrinterReadiness(relaySnapshotRef.current, Date.now());
+    const hasHardwareFault =
+      currentReadiness.reasonCode === 'OUT_OF_PAPER' ||
+      currentReadiness.reasonCode === 'PAPER_JAM' ||
+      currentReadiness.reasonCode === 'PRINTER_ERROR' ||
+      currentReadiness.reasonCode === 'PRINTER_PAUSED' ||
+      currentReadiness.reasonCode === 'NOT_READY';
+
+    if (hasHardwareFault) {
+      toast.error(`${currentReadiness.statusLabel}: ${currentReadiness.message}`);
+      return;
+    }
+
+    const key = `${order.id}_${fileIndex}`;
+    setPrintingFileKey(key);
+
+    try {
+      const authRes = await fetch(`/api/orders/${encodeURIComponent(order.id)}/authorize-print`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const authData = await authRes.json().catch(() => ({ authorized: false }));
+      if (!authRes.ok || !authData.authorized) {
+        toast.error(authData.error || 'Payment not verified for this order. Printing blocked.');
+        return;
+      }
+
+      const fileSettings: Partial<PrintSettings> = fileEntry.settings || order.settings || {};
+      const list = editPrinters.length > 0 ? editPrinters : (shop?.printers || []);
+      const routedPrinterName =
+        list.length > 0
+          ? pickBestPrinterForSettings(list, undefined, {
+              color: fileSettings.color,
+              paperSize: fileSettings.paperSize,
+              paperType: fileSettings.paperType,
+            })
+          : '';
+      const displayPrinter = routedPrinterName || 'Connected Printer';
+      const label = fileEntry.fileName || `File ${fileIndex + 1}`;
+      const toastId = toast.loading(`Sending "${label}" to ${displayPrinter}...`);
+
+      const dispatch = await dispatchSingleOrderFileToPrinter(
+        order,
+        fileIndex,
+        shop?.id || user?.uid || '',
+        routedPrinterName || undefined
+      );
+
+      if (!dispatch.ok) {
+        toast.error(dispatch.message || `Could not print "${label}"`, { id: toastId });
+        return;
+      }
+
+      if (dispatch.channel === 'local') {
+        await updateDoc(doc(db, 'orders', order.id), {
+          status: order.status === 'Completed' || order.status === 'Ready for Pickup' ? order.status : 'Printing Started',
+          autoPrinted: true,
+          printJobDispatched: true,
+          printedAt: Date.now(),
+          printedOnPrinter: dispatch.printerName || displayPrinter,
+          updatedAt: Date.now(),
+        }).catch(() => {});
+      }
+
+      toast.success(
+        `Printed "${label}" (${fileSettings.color || 'B&W'}) on ${dispatch.printerName || displayPrinter}`,
+        { id: toastId }
+      );
+    } catch (err: any) {
+      console.error('Single-file print error:', err);
+      toast.error(`Print failed: ${err?.message || 'Check printer connection'}`);
+    } finally {
+      setPrintingFileKey(null);
     }
   };
 
@@ -1412,7 +1497,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         onClose={() => setDashboardPreview(null)}
         onPrintNow={
           dashboardPreview
-            ? () => triggerLiveAutoPrint(dashboardPreview.order, true)
+            ? () => handlePrintSingleFile(dashboardPreview.order, dashboardPreview.fileIndex)
             : undefined
         }
       />
@@ -1848,77 +1933,145 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                         </span>
                       </div>
 
-                      {/* Files list */}
+                      {/* Files list with live previews & separate per-file printing */}
                       <div className="space-y-1.5">
                         {order.files?.map((f, i) => {
                           const isPurged = Boolean(order.filesPurged);
-                          const thumb = !isPurged && Array.isArray((f as any).previewPages) && (f as any).previewPages[0]
-                            ? (f as any).previewPages[0]
-                            : null;
+                          const previewArr = Array.isArray((f as any).previewPages) ? (f as any).previewPages : [];
+                          const thumb =
+                            !isPurged && previewArr[0]
+                              ? previewArr[0]
+                              : !isPurged && f.fileUrl && isImageFile(f.fileName, f.fileType)
+                              ? f.fileUrl
+                              : null;
                           const canPreview = !isPurged && Boolean(f.fileUrl || thumb);
+                          const hasMultipleFiles = (order.files?.length || 0) > 1;
+                          const filePrintKey = `${order.id}_${i}`;
+                          const isPrintingThisFile = printingFileKey === filePrintKey;
+                          const fSettings = f.settings || order.settings;
+                          const isColorFile = fSettings?.color === 'Color';
+                          const openThisFilePreview = () =>
+                            setDashboardPreview({
+                              order,
+                              fileIndex: i,
+                              source: {
+                                fileUrl: f.fileUrl,
+                                fallbackPdfUrl:
+                                  !hasMultipleFiles && order.id
+                                    ? `/api/companion/download-pdf/${order.id}`
+                                    : undefined,
+                                previewPages: previewArr,
+                                fileName: f.fileName || `File ${i + 1}`,
+                                fileType: f.fileType,
+                                settings: fSettings,
+                                orderToken: order.token,
+                              },
+                            });
 
                           return (
                             <div key={i} className="flex items-center justify-between bg-slate-50 p-2 rounded-lg text-xs border border-slate-100 gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
+                              <div className="flex items-center gap-2.5 min-w-0">
                                 {thumb ? (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setDashboardPreview({
-                                        order,
-                                        source: {
-                                          fileUrl: f.fileUrl,
-                                          fallbackPdfUrl: order.id ? `/api/companion/download-pdf/${order.id}` : undefined,
-                                          previewPages: (f as any).previewPages,
-                                          fileName: f.fileName || 'Document',
-                                          fileType: f.fileType,
-                                          settings: f.settings || order.settings,
-                                          orderToken: order.token,
-                                        },
-                                      })
-                                    }
-                                    className="w-7 h-9 rounded border border-slate-200 bg-white overflow-hidden shrink-0 cursor-pointer hover:border-indigo-400 transition"
-                                    title="Click to preview file"
+                                    onClick={openThisFilePreview}
+                                    className="w-9 h-11 rounded-md border border-slate-200 bg-white overflow-hidden shrink-0 cursor-pointer hover:border-indigo-400 hover:shadow-xs transition relative group"
+                                    title="Click to inspect full preview"
                                   >
-                                    <img src={thumb} alt="" className="w-full h-full object-cover" />
+                                    <img
+                                      src={thumb}
+                                      alt={f.fileName || `File ${i + 1}`}
+                                      className={`w-full h-full object-cover ${!isColorFile ? 'grayscale' : ''}`}
+                                    />
                                   </button>
                                 ) : (
-                                  <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                  <button
+                                    type="button"
+                                    disabled={!canPreview}
+                                    onClick={canPreview ? openThisFilePreview : undefined}
+                                    className="w-9 h-11 rounded-md border border-slate-200 bg-white flex items-center justify-center shrink-0 text-slate-400 disabled:cursor-default cursor-pointer hover:border-indigo-400 hover:text-indigo-600 transition"
+                                    title={canPreview ? 'Click to preview file' : 'Preview unavailable'}
+                                  >
+                                    <FileText className="w-4 h-4" />
+                                  </button>
                                 )}
-                                <span className="font-medium text-slate-800 truncate">{f.fileName || 'Document'}</span>
-                                {f.settings && (
-                                  <span className="text-[10px] text-slate-500 font-normal shrink-0 hidden sm:inline">
-                                    ({f.settings.color || 'B&W'} • {f.settings.paperSize || 'A4'} • {f.settings.copies || 1} {f.settings.copies === 1 ? 'copy' : 'copies'})
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {hasMultipleFiles && (
+                                      <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200 px-1.5 py-0.2 rounded shrink-0">
+                                        #{i + 1}
+                                      </span>
+                                    )}
+                                    <span className="font-medium text-slate-800 truncate">{f.fileName || `Document ${i + 1}`}</span>
+                                  </div>
+                                  {fSettings && (
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px] text-slate-500">
+                                      <span
+                                        className={`font-semibold px-1.5 py-0.2 rounded ${
+                                          isColorFile
+                                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200/70'
+                                            : 'bg-slate-200/70 text-slate-700'
+                                        }`}
+                                      >
+                                        {isColorFile ? 'Color' : 'B&W'}
+                                      </span>
+                                      <span>{fSettings.paperSize || 'A4'}</span>
+                                      <span>•</span>
+                                      <span>{fSettings.orientation || 'Portrait'}</span>
+                                      <span>•</span>
+                                      <span>{fSettings.sides === 'Double' ? 'Double-Sided' : 'Single-Sided'}</span>
+                                      {fSettings.scaleOption === 'custom' && fSettings.customScalePercent ? (
+                                        <>
+                                          <span>•</span>
+                                          <span>{fSettings.customScalePercent}%</span>
+                                        </>
+                                      ) : null}
+                                      <span>•</span>
+                                      <span>
+                                        {fSettings.copies || 1} {(fSettings.copies || 1) === 1 ? 'copy' : 'copies'}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {canPreview ? (
+                                  <button
+                                    type="button"
+                                    onClick={openThisFilePreview}
+                                    className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-md shrink-0 transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>Preview</span>
+                                  </button>
+                                ) : isPurged ? (
+                                  <span className="text-[10px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
+                                    Auto-cleaned
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
+                                    Preparing...
                                   </span>
                                 )}
+
+                                {hasMultipleFiles && canPreview && (
+                                  <button
+                                    type="button"
+                                    disabled={isPrintingThisFile}
+                                    onClick={() => handlePrintSingleFile(order, i)}
+                                    className="text-[11px] font-semibold text-slate-800 hover:text-white bg-white hover:bg-slate-900 border border-slate-300 hover:border-slate-900 px-2.5 py-1 rounded-md shrink-0 transition flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                    title={`Print only "${f.fileName || `File ${i + 1}`}" with its own settings`}
+                                  >
+                                    {isPrintingThisFile ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Printer className="w-3 h-3" />
+                                    )}
+                                    <span>Print File</span>
+                                  </button>
+                                )}
                               </div>
-                              {canPreview ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setDashboardPreview({
-                                      order,
-                                      source: {
-                                        fileUrl: f.fileUrl,
-                                        fallbackPdfUrl: order.id ? `/api/companion/download-pdf/${order.id}` : undefined,
-                                        previewPages: (f as any).previewPages,
-                                        fileName: f.fileName || 'Document',
-                                        fileType: f.fileType,
-                                        settings: f.settings || order.settings,
-                                        orderToken: order.token,
-                                      },
-                                    })
-                                  }
-                                  className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-md shrink-0 transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                >
-                                  <Eye className="w-3 h-3" />
-                                  <span>Preview</span>
-                                </button>
-                              ) : isPurged ? (
-                                <span className="text-[10px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
-                                  Auto-cleaned
-                                </span>
-                              ) : null}
                             </div>
                           );
                         })}
@@ -1952,7 +2105,15 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                         className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
                         <Printer className="w-3.5 h-3.5" />
-                        <span>{order.status === 'Printing Started' || order.status === 'Ready for Pickup' ? 'Re-Print' : 'Print Now'}</span>
+                        <span>
+                          {(order.files?.length || 0) > 1
+                            ? order.status === 'Printing Started' || order.status === 'Ready for Pickup'
+                              ? `Re-Print All (${order.files!.length})`
+                              : `Print All (${order.files!.length})`
+                            : order.status === 'Printing Started' || order.status === 'Ready for Pickup'
+                            ? 'Re-Print'
+                            : 'Print Now'}
+                        </span>
                       </button>
 
                       {order.status === 'Printing Started' && (

@@ -846,9 +846,15 @@ async function buildRenderedPrintGroups(
   for (const f of files) {
     if (totalPagesBudget <= 0) break;
     const norm = normalizePrintSettings(f.settings || primarySettings);
-    const rendered = await renderPrintableFilesToPages([
-      { ...f, settings: norm },
-    ], options);
+    let rendered: string[] = [];
+    try {
+      rendered = await renderPrintableFilesToPages([
+        { ...f, settings: norm },
+      ], options);
+    } catch (fileErr) {
+      console.warn('Skipping unrenderable file during print group build:', f.fileName, fileErr);
+      continue;
+    }
     if (rendered.length === 0) continue;
 
     const sliced = rendered.slice(0, totalPagesBudget);
@@ -1405,6 +1411,8 @@ export async function dispatchExistingOrderToPrinter(
           paperSize: g.paperSize || 'A4',
           paperType: g.paperType || 'Plain',
           fitToPage: g.fitToPage !== false,
+          isPartJob: gi > 0,
+          isManualReprint: false,
           isReprint: gi > 0,
           pageDocIds: g.pageDocIds.filter((id) => typeof id === 'string' && id.startsWith('pjob_')),
           requestedAt: nowMs + gi,
@@ -1500,6 +1508,64 @@ export async function dispatchExistingOrderToPrinter(
     preferredPrinterName,
     forceReprint,
     allowPreviewFallback: forceReprint,
+  });
+}
+
+/**
+ * Dispatches a SINGLE specific file (`order.files[fileIndex]`) from a multi-file customer order
+ * directly to the best matching physical printer using that file's exact print settings.
+ */
+export async function dispatchSingleOrderFileToPrinter(
+  order: PrintOrder,
+  fileIndex: number,
+  shopId: string,
+  preferredPrinterName?: string
+): Promise<PrintDispatchResult> {
+  const fileEntry: any = Array.isArray(order.files) ? order.files[fileIndex] : null;
+  if (!fileEntry) {
+    return {
+      ok: false,
+      channel: 'none',
+      printerName: preferredPrinterName || 'Printer',
+      pageCount: 0,
+      agentOnline: true,
+      message: 'Selected file could not be found in this order.',
+    };
+  }
+
+  const hasSource =
+    Boolean(fileEntry.fileUrl) ||
+    (Array.isArray(fileEntry.previewPages) && fileEntry.previewPages.length > 0);
+
+  if (!hasSource) {
+    return {
+      ok: false,
+      channel: 'none',
+      printerName: preferredPrinterName || 'Printer',
+      pageCount: 0,
+      agentOnline: true,
+      message: 'This file is no longer available on the server (already auto-cleaned for privacy).',
+    };
+  }
+
+  const fileSettings = normalizePrintSettings(fileEntry.settings || order.settings);
+  const singleInput: PrintableFileInput = {
+    fileUrl: fileEntry.fileUrl || undefined,
+    fileName: fileEntry.fileName || `File_${fileIndex + 1}`,
+    fileType: fileEntry.fileType,
+    previewPages: Array.isArray(fileEntry.previewPages) ? fileEntry.previewPages : undefined,
+    settings: fileSettings,
+  };
+
+  return dispatchOrderToConnectedPrinter({
+    shopId,
+    orderId: order.id!,
+    orderToken: `${order.token}-F${fileIndex + 1}`,
+    files: [singleInput],
+    primarySettings: fileSettings,
+    preferredPrinterName,
+    forceReprint: true,
+    allowPreviewFallback: true,
   });
 }
 

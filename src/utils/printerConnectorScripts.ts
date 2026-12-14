@@ -1,11 +1,11 @@
 // Self-contained local + Firestore Cloud-Synced printer connector scripts (Windows, macOS/Linux, Docker)
-// v4.5.0: Native Win32 DEVMODE color forcing + 1:1 PageBounds WYSIWYG + PaperSize selection + persistent on-disk anti-duplicate lock + FIFO multi-group queue
+// v4.5.1: Native Win32 DEVMODE color forcing + multi-file spool hardening + 1:1 WYSIWYG + PaperSize + persistent on-disk anti-duplicate lock
 
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const LOCAL_AGENT_PORT = 17777;
 export const LOCAL_AGENT_URL = `http://127.0.0.1:${LOCAL_AGENT_PORT}`;
-export const AGENT_VERSION = '4.5.0';
+export const AGENT_VERSION = '4.5.1';
 
 export interface ConnectorConfig {
   shopId: string;
@@ -356,7 +356,7 @@ function Get-RealPrinters {
             $st = "Cover Open"
         } elseif ($errCode -eq 11 -or $extErrCode -eq 11) {
             $st = "Output Bin Full"
-        } elseif ($errCode -eq 10 -or $extErrCode -eq 10 -or ($pState -band 2) -ne 0 -or $rawSt -eq "1" -or $rawSt -match "(?i)error|fault") {
+        } elseif ($errCode -eq 10 -or $extErrCode -eq 10 -or ($pState -band 2) -ne 0 -or $rawSt -match "(?i)error|fault") {
             $st = "Printer Error"
         } elseif (($pState -band 1) -ne 0 -or $rawSt -eq "6" -or $rawSt -match "(?i)pause|stop") {
             $st = "Paused"
@@ -364,7 +364,8 @@ function Get-RealPrinters {
             $st = "Printing"
         } elseif ($rawSt -eq "5" -or $rawSt -eq "Warmup") {
             $st = "Warming Up"
-        } elseif ($rawSt -eq "3" -or $rawSt -eq "0" -or $rawSt -eq "Normal" -or -not $rawSt) {
+        } elseif ($rawSt -eq "3" -or $rawSt -eq "1" -or $rawSt -eq "2" -or $rawSt -eq "0" -or $rawSt -eq "Normal" -or $rawSt -eq "Idle" -or $rawSt -eq "Other" -or $rawSt -eq "Unknown" -or -not $rawSt) {
+            # Note: In WMI Win32_Printer, PrinterStatus 1 = Other and 2 = Unknown (commonly reported briefly while spooling job 1 -> job 2)
             $st = "Ready"
         } else {
             $st = $rawSt
@@ -558,22 +559,31 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
     }
 }
 
+$script:VerifiedOrderIds = New-Object 'System.Collections.Generic.HashSet[string]'
+
 function Verify-OrderBelongsToShop($OrderId) {
     if (-not $OrderId) { return $false }
     $cleanId = ([string]$OrderId -replace "[^a-zA-Z0-9_-]","")
     if (-not $cleanId) { return $false }
-    try {
-        $oUrl = "$FsBaseUrl/orders/$cleanId" + "?key=" + $FsApiKey
-        $oDoc = Invoke-RestMethod -Uri $oUrl -Method Get -TimeoutSec 6 -UseBasicParsing
-        if (-not $oDoc -or -not $oDoc.fields) { return $false }
-        $oShop = [string]$oDoc.fields.shopId.stringValue
-        if ($oShop -ne $ShopId) { return $false }
-        $pay = [string]$oDoc.fields.paymentStatus.stringValue
-        $st = [string]$oDoc.fields.status.stringValue
-        if ($pay -eq "PAID" -or $st -eq "Payment Complete" -or $st -eq "Waiting" -or $st -eq "Printing Started" -or $st -eq "Ready for Pickup") {
-            return $true
+    if ($script:VerifiedOrderIds.Contains($cleanId)) { return $true }
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try {
+            $oUrl = "$FsBaseUrl/orders/$cleanId" + "?key=" + $FsApiKey
+            $oDoc = Invoke-RestMethod -Uri $oUrl -Method Get -TimeoutSec 8 -UseBasicParsing
+            if (-not $oDoc -or -not $oDoc.fields) { return $false }
+            $oShop = [string]$oDoc.fields.shopId.stringValue
+            if ($oShop -ne $ShopId) { return $false }
+            $pay = [string]$oDoc.fields.paymentStatus.stringValue
+            $st = [string]$oDoc.fields.status.stringValue
+            if ($pay -eq "PAID" -or $st -eq "Payment Complete" -or $st -eq "Waiting" -or $st -eq "Printing Started" -or $st -eq "Ready for Pickup") {
+                [void]$script:VerifiedOrderIds.Add($cleanId)
+                return $true
+            }
+            return $false
+        } catch {
+            if ($attempt -eq 0) { Start-Sleep -Milliseconds 350 }
         }
-    } catch {}
+    }
     return $false
 }
 
@@ -637,23 +647,23 @@ function Add-PrintedKey($Key) {
 }
 
 function Process-CloudOrderJob($oj) {
-    if (-not $oj -or -not $oj.id) { return }
+    if (-not $oj -or -not $oj.id) { return $false }
     $jobId = [string]$oj.id
     $ordIdKey = if ($oj.orderId) { [string]$oj.orderId } else { "" }
     $groupIdx = if ($null -ne $oj.groupIndex) { [int]$oj.groupIndex } else { 0 }
     $ordGroupKey = if ($ordIdKey) { "og_" + $ordIdKey + "_g" + $groupIdx } else { "" }
     $isManualReprint = ($oj.isManualReprint -eq $true) -or ($oj.isReprint -eq $true -and $oj.isPartJob -ne $true -and $groupIdx -eq 0)
 
-    if (Test-PrintedKey $jobId) { return }
+    if (Test-PrintedKey $jobId) { return $false }
     if (-not $isManualReprint -and $ordGroupKey -and (Test-PrintedKey $ordGroupKey)) {
         Add-PrintedKey $jobId
         Write-AgentLog ("Skipped duplicate cloud job " + $jobId + " (" + $ordGroupKey + " already printed)")
-        return
+        return $false
     }
     $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$oj.requestedAt
     if ($ageMs -gt 600000) {
         Add-PrintedKey $jobId
-        return
+        return $false
     }
     $tokValid = ($AgentToken -and $oj.token -eq $AgentToken)
     $ordValid = $false
@@ -661,21 +671,39 @@ function Process-CloudOrderJob($oj) {
     if (-not $tokValid -and -not $ordValid) {
         Write-AgentLog ("Skipped unauthorized job " + $jobId)
         Add-PrintedKey $jobId
-        return
+        return $false
+    }
+
+    $chunkList = @($oj.pageDocIds)
+    if ($chunkList.Count -eq 0) {
+        Add-PrintedKey $jobId
+        $script:LastOrderErr = "Order #" + [string]$oj.orderToken + " had no rendered pages."
+        Sync-CloudHeartbeat (Get-RealPrinters) "" "" $jobId "" $script:LastOrderErr | Out-Null
+        return $false
+    }
+
+    # Check genuine hard printer faults BEFORE downloading or deleting page chunks
+    $prnNow = Get-RealPrinters
+    $target = Resolve-PrinterName $oj.printerName
+    $targetObj = $null
+    foreach ($pItem in $prnNow) {
+        if ($pItem.name -eq $target) { $targetObj = $pItem; break }
+    }
+    $hardFaults = @("Offline","Paper Jam","Out of Paper","Out of Ink / Toner","Cover Open","Output Bin Full","Paused","Printer Error")
+    if ($targetObj -and ($hardFaults -contains [string]$targetObj.status)) {
+        Add-PrintedKey $jobId
+        $script:LastOrderErr = "Printing paused: " + [string]$targetObj.name + " is " + [string]$targetObj.status
+        Write-AgentLog $script:LastOrderErr
+        Sync-CloudHeartbeat $prnNow "" "" $jobId "" $script:LastOrderErr | Out-Null
+        return $false
     }
 
     Add-PrintedKey $jobId
     if ($ordGroupKey) { Add-PrintedKey $ordGroupKey }
     Write-AgentLog ("Received cloud order job " + $jobId + " for order #" + [string]$oj.orderToken + " (group " + $groupIdx + ")")
 
-    $chunkList = @($oj.pageDocIds)
-    if ($chunkList.Count -eq 0) {
-        $script:LastOrderErr = "Order #" + [string]$oj.orderToken + " had no rendered pages."
-        Sync-CloudHeartbeat (Get-RealPrinters) "" "" $jobId "" $script:LastOrderErr | Out-Null
-        return
-    }
-
     $savedFiles = @()
+    $downloadedChunkUrls = @()
     $idx = 0
     foreach ($chunkId in $chunkList) {
         $cleanChunk = ([string]$chunkId -replace "[^a-zA-Z0-9_-]","")
@@ -688,9 +716,9 @@ function Process-CloudOrderJob($oj) {
                 $imgFile = Join-Path $env:TEMP ("ep_" + $cleanChunk + "_" + $idx + ".jpg")
                 [IO.File]::WriteAllBytes($imgFile, [Convert]::FromBase64String($b64))
                 $savedFiles += $imgFile
+                $downloadedChunkUrls += $cUrl
                 $idx++
             }
-            try { Invoke-RestMethod -Uri $cUrl -Method Delete -TimeoutSec 5 -UseBasicParsing | Out-Null } catch {}
         } catch {
             Write-AgentLog ("Chunk fetch error (" + $cleanChunk + "): " + [string]$_.Exception.Message)
         }
@@ -700,21 +728,7 @@ function Process-CloudOrderJob($oj) {
         $script:LastOrderErr = "Could not download page data for order #" + [string]$oj.orderToken
         Write-AgentLog $script:LastOrderErr
         Sync-CloudHeartbeat (Get-RealPrinters) "" "" $jobId "" $script:LastOrderErr | Out-Null
-        return
-    }
-
-    $prnNow = Get-RealPrinters
-    $target = Resolve-PrinterName $oj.printerName
-    $targetObj = $null
-    foreach ($pItem in $prnNow) {
-        if ($pItem.name -eq $target) { $targetObj = $pItem; break }
-    }
-    if ($targetObj -and -not $targetObj.isReady) {
-        foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
-        $script:LastOrderErr = "Printing paused: " + [string]$targetObj.name + " is " + [string]$targetObj.status
-        Write-AgentLog $script:LastOrderErr
-        Sync-CloudHeartbeat $prnNow "" "" $jobId "" $script:LastOrderErr | Out-Null
-        return
+        return $false
     }
 
     $copies = if ($oj.copies -and [int]$oj.copies -gt 1) { [Math]::Min(50, [int]$oj.copies) } else { 1 }
@@ -729,16 +743,22 @@ function Process-CloudOrderJob($oj) {
 
     $prn = Get-RealPrinters
     if ($res.ok) {
+        # Delete temporary page chunks only AFTER the Windows Print Spooler accepted the job
+        foreach ($du in $downloadedChunkUrls) {
+            try { Invoke-RestMethod -Uri $du -Method Delete -TimeoutSec 5 -UseBasicParsing | Out-Null } catch {}
+        }
         $finalPrinter = if ($res.printer) { [string]$res.printer } else { "Default Printer" }
         $script:LastOrderDoneId = $jobId
         $script:LastOrderMsg = "Printed order #" + [string]$oj.orderToken + " (" + $savedFiles.Count + " page(s), " + $(if ($isColor) { "Color" } else { "B&W" }) + ") on " + $finalPrinter
         $script:LastOrderErr = ""
         if ($oj.orderId) { Mark-OrderPrintedInFirestore $oj.orderId $finalPrinter }
         Sync-CloudHeartbeat $prn "" "" $jobId $script:LastOrderMsg "" | Out-Null
+        return $true
     } else {
         $script:LastOrderErr = "Print failed for #" + [string]$oj.orderToken + ": " + [string]$res.error
         Write-AgentLog $script:LastOrderErr
         Sync-CloudHeartbeat $prn "" "" $jobId "" $script:LastOrderErr | Out-Null
+        return $false
     }
 }
 
@@ -765,13 +785,17 @@ function Poll-CloudJobs {
             }
         }
 
-        # 2. Check FIFO Order Queue (orderQueueJson array) so concurrent orders never overwrite each other
+        # 2. Check FIFO Order Queue (orderQueueJson array) so concurrent & multi-file orders ALL print cleanly in sequence
         $oqRaw = $doc.fields.orderQueueJson.stringValue
         if ($oqRaw) {
             try {
                 $qItems = @($oqRaw | ConvertFrom-Json)
                 foreach ($item in $qItems) {
-                    Process-CloudOrderJob $item
+                    $didPrint = Process-CloudOrderJob $item
+                    if ($didPrint) {
+                        # Brief spooler settle delay so consecutive groups apply distinct DEVMODE color/size settings cleanly
+                        Start-Sleep -Milliseconds 700
+                    }
                 }
             } catch {
                 Write-AgentLog ("Queue parse error: " + [string]$_.Exception.Message)
@@ -783,7 +807,7 @@ function Poll-CloudJobs {
         if ($ojRaw) {
             try {
                 $oj = $ojRaw | ConvertFrom-Json
-                Process-CloudOrderJob $oj
+                Process-CloudOrderJob $oj | Out-Null
             } catch {}
         }
     } catch {}
@@ -1222,21 +1246,31 @@ def print_page_files(files, target_name, copies=1, duplex=False, landscape=False
     subprocess.run(cmd, check=True)
     return True
 
+verified_order_ids = set()
+
 def verify_order(order_id):
     clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(order_id or ""))
     if not clean:
         return False
-    try:
-        with urllib.request.urlopen(f"{FS_BASE_URL}/orders/{clean}?key={FS_API_KEY}", timeout=6) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
-        fields = doc.get("fields", {})
-        if fields.get("shopId", {}).get("stringValue") != SHOP_ID:
+    if clean in verified_order_ids:
+        return True
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(f"{FS_BASE_URL}/orders/{clean}?key={FS_API_KEY}", timeout=8) as resp:
+                doc = json.loads(resp.read().decode("utf-8"))
+            fields = doc.get("fields", {})
+            if fields.get("shopId", {}).get("stringValue") != SHOP_ID:
+                return False
+            pay = fields.get("paymentStatus", {}).get("stringValue", "")
+            st = fields.get("status", {}).get("stringValue", "")
+            if pay == "PAID" or st in ("Payment Complete", "Waiting", "Printing Started", "Ready for Pickup"):
+                verified_order_ids.add(clean)
+                return True
             return False
-        pay = fields.get("paymentStatus", {}).get("stringValue", "")
-        st = fields.get("status", {}).get("stringValue", "")
-        return pay == "PAID" or st in ("Payment Complete", "Waiting", "Printing Started", "Ready for Pickup")
-    except Exception:
-        return False
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.35)
+    return False
 
 def mark_order_printed(order_id, printer_name):
     clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(order_id or ""))
@@ -1333,7 +1367,7 @@ def add_printed_key(key):
 
 def process_order_job(oj):
     if not isinstance(oj, dict):
-        return
+        return False
     oid = str(oj.get("id", ""))
     ord_id = str(oj.get("orderId", "") or "")
     group_idx = int(oj.get("groupIndex", 0) or 0)
@@ -1341,20 +1375,21 @@ def process_order_job(oj):
     is_manual_reprint = bool(oj.get("isManualReprint")) or (bool(oj.get("isReprint")) and not bool(oj.get("isPartJob")) and group_idx == 0)
 
     if not oid or has_printed_key(oid):
-        return
+        return False
     if not is_manual_reprint and ord_group_key and has_printed_key(ord_group_key):
         add_printed_key(oid)
-        return
+        return False
     if int(time.time() * 1000) - int(oj.get("requestedAt", 0)) > 600000:
         add_printed_key(oid)
-        return
+        return False
     ok_auth = (AGENT_TOKEN and oj.get("token") == AGENT_TOKEN) or verify_order(oj.get("orderId"))
     add_printed_key(oid)
     if ord_group_key:
         add_printed_key(ord_group_key)
     if not ok_auth or not oj.get("pageDocIds"):
-        return
+        return False
     saved = []
+    downloaded_urls = []
     for cid in oj.get("pageDocIds", []):
         clean_c = re.sub(r"[^a-zA-Z0-9_-]", "", str(cid))
         if not clean_c:
@@ -1368,10 +1403,7 @@ def process_order_job(oj):
                 with tempfile.NamedTemporaryFile("wb", suffix=".jpg", delete=False) as tf:
                     tf.write(base64.b64decode(b64))
                     saved.append(tf.name)
-            try:
-                urllib.request.urlopen(urllib.request.Request(c_url, method="DELETE"), timeout=5)
-            except Exception:
-                pass
+                    downloaded_urls.append(c_url)
         except Exception:
             pass
     if saved:
@@ -1380,17 +1412,25 @@ def process_order_job(oj):
         paper_size = str(oj.get("paperSize", "A4") or "A4")
         try:
             print_page_files(saved, target, oj.get("copies", 1), bool(oj.get("duplex")), oj.get("orientation") == "Landscape", is_color, oj.get("fitToPage") is not False, paper_size)
+            for du in downloaded_urls:
+                try:
+                    urllib.request.urlopen(urllib.request.Request(du, method="DELETE"), timeout=5)
+                except Exception:
+                    pass
             if oj.get("orderId"):
                 mark_order_printed(oj.get("orderId"), target or "Default Printer")
             sync_cloud(order_done_id=oid, order_done_msg=f"Printed order #{oj.get('orderToken', '')} ({len(saved)} page(s), {'Color' if is_color else 'B&W'}) on {target or 'Default Printer'}")
+            return True
         except Exception as e:
             sync_cloud(order_done_id=oid, order_err=f"Print failed: {e}")
+            return False
         finally:
             for sf in saved:
                 try:
                     os.remove(sf)
                 except Exception:
                     pass
+    return False
 
 def cloud_loop():
     handled_test = ""
@@ -1420,7 +1460,8 @@ def cloud_loop():
                     q_items = json.loads(oq_raw)
                     if isinstance(q_items, list):
                         for item in q_items:
-                            process_order_job(item)
+                            if process_order_job(item):
+                                time.sleep(0.7)
                 except Exception:
                     pass
 

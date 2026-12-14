@@ -141,6 +141,7 @@ export function Review() {
     stagedCopiesForDriver: number;
     stagedPrintGroups: StagedPrintGroup[];
   }> | null>(null);
+  const assetsPromiseRef = useRef<Promise<void> | null>(null);
   const activePaymentOrderRef = useRef<{ orderId: string; token: string } | null>(null);
   const paymentHandledRef = useRef<boolean>(false);
 
@@ -374,7 +375,7 @@ export function Review() {
 
     prewarmPromiseRef.current = createPromise;
 
-    // 2. NON-BLOCKING BACKGROUND PIPELINE: Stage full 300-DPI print pages into Firestore
+    // 2. NON-BLOCKING BACKGROUND PIPELINE A: Stage full 300-DPI print pages into Firestore
     // Runs silently while the customer reviews & enters their UPI PIN — NEVER delays Razorpay opening!
     if (shopId && shopId !== 'demo-local-shop' && uploadFiles.length > 0 && !stagingPromiseRef.current) {
       stagingPromiseRef.current = (async () => {
@@ -408,6 +409,88 @@ export function Review() {
             stagedPrintGroups: [] as StagedPrintGroup[],
           };
         }
+      })();
+    }
+
+    // 3. NON-BLOCKING BACKGROUND PIPELINE B: Generate Shop Dashboard previews + upload original files
+    // Ensures Shop Dashboard ALWAYS shows crisp thumbnails/previews AND can print each file separately!
+    if (uploadFiles.length > 0 && !assetsPromiseRef.current) {
+      assetsPromiseRef.current = (async () => {
+        try {
+          const maxPreviewCharsPerFile = Math.max(
+            45_000,
+            Math.floor(480_000 / Math.max(1, uploadFiles.length))
+          );
+
+          // Step B1: Fast compact thumbnails (~150ms) so previews appear immediately in Shop Dashboard
+          const previewsList = await Promise.all(
+            uploadFiles.map((uf) =>
+              uf.file
+                ? generateCompactPreviewPages(uf.file, 1)
+                    .then((raw) => raw.filter((p) => p.length <= maxPreviewCharsPerFile))
+                    .catch(() => [] as string[])
+                : Promise.resolve([] as string[])
+            )
+          );
+
+          const buildFilesArray = (
+            uploads?: Array<{ url: string; path: string }>
+          ) =>
+            uploadFiles.map((uf, idx) => {
+              const base = lightFiles[idx];
+              return sanitizeForFirestore({
+                ...base,
+                fileUrl: uploads?.[idx]?.url || base.fileUrl || '',
+                filePath: uploads?.[idx]?.path || base.filePath || '',
+                previewPages: previewsList[idx] || [],
+                price: Number(uf.price || 0),
+                shopPrice: Number(uf.shopPrice ?? uf.price ?? 0),
+              });
+            });
+
+          const created = await createPromise.catch(() => null);
+          if (!created) return;
+
+          if (previewsList.some((arr) => arr.length > 0)) {
+            await updateDoc(doc(db, 'orders', created.orderId), {
+              files: buildFilesArray(),
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          }
+
+          // Step B2: Upload full original files to server for high-res Dashboard Preview, PDF compile & Per-File Print
+          const uploadResults = await Promise.all(
+            uploadFiles.map(async (uf) => {
+              if (!uf.file) return { url: uf.fileUrl || '', path: uf.filePath || '' };
+              try {
+                const formData = new FormData();
+                formData.append('file', uf.file);
+                formData.append('orderId', created.orderId);
+                formData.append('shopId', shopId || '');
+                formData.append('purpose', 'print_order');
+                const apiRes = await fetch('/api/upload', {
+                  method: 'POST',
+                  body: formData,
+                  signal: AbortSignal.timeout(12000),
+                });
+                const apiData = await parseResponseJson(apiRes, `Upload failed for ${uf.fileName}`);
+                return {
+                  url: apiData.url || '',
+                  path: apiData.path || '',
+                };
+              } catch {
+                return { url: uf.fileUrl || '', path: uf.filePath || '' };
+              }
+            })
+          );
+
+          if (uploadResults.some((r) => Boolean(r.url))) {
+            await updateDoc(doc(db, 'orders', created.orderId), {
+              files: buildFilesArray(uploadResults),
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          }
+        } catch {}
       })();
     }
 
@@ -578,12 +661,15 @@ export function Review() {
               })()
             : Promise.resolve({ url: uf.fileUrl || '', path: uf.filePath || '' });
 
-        const previewPromise =
-          uf.file && idx < 4
-            ? generateCompactPreviewPages(uf.file, 1)
-                .then((raw) => raw.filter((p) => p.length <= 160_000))
-                .catch(() => [] as string[])
-            : Promise.resolve([] as string[]);
+        const maxPreviewCharsPerFile = Math.max(
+          45_000,
+          Math.floor(480_000 / Math.max(1, state.uploadFiles.length))
+        );
+        const previewPromise = uf.file
+          ? generateCompactPreviewPages(uf.file, 1)
+              .then((raw) => raw.filter((p) => p.length <= maxPreviewCharsPerFile))
+              .catch(() => [] as string[])
+          : Promise.resolve([] as string[]);
 
         const [uploadRes, compactPreviews] = await Promise.all([uploadPromise, previewPromise]);
 
@@ -828,12 +914,12 @@ export function Review() {
           activePaymentOrderRef.current = null;
           try {
             setStatusText('Confirming payment...');
-            // Ensure background 300-DPI page staging has attached stagedPageDocIds before server verifies & dispatches
+            // Ensure background 300-DPI page staging has attached stagedPageDocIds & stagedPrintGroups before server verifies & dispatches
             // (almost always already finished while user was entering UPI PIN -> 0ms wait!)
             if (stagingPromiseRef.current) {
               await Promise.race([
                 stagingPromiseRef.current,
-                new Promise((r) => setTimeout(r, 6000)),
+                new Promise((r) => setTimeout(r, 10000)),
               ]);
             }
 
@@ -854,6 +940,7 @@ export function Review() {
             createdOrderRef.current = null;
             prewarmPromiseRef.current = null;
             stagingPromiseRef.current = null;
+            assetsPromiseRef.current = null;
             clearPendingPayment(orderId);
 
             let dispatchResult: any;
