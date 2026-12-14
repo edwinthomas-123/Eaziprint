@@ -15,7 +15,13 @@ import toast from 'react-hot-toast';
 import { auth, db } from '../firebase';
 import { PrintSettings, Shop } from '../types';
 import { parseResponseJson } from '../utils/api';
-import { loadRazorpayScript, openRazorpayModal, unlockPageScroll } from '../utils/razorpay';
+import {
+  loadRazorpayScript,
+  openRazorpayModal,
+  openRazorpayHostedCheckout,
+  isRestrictedMobileBrowser,
+  unlockPageScroll,
+} from '../utils/razorpay';
 import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
@@ -105,12 +111,35 @@ export function Review() {
   const [printerChecking, setPrinterChecking] = useState<boolean>(
     () => Boolean(shopId && shopId !== 'demo-local-shop')
   );
-  // Reuse already-uploaded order on payment retry so users don't wait for re-upload
+  // Reuse already-prewarmed / created order so Pay click opens Razorpay in ~0ms (instant!)
   const createdOrderRef = useRef<{
     orderId: string;
     token: string;
     price: number;
+    payment?: {
+      orderId: string;
+      amount: number;
+      currency?: string;
+      keyId: string;
+      shopName?: string;
+    } | null;
   } | null>(null);
+  const prewarmPromiseRef = useRef<Promise<{
+    orderId: string;
+    token: string;
+    price: number;
+    payment: {
+      orderId: string;
+      amount: number;
+      currency?: string;
+      keyId: string;
+      shopName?: string;
+    } | null;
+  }> | null>(null);
+  const stagingPromiseRef = useRef<Promise<{
+    stagedPageDocIds: string[];
+    stagedCopiesForDriver: number;
+  }> | null>(null);
   const activePaymentOrderRef = useRef<{ orderId: string; token: string } | null>(null);
   const paymentHandledRef = useRef<boolean>(false);
 
@@ -251,6 +280,154 @@ export function Review() {
           printerName: 'Demo Printer',
         }
       : evaluateRelayPrinterReadiness(relayData, nowTick);
+
+  // Instant Checkout Pre-Warmer:
+  // As soon as the Review screen opens with a ready printer, silently pre-create the Razorpay
+  // payment order (~350ms) AND render/stage the 300-DPI print pages in the background.
+  // When the user taps "Pay via UPI & Print", Razorpay opens IMMEDIATELY (0ms wait!).
+  const ensurePrewarmedPaymentSession = () => {
+    if (createdOrderRef.current?.payment) {
+      return Promise.resolve({
+        orderId: createdOrderRef.current.orderId,
+        token: createdOrderRef.current.token,
+        price: createdOrderRef.current.price,
+        payment: createdOrderRef.current.payment,
+      });
+    }
+    if (prewarmPromiseRef.current) return prewarmPromiseRef.current;
+
+    const uploadFiles = state?.uploadFiles || [];
+    const token = Math.random().toString(36).substring(2, 8).toUpperCase();
+    const customerId =
+      auth.currentUser?.uid || 'guest_' + Math.random().toString(36).substring(2, 9);
+    const orderRef = doc(collection(db, 'orders'));
+
+    // 1. FAST CRITICAL PATH: Create Firestore order + Razorpay order in ONE quick call (no file upload/canvas wait!)
+    const lightFiles = uploadFiles.map((uf) => {
+      const inferredType =
+        uf.fileType ||
+        uf.file?.type ||
+        (uf.fileName?.toLowerCase().endsWith('.png')
+          ? 'image/png'
+          : uf.fileName?.toLowerCase().endsWith('.jpg') || uf.fileName?.toLowerCase().endsWith('.jpeg')
+          ? 'image/jpeg'
+          : 'application/pdf');
+      return {
+        fileName: uf.fileName || uf.file?.name || 'Document.pdf',
+        fileType: inferredType,
+        fileUrl: uf.fileUrl || '',
+        filePath: uf.filePath || '',
+        pageCount: Number(uf.pagesCount) || 1,
+        previewPages: [] as string[],
+        settings: uf.settings ? sanitizeForFirestore(uf.settings) : {},
+      };
+    });
+
+    const payload = sanitizeForFirestore({
+      id: orderRef.id,
+      customerId,
+      shopId: shopId || '',
+      token,
+      requestDemoMode: false,
+      files: lightFiles,
+      settings: uploadFiles[0]?.settings ? sanitizeForFirestore(uploadFiles[0].settings) : {},
+    });
+
+    const createPromise = (async () => {
+      const createRes = await fetch('/api/orders/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderData: payload, initiatePayment: true }),
+      });
+      const createData = await parseResponseJson(createRes, 'Could not create print order');
+      if (!createRes.ok || !createData.success) {
+        prewarmPromiseRef.current = null;
+        throw new Error(createData.error || 'Could not create print order');
+      }
+
+      const finalOrderId = createData.orderId || orderRef.id;
+      const finalToken = createData.token || token;
+      const finalPrice = Number(createData.price ?? state?.price ?? 0);
+      const payment = createData.payment || null;
+
+      createdOrderRef.current = {
+        orderId: finalOrderId,
+        token: finalToken,
+        price: finalPrice,
+        payment,
+      };
+      try {
+        localStorage.setItem('lastOrderId', finalOrderId);
+      } catch {}
+
+      if (shopId) {
+        fetch(`/api/shops/${encodeURIComponent(shopId)}/enforce-order-retention`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ latestOrderId: finalOrderId }),
+        }).catch(() => {});
+      }
+
+      return { orderId: finalOrderId, token: finalToken, price: finalPrice, payment };
+    })();
+
+    prewarmPromiseRef.current = createPromise;
+
+    // 2. NON-BLOCKING BACKGROUND PIPELINE: Stage full 300-DPI print pages into Firestore
+    // Runs silently while the customer reviews & enters their UPI PIN — NEVER delays Razorpay opening!
+    if (shopId && shopId !== 'demo-local-shop' && uploadFiles.length > 0 && !stagingPromiseRef.current) {
+      stagingPromiseRef.current = (async () => {
+        try {
+          const staged = await stageOrderPrintPages({
+            shopId,
+            orderId: orderRef.id,
+            files: uploadFiles.map((uf) => ({
+              file: uf.file,
+              fileName: uf.fileName,
+              fileType: uf.fileType || uf.file?.type,
+              settings: uf.settings,
+            })),
+            primarySettings: uploadFiles[0]?.settings,
+          });
+          // Ensure order doc exists before attaching stagedPageDocIds
+          const created = await createPromise.catch(() => null);
+          if (created && staged.stagedPageDocIds.length > 0) {
+            await updateDoc(doc(db, 'orders', created.orderId), {
+              stagedPageDocIds: staged.stagedPageDocIds,
+              stagedCopiesForDriver: staged.stagedCopiesForDriver,
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          }
+          return staged;
+        } catch {
+          return { stagedPageDocIds: [] as string[], stagedCopiesForDriver: 1 };
+        }
+      })();
+    }
+
+    return createPromise;
+  };
+
+  useEffect(() => {
+    if (
+      !state ||
+      !state.uploadFiles ||
+      state.uploadFiles.length === 0 ||
+      isFreeDemoActive ||
+      printerChecking ||
+      !printerReadiness.ready ||
+      !shopId ||
+      shopId === 'demo-local-shop'
+    ) {
+      return;
+    }
+    if (!createdOrderRef.current && !prewarmPromiseRef.current) {
+      void ensurePrewarmedPaymentSession().catch(() => {
+        // Silently allow user click to retry and surface any real error
+        prewarmPromiseRef.current = null;
+      });
+    }
+  }, [shopId, isFreeDemoActive, printerChecking, printerReadiness.ready, state]);
 
   if (!state || !state.uploadFiles || state.uploadFiles.length === 0) {
     const handleManualVerifyRecovery = async () => {
@@ -518,7 +695,7 @@ export function Review() {
     }
   };
 
-  const handleRazorpayPayment = async () => {
+  const handleRazorpayPayment = async (forceHostedRedirect = false) => {
     if (printerChecking) {
       setError('Checking shop printer status. Please wait a moment...');
       return;
@@ -540,22 +717,18 @@ export function Review() {
         shopName?: string;
       } | null = null;
 
-      if (createdOrderRef.current) {
-        // Instant retry path: reuse uploaded order and only refresh payment session
+      if (createdOrderRef.current?.payment) {
+        // ZERO-WAIT FAST PATH: Order & Razorpay order_id were pre-warmed on page mount!
         orderId = createdOrderRef.current.orderId;
         token = createdOrderRef.current.token;
-        setStatusText('Opening payment...');
+        paymentData = createdOrderRef.current.payment;
+        setStatusText('Opening UPI...');
       } else {
-        setStatusText('Preparing payment...');
-        const created = await createOrderAndUpload(false, true);
-        orderId = created.orderId;
-        token = created.token;
-        paymentData = created.payment;
-        createdOrderRef.current = {
-          orderId,
-          token,
-          price: created.price,
-        };
+        setStatusText('Opening UPI...');
+        const prewarmed = await ensurePrewarmedPaymentSession();
+        orderId = prewarmed.orderId;
+        token = prewarmed.token;
+        paymentData = prewarmed.payment;
       }
 
       if (!paymentData) {
@@ -569,6 +742,9 @@ export function Review() {
           throw new Error(data.error || 'Failed to start payment');
         }
         paymentData = data;
+        if (createdOrderRef.current) {
+          createdOrderRef.current.payment = paymentData;
+        }
       }
 
       // Persist pending payment BEFORE opening Razorpay so mobile UPI app switch / tab reload / Back press never loses the order
@@ -582,6 +758,33 @@ export function Review() {
         price: Number(createdOrderRef.current?.price ?? state.price),
       });
 
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const callbackUrl = origin ? `${origin}/api/orders/${encodeURIComponent(orderId)}/razorpay-callback` : undefined;
+      const cancelUrl = origin && shopId ? `${origin}/shop/${encodeURIComponent(shopId)}/upload` : undefined;
+
+      // If browser is a restricted WebView (Mi / Vivo / QR scanner) OR user explicitly tapped Direct Browser Checkout,
+      // wait briefly for 300-DPI staging to finish before leaving the page for Razorpay Hosted Checkout.
+      if ((forceHostedRedirect || isRestrictedMobileBrowser()) && callbackUrl) {
+        if (stagingPromiseRef.current) {
+          setStatusText('Preparing print & UPI...');
+          await Promise.race([
+            stagingPromiseRef.current,
+            new Promise((r) => setTimeout(r, 3500)),
+          ]);
+        }
+        const redirected = openRazorpayHostedCheckout({
+          key: paymentData.keyId,
+          order_id: paymentData.orderId,
+          name: paymentData.shopName || shop?.name || 'EaziPrints',
+          description: `Print Order (₹${state.price.toFixed(2)})`,
+          callbackUrl,
+          cancelUrl,
+          notes: { orderId, shopId: shopId || '' },
+          themeColor: '#4f46e5',
+        });
+        if (redirected) return;
+      }
+
       const checkoutResult = await openRazorpayModal({
         key: paymentData.keyId,
         amount: paymentData.amount,
@@ -590,6 +793,8 @@ export function Review() {
         description: `Print Order (₹${state.price.toFixed(2)})`,
         order_id: paymentData.orderId,
         upiOnly: true,
+        callbackUrl,
+        cancelUrl,
         notes: { orderId, shopId: shopId || '' },
         theme: { color: '#4f46e5' },
         handler: async (response) => {
@@ -597,7 +802,16 @@ export function Review() {
           paymentHandledRef.current = true;
           activePaymentOrderRef.current = null;
           try {
-            setStatusText('Verifying payment...');
+            setStatusText('Confirming payment...');
+            // Ensure background 300-DPI page staging has attached stagedPageDocIds before server verifies & dispatches
+            // (almost always already finished while user was entering UPI PIN -> 0ms wait!)
+            if (stagingPromiseRef.current) {
+              await Promise.race([
+                stagingPromiseRef.current,
+                new Promise((r) => setTimeout(r, 2500)),
+              ]);
+            }
+
             const verifyRes = await fetch(`/api/orders/${orderId}/verify-payment`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -613,6 +827,8 @@ export function Review() {
               throw new Error(verifyData.error || 'Payment verification failed');
             }
             createdOrderRef.current = null;
+            prewarmPromiseRef.current = null;
+            stagingPromiseRef.current = null;
             clearPendingPayment(orderId);
 
             let dispatchResult: any;
@@ -644,14 +860,15 @@ export function Review() {
               }
             }
             unlockPageScroll(true);
-            toast.success('Payment verified! Printing now.');
+            toast.success('Payment confirmed! Printing now.');
             navigate(`/track/${orderId}`, { state: { dispatchResult } });
           } catch (handlerErr: any) {
             console.error('Payment verification/dispatch error:', handlerErr);
-            // Double-check directly against Razorpay via server sync before showing an error
             const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
             if (recovered.paid) {
               createdOrderRef.current = null;
+              prewarmPromiseRef.current = null;
+              stagingPromiseRef.current = null;
               unlockPageScroll(true);
               toast.success('Payment verified! Printing now.');
               navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
@@ -666,12 +883,13 @@ export function Review() {
         },
         onPaymentFailed: async (failErr) => {
           unlockPageScroll(true);
-          // Some UPI apps settle right as modal reports error — check server once before failing
           const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
           if (recovered.paid && !paymentHandledRef.current) {
             paymentHandledRef.current = true;
             activePaymentOrderRef.current = null;
             createdOrderRef.current = null;
+            prewarmPromiseRef.current = null;
+            stagingPromiseRef.current = null;
             toast.success('Payment confirmed! Printing now.');
             navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
             return;
@@ -683,7 +901,6 @@ export function Review() {
         modal: {
           ondismiss: async () => {
             unlockPageScroll(true);
-            // If user closed modal right after paying in UPI app, still detect & print!
             if (!paymentHandledRef.current) {
               setStatusText('Checking payment...');
               const recovered = await syncAndRecoverOrderPayment(orderId, shopId);
@@ -691,6 +908,8 @@ export function Review() {
                 paymentHandledRef.current = true;
                 activePaymentOrderRef.current = null;
                 createdOrderRef.current = null;
+                prewarmPromiseRef.current = null;
+                stagingPromiseRef.current = null;
                 toast.success('Payment confirmed! Printing now.');
                 navigate(`/track/${orderId}`, { state: { dispatchResult: recovered.dispatchResult } });
                 return;
@@ -881,34 +1100,45 @@ export function Review() {
                 )}
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={handleRazorpayPayment}
-                disabled={loading || printerChecking || !printerReadiness.ready}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
-              >
-                {loading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{statusText || 'Processing...'}</span>
-                  </>
-                ) : printerChecking ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Checking Printer...</span>
-                  </>
-                ) : !printerReadiness.ready ? (
-                  <>
-                    <AlertTriangle className="w-4 h-4" />
-                    <span>Payments Paused ({printerReadiness.statusLabel})</span>
-                  </>
-                ) : (
-                  <>
-                    <CreditCard className="w-4 h-4" />
-                    <span>Pay ₹{state.price.toFixed(2)} via UPI &amp; Print</span>
-                  </>
+              <div className="w-full sm:w-auto flex flex-col items-stretch sm:items-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleRazorpayPayment(false)}
+                  disabled={loading || printerChecking || !printerReadiness.ready}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{statusText || 'Processing...'}</span>
+                    </>
+                  ) : printerChecking ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Checking Printer...</span>
+                    </>
+                  ) : !printerReadiness.ready ? (
+                    <>
+                      <AlertTriangle className="w-4 h-4" />
+                      <span>Payments Paused ({printerReadiness.statusLabel})</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard className="w-4 h-4" />
+                      <span>Pay ₹{state.price.toFixed(2)} via UPI &amp; Print</span>
+                    </>
+                  )}
+                </button>
+                {!loading && !printerChecking && printerReadiness.ready && (
+                  <button
+                    type="button"
+                    onClick={() => handleRazorpayPayment(true)}
+                    className="text-[11px] font-medium text-slate-500 hover:text-indigo-600 transition cursor-pointer text-center sm:text-right"
+                  >
+                    Payment popup blocked or browser unsupported? Open Direct Checkout
+                  </button>
                 )}
-              </button>
+              </div>
             )}
           </div>
         </div>

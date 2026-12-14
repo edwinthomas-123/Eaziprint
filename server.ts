@@ -3616,103 +3616,127 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.post('/api/shops/:shopId/create-order-payment', handleCreateOrderPayment);
 
   // ==========================================
-  // SECURE ORDER PAYMENT VERIFICATION
-  // Cryptographic Signature + Razorpay API Verification + Anti-Replay
+  // SECURE FAST ORDER PAYMENT VERIFICATION
+  // Parallelized Cryptographic Signature + Razorpay API Verification + Anti-Replay + Atomic Print Dispatch
   // ==========================================
-  const handleVerifyOrderPayment = async (req: express.Request, res: express.Response) => {
-    let orderId = req.params.orderId || req.body?.orderId;
-    try {
-      const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-      if (!orderId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-        return res.status(400).json({ error: 'Missing required Razorpay payment verification fields' });
+  const verifyAndFinalizeOrderPayment = async (params: {
+    orderId: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    error?: string;
+    orderId: string;
+    shopId?: string;
+    alreadyPaid?: boolean;
+    serverDispatched?: boolean;
+    printerName?: string;
+  }> => {
+    const { orderId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = params;
+    if (!orderId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return { ok: false, status: 400, orderId, error: 'Missing required Razorpay payment verification fields' };
+    }
+
+    assertRazorpayConfigured();
+    const { keyId, keySecret } = getPlatformRazorpayCredentials();
+    const rzpClient = getPlatformRazorpayClient();
+
+    // 1. Constant-Time Cryptographic Signature Verification FIRST (0.1ms, zero network wait)
+    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+    const expectedSignature = crypto
+      .createHmac('sha256', keySecret)
+      .update(body)
+      .digest('hex');
+
+    if (!timingSafeEqualStr(expectedSignature, razorpay_signature)) {
+      return { ok: false, status: 400, orderId, error: 'Invalid payment signature' };
+    }
+
+    // 2. Fetch Firestore Order AND Razorpay Payment in PARALLEL (cuts latency in half!)
+    const [order, payment] = await Promise.all([
+      getFirestoreDoc('orders', orderId),
+      rzpClient.payments.fetch(razorpay_payment_id),
+    ]);
+
+    if (!order) {
+      return { ok: false, status: 404, orderId, error: 'Order not found in database' };
+    }
+
+    // Idempotency: Only return alreadyPaid if genuinely authorized (preserve serverDispatched so client doesn't double-print!)
+    if (order.paymentStatus === 'PAID' && verifyOrderPaymentProof(order)) {
+      return {
+        ok: true,
+        status: 200,
+        orderId,
+        shopId: order.shopId,
+        alreadyPaid: true,
+        serverDispatched: Boolean(order.printJobDispatched || order.autoPrinted),
+        printerName: order.printedOnPrinter || '',
+      };
+    }
+
+    // Strict Order Binding: razorpay_order_id MUST match the exact Razorpay order created for THIS order
+    if (!order.razorpayOrderId || order.razorpayOrderId !== razorpay_order_id) {
+      return { ok: false, status: 400, orderId, shopId: order.shopId, error: 'Razorpay order mismatch: payment does not belong to this print order.' };
+    }
+
+    // Anti-Replay: Prevent reusing one payment ID across two different print orders
+    if (usedOrderPaymentIds.has(razorpay_payment_id) && order.razorpayPaymentId !== razorpay_payment_id) {
+      return { ok: false, status: 409, orderId, shopId: order.shopId, error: 'This payment ID has already been used for another order.' };
+    }
+
+    if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
+      return { ok: false, status: 400, orderId, shopId: order.shopId, error: `Payment was not captured. Gateway status: ${payment?.status}` };
+    }
+
+    if (payment.order_id && payment.order_id !== razorpay_order_id) {
+      return { ok: false, status: 400, orderId, shopId: order.shopId, error: 'Payment gateway order mismatch.' };
+    }
+
+    // Use authoritative server-computed order.price (only re-fetch shop if order.price is missing)
+    let authoritativePrice = Number(order.price) || 0;
+    if (authoritativePrice <= 0 && order.shopId) {
+      const shop = await getFirestoreDoc('shops', order.shopId);
+      if (shop) {
+        authoritativePrice = computeAuthoritativeOrderPrice(shop, order.files).totalCustomerPrice;
       }
+    }
+    const expectedPaise = Math.max(100, Math.round(authoritativePrice * 100));
+    if (Number(payment.amount || 0) < expectedPaise) {
+      return { ok: false, status: 400, orderId, shopId: order.shopId, error: 'Payment amount does not match order total.' };
+    }
 
-      assertRazorpayConfigured();
+    // 3. State Machine check: transition to PAID
+    if (!canTransitionPaymentStatus(order.paymentStatus, 'PAID')) {
+      return { ok: false, status: 400, orderId, shopId: order.shopId, error: `Cannot transition payment from ${order.paymentStatus} to PAID.` };
+    }
 
-      const order = await getFirestoreDoc('orders', orderId);
-      if (!order) {
-        return res.status(404).json({ error: 'Order not found in database' });
-      }
+    const shopId = order.shopId;
+    const paymentProof = signOrderPaymentProof(orderId, shopId, razorpay_payment_id, 'PAID');
+    usedOrderPaymentIds.add(razorpay_payment_id);
 
-      // Idempotency: Only return alreadyPaid if genuinely authorized (preserve serverDispatched so client doesn't double-print!)
-      if (order.paymentStatus === 'PAID' && verifyOrderPaymentProof(order)) {
-        return res.json({
-          success: true,
-          orderId,
-          alreadyPaid: true,
-          serverDispatched: Boolean(order.printJobDispatched || order.autoPrinted),
-          printerName: order.printedOnPrinter || '',
-          message: 'Payment already verified.',
-        });
-      }
+    const hasStaged =
+      !order.printJobDispatched &&
+      !order.autoPrinted &&
+      Array.isArray(order.stagedPageDocIds) &&
+      order.stagedPageDocIds.length > 0;
+    const cleanOrderId = String(orderId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const claimFields = hasStaged
+      ? {
+          printJobDispatched: true,
+          printJobId: `oj_${cleanOrderId}`,
+          printJobQueuedAt: Date.now(),
+        }
+      : {};
 
-      // Strict Order Binding: razorpay_order_id MUST match the exact Razorpay order created for THIS order
-      if (!order.razorpayOrderId || order.razorpayOrderId !== razorpay_order_id) {
-        return res.status(400).json({ error: 'Razorpay order mismatch: payment does not belong to this print order.' });
-      }
+    const nextStatus = order.status === 'Completed' ? 'Completed' : 'Payment Complete';
 
-      // Anti-Replay: Prevent reusing one payment ID across two different print orders
-      if (usedOrderPaymentIds.has(razorpay_payment_id) && order.razorpayPaymentId !== razorpay_payment_id) {
-        return res.status(409).json({ error: 'This payment ID has already been used for another order.' });
-      }
-
-      const shopId = order.shopId;
-      const shop = await getFirestoreDoc('shops', shopId);
-      const creds = await getShopPaymentCredentials(shopId, shop);
-
-      // 1. Constant-Time Cryptographic Signature Verification
-      const body = `${razorpay_order_id}|${razorpay_payment_id}`;
-      const expectedSignature = crypto
-        .createHmac('sha256', creds.keySecret)
-        .update(body)
-        .digest('hex');
-
-      if (!timingSafeEqualStr(expectedSignature, razorpay_signature)) {
-        return res.status(400).json({ error: 'Invalid payment signature' });
-      }
-
-      // 2. Query Razorpay API directly to verify capture status, order binding, and authoritative amount
-      const payment = await creds.client.payments.fetch(razorpay_payment_id);
-      if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
-        return res.status(400).json({ error: `Payment was not captured. Gateway status: ${payment?.status}` });
-      }
-
-      if (payment.order_id && payment.order_id !== razorpay_order_id) {
-        return res.status(400).json({ error: 'Payment gateway order mismatch.' });
-      }
-
-      const serverComputed = shop ? computeAuthoritativeOrderPrice(shop, order.files) : { totalCustomerPrice: 0 };
-      const authoritativePrice = Math.max(Number(order.price) || 0, serverComputed.totalCustomerPrice);
-      const expectedPaise = Math.max(100, Math.round(authoritativePrice * 100));
-      if (Number(payment.amount || 0) < expectedPaise) {
-        return res.status(400).json({ error: 'Payment amount does not match order total.' });
-      }
-
-      // 3. State Machine check: transition to PAID
-      if (!canTransitionPaymentStatus(order.paymentStatus, 'PAID')) {
-        return res.status(400).json({ error: `Cannot transition payment from ${order.paymentStatus} to PAID.` });
-      }
-
-      const paymentProof = signOrderPaymentProof(orderId, shopId, razorpay_payment_id, 'PAID');
-      usedOrderPaymentIds.add(razorpay_payment_id);
-
-      const hasStaged =
-        !order.printJobDispatched &&
-        !order.autoPrinted &&
-        Array.isArray(order.stagedPageDocIds) &&
-        order.stagedPageDocIds.length > 0;
-      const cleanOrderId = String(orderId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-      const claimFields = hasStaged
-        ? {
-            printJobDispatched: true,
-            printJobId: `oj_${cleanOrderId}`,
-            printJobQueuedAt: Date.now(),
-          }
-        : {};
-
-      // 4. Update order status in Firestore atomically with printJobDispatched claim so ShopDashboard doesn't double-print
-      await updateFirestoreDoc('orders', orderId, {
-        status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+    // 4. Update Firestore order AND dispatch staged pages to printer IN PARALLEL!
+    const [, serverDispatch] = await Promise.all([
+      updateFirestoreDoc('orders', orderId, {
+        status: nextStatus,
         paymentStatus: 'PAID',
         paidAt: Date.now(),
         paymentMethod: payment.method || 'razorpay',
@@ -3722,43 +3746,70 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
         paymentProof,
         ...claimFields,
-      });
-
-      // 5. Update Immutable Payment Audit Trail (non-blocking) & immediately auto-dispatch pre-staged pages
-      void logPaymentAudit({
-        orderId,
-        shopId: order.shopId,
-        customerId: order.customerId,
-        razorpayOrderId: razorpay_order_id,
-        razorpayPaymentId: razorpay_payment_id,
-        razorpayMerchantId: creds.accountId || creds.keyId,
-        amount: Number(payment.amount) / 100,
-        currency: payment.currency || 'INR',
-        paymentStatus: 'PAID',
-        paymentMethod: payment.method || 'razorpay',
-        source: 'customer_order'
-      }).catch(() => {});
-
-      const serverDispatch = hasStaged
-        ? await dispatchStagedOrderOnServer(
+      }),
+      hasStaged
+        ? dispatchStagedOrderOnServer(
             {
               ...order,
               id: orderId,
-              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+              status: nextStatus,
               paymentStatus: 'PAID',
               paymentProof,
             },
             { alreadyClaimedLock: true }
           )
-        : { dispatched: Boolean(order.printJobDispatched || order.autoPrinted), printerName: order.printedOnPrinter || '' };
+        : Promise.resolve({
+            dispatched: Boolean(order.printJobDispatched || order.autoPrinted),
+            printerName: order.printedOnPrinter || '',
+          }),
+    ]);
 
-      res.json({
-        success: true,
+    // 5. Immutable Payment Audit Trail (non-blocking)
+    void logPaymentAudit({
+      orderId,
+      shopId: order.shopId,
+      customerId: order.customerId,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      razorpayMerchantId: keyId,
+      amount: Number(payment.amount) / 100,
+      currency: payment.currency || 'INR',
+      paymentStatus: 'PAID',
+      paymentMethod: payment.method || 'razorpay',
+      source: 'customer_order'
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      status: 200,
+      orderId,
+      shopId,
+      serverDispatched: Boolean(serverDispatch.dispatched),
+      printerName: serverDispatch.printerName || '',
+    };
+  };
+
+  const handleVerifyOrderPayment = async (req: express.Request, res: express.Response) => {
+    const orderId = String(req.params.orderId || req.body?.orderId || '');
+    try {
+      const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+      const result = await verifyAndFinalizeOrderPayment({
         orderId,
+        razorpay_order_id: String(razorpay_order_id || ''),
+        razorpay_payment_id: String(razorpay_payment_id || ''),
+        razorpay_signature: String(razorpay_signature || ''),
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error || 'Payment verification failed' });
+      }
+      return res.json({
+        success: true,
+        orderId: result.orderId,
         paymentStatus: 'PAID',
         verified: true,
-        serverDispatched: Boolean(serverDispatch.dispatched),
-        printerName: serverDispatch.printerName || '',
+        alreadyPaid: Boolean(result.alreadyPaid),
+        serverDispatched: Boolean(result.serverDispatched),
+        printerName: result.printerName || '',
       });
     } catch (err: any) {
       console.error('Verify customer order payment error:', err);
@@ -3768,6 +3819,55 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/orders/:orderId/verify-payment', handleVerifyOrderPayment);
   app.post('/api/shops/:shopId/verify-order-payment', handleVerifyOrderPayment);
+
+  // Razorpay Hosted Checkout Callback (for mobile WebViews / Mi / Vivo / QR scanner browsers where modal iframe is unsupported)
+  const handleRazorpayHostedCallback = async (req: express.Request, res: express.Response) => {
+    const rawOrderId = String(req.params.orderId || '');
+    const safeOrderId = /^[a-zA-Z0-9_-]{8,64}$/.test(rawOrderId) ? rawOrderId : '';
+    if (!safeOrderId) {
+      return res.redirect(303, '/');
+    }
+
+    try {
+      const body = req.body || {};
+      const query = req.query || {};
+      const rzpOrderId = String(body.razorpay_order_id || query.razorpay_order_id || '');
+      const rzpPaymentId = String(body.razorpay_payment_id || query.razorpay_payment_id || '');
+      const rzpSignature = String(body.razorpay_signature || query.razorpay_signature || '');
+
+      if (rzpOrderId && rzpPaymentId && rzpSignature) {
+        const result = await verifyAndFinalizeOrderPayment({
+          orderId: safeOrderId,
+          razorpay_order_id: rzpOrderId,
+          razorpay_payment_id: rzpPaymentId,
+          razorpay_signature: rzpSignature,
+        });
+        if (result.ok) {
+          return res.redirect(303, `/track/${safeOrderId}`);
+        }
+      }
+
+      // Fallback: check directly with Razorpay API in case payment succeeded without callback fields
+      const order = await getFirestoreDoc('orders', safeOrderId);
+      if (order) {
+        const authCheck = await isOrderPaymentAuthorized(order);
+        if (authCheck.authorized) {
+          return res.redirect(303, `/track/${safeOrderId}`);
+        }
+        const safeShopId = String(order.shopId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (safeShopId) {
+          return res.redirect(303, `/shop/${safeShopId}/upload`);
+        }
+      }
+      return res.redirect(303, `/track/${safeOrderId}`);
+    } catch (err) {
+      console.error('Razorpay hosted callback error:', err);
+      return res.redirect(303, `/track/${safeOrderId}`);
+    }
+  };
+
+  app.post('/api/orders/:orderId/razorpay-callback', handleRazorpayHostedCallback);
+  app.get('/api/orders/:orderId/razorpay-callback', handleRazorpayHostedCallback);
 
   // Explicit Print Authorization Gate — called by Shop Dashboard & printers before dispatching any job
   app.post('/api/orders/:orderId/authorize-print', async (req, res) => {

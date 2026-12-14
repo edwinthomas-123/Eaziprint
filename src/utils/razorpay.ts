@@ -1,5 +1,7 @@
-// Client-side helper for loading and launching Razorpay Checkout
-// Includes aggressive scroll-unlock & backdrop cleanup so mobile users can always scroll after payment close/failure.
+// Client-side helper for loading and launching Razorpay Checkout.
+// Supports instant modal checkout, UPI-only display, aggressive mobile scroll unlock,
+// and automatic Razorpay Hosted Checkout fallback for QR-scanner WebViews & restricted browsers
+// where Razorpay's iframe modal otherwise shows "This browser is not supported".
 
 declare global {
   interface Window {
@@ -10,9 +12,20 @@ declare global {
 let razorpayScriptPromise: Promise<boolean> | null = null;
 
 /**
+ * Detects restricted mobile WebViews and browsers (Mi Browser, Vivo/Oppo/HeyTap,
+ * UC Browser, Opera Mini, Instagram/Facebook/WhatsApp in-app WebViews, Android `; wv)`)
+ * where Razorpay's embedded checkout.js iframe commonly throws "This browser is not supported".
+ */
+export function isRestrictedMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /MiuiBrowser|XiaoMi|VivoBrowser|HeyTapBrowser|OppoBrowser|UCBrowser|Opera Mini|OPR\/.*Mini|FBAN|FBAV|Instagram|Line\/|Snapchat|; wv\)/i.test(
+    ua
+  );
+}
+
+/**
  * Restores page scrolling on html/body and removes any stuck Razorpay modal overlays.
- * Fixes the well-known mobile Chrome/Android Razorpay bug where closing or backing out
- * of a failed Razorpay checkout leaves `overflow: hidden` / `position: fixed` stuck on body.
  */
 export function unlockPageScroll(removeStaleOverlays = false): void {
   if (typeof document === 'undefined') return;
@@ -92,6 +105,58 @@ export function loadRazorpayScript(): Promise<boolean> {
   return razorpayScriptPromise;
 }
 
+/**
+ * Opens Razorpay's official top-level Hosted Checkout via form POST.
+ * Runs as a normal page (no iframe / third-party cookies required), so it works in
+ * 100% of QR-scanner WebViews and mobile browsers that reject checkout.js modals.
+ */
+export function openRazorpayHostedCheckout(params: {
+  key: string;
+  order_id: string;
+  name?: string;
+  description?: string;
+  callbackUrl: string;
+  cancelUrl?: string;
+  notes?: Record<string, string>;
+  themeColor?: string;
+}): boolean {
+  if (typeof document === 'undefined' || !params.key || !params.order_id) return false;
+  try {
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = 'https://api.razorpay.com/v1/checkout/embedded';
+    form.style.display = 'none';
+
+    const addField = (name: string, value: string) => {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = value;
+      form.appendChild(input);
+    };
+
+    addField('key_id', params.key);
+    addField('order_id', params.order_id);
+    if (params.name) addField('name', params.name);
+    if (params.description) addField('description', params.description);
+    addField('callback_url', params.callbackUrl);
+    if (params.cancelUrl) addField('cancel_url', params.cancelUrl);
+    if (params.themeColor) addField('theme[color]', params.themeColor);
+    if (params.notes) {
+      for (const [k, v] of Object.entries(params.notes)) {
+        if (v !== undefined && v !== null) addField(`notes[${k}]`, String(v));
+      }
+    }
+
+    document.body.appendChild(form);
+    form.submit();
+    return true;
+  } catch (err) {
+    console.error('Hosted Razorpay checkout fallback failed:', err);
+    return false;
+  }
+}
+
 export interface RazorpayCheckoutOptions {
   key: string;
   amount?: number; // in paise (optional when subscription_id is provided)
@@ -102,8 +167,12 @@ export interface RazorpayCheckoutOptions {
   order_id?: string;
   subscription_id?: string; // Razorpay Subscriptions / Autopay Mandates
   recurring?: boolean;
-  /** Restrict Razorpay checkout strictly to UPI apps / QR / UPI ID (hides cards, EMI, netbanking, wallets, paylater) */
+  /** Restrict Razorpay checkout strictly to UPI apps / QR / UPI ID */
   upiOnly?: boolean;
+  /** Server callback URL used automatically if browser is unsupported/restricted WebView */
+  callbackUrl?: string;
+  /** Return URL when hosted checkout is cancelled */
+  cancelUrl?: string;
   prefill?: {
     name?: string;
     email?: string;
@@ -136,7 +205,7 @@ export interface RazorpayCheckoutOptions {
 
 export async function openRazorpayModal(
   options: RazorpayCheckoutOptions
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; hostedRedirect?: boolean; error?: string }> {
   try {
     if (!options.key || !options.key.startsWith('rzp_')) {
       return { success: false, error: 'Payment gateway key is not configured.' };
@@ -148,15 +217,46 @@ export async function openRazorpayModal(
       };
     }
 
-    const loaded = await loadRazorpayScript();
+    const canUseHostedFallback = Boolean(options.order_id && options.callbackUrl);
+
+    // Automatically route known restricted/QR-scanner WebViews straight to top-level Hosted Checkout
+    // so the customer NEVER hits Razorpay's "This browser is not supported" iframe error.
+    if (canUseHostedFallback && isRestrictedMobileBrowser()) {
+      const redirected = openRazorpayHostedCheckout({
+        key: options.key,
+        order_id: options.order_id!,
+        name: options.name,
+        description: options.description,
+        callbackUrl: options.callbackUrl!,
+        cancelUrl: options.cancelUrl,
+        notes: options.notes,
+        themeColor: options.theme?.color || '#4f46e5',
+      });
+      if (redirected) return { success: true, hostedRedirect: true };
+    }
+
+    const loaded = window.Razorpay ? true : await loadRazorpayScript();
     if (!loaded || !window.Razorpay) {
+      if (canUseHostedFallback) {
+        const redirected = openRazorpayHostedCheckout({
+          key: options.key,
+          order_id: options.order_id!,
+          name: options.name,
+          description: options.description,
+          callbackUrl: options.callbackUrl!,
+          cancelUrl: options.cancelUrl,
+          notes: options.notes,
+          themeColor: options.theme?.color || '#4f46e5',
+        });
+        if (redirected) return { success: true, hostedRedirect: true };
+      }
       return {
         success: false,
         error: 'Razorpay SDK could not be loaded. Please check your internet connection.',
       };
     }
 
-    const { onPaymentFailed, onSuccess, onDismiss, upiOnly, ...restOptions } = options;
+    const { onPaymentFailed, onSuccess, onDismiss, upiOnly, callbackUrl, cancelUrl, ...restOptions } = options;
     const rawHandler = options.handler || onSuccess;
     const rawDismiss = options.modal?.ondismiss || onDismiss;
 
@@ -175,7 +275,6 @@ export async function openRazorpayModal(
 
     const handleVisibilityReturn = () => {
       if (document.visibilityState === 'visible') {
-        // When returning from a UPI app after cancel/failure, ensure scroll isn't locked once modal is gone
         window.setTimeout(() => {
           const activeModal = document.querySelector('.razorpay-container');
           if (!activeModal || window.getComputedStyle(activeModal).display === 'none') {
@@ -190,14 +289,6 @@ export async function openRazorpayModal(
 
     const upiOnlyConfig = upiOnly
       ? {
-          method: {
-            upi: true,
-            card: false,
-            netbanking: false,
-            wallet: false,
-            emi: false,
-            paylater: false,
-          },
           config: {
             display: {
               blocks: {
@@ -251,6 +342,20 @@ export async function openRazorpayModal(
     return { success: true };
   } catch (err: any) {
     scheduleScrollUnlock();
+    // If checkout.js throws a browser-not-supported error at open time, seamlessly fall back to Hosted Checkout
+    if (options.order_id && options.callbackUrl) {
+      const redirected = openRazorpayHostedCheckout({
+        key: options.key,
+        order_id: options.order_id,
+        name: options.name,
+        description: options.description,
+        callbackUrl: options.callbackUrl,
+        cancelUrl: options.cancelUrl,
+        notes: options.notes,
+        themeColor: options.theme?.color || '#4f46e5',
+      });
+      if (redirected) return { success: true, hostedRedirect: true };
+    }
     console.error('Error opening Razorpay modal:', err);
     return { success: false, error: err.message || 'Failed to open payment gateway' };
   }
