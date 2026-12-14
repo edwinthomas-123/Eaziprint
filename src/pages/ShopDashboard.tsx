@@ -26,7 +26,12 @@ import {
   buildWindowsCmdInstaller,
   triggerFileDownload,
 } from '../utils/printerConnectorScripts';
-import { dispatchExistingOrderToPrinter } from '../utils/printDispatch';
+import {
+  dispatchExistingOrderToPrinter,
+  isPaidOrder,
+  isSuccessfulPrintOrder,
+  evaluateRelayPrinterReadiness,
+} from '../utils/printDispatch';
 import { PartnerPlansDashboardView } from '../components/PartnerPlansDashboardView';
 import { playOrderAlertSound, showOrderNotification } from '../utils/notificationService';
 
@@ -235,6 +240,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   });
   const [agentVersion, setAgentVersion] = useState<string | null>(null);
   const [lastAgentError, setLastAgentError] = useState<string>('');
+  const [relaySnapshotData, setRelaySnapshotData] = useState<any | null>(null);
+  const [printerNowTick, setPrinterNowTick] = useState<number>(() => Date.now());
+  const relaySnapshotRef = useRef<any | null>(null);
   const lastHandledOrderDoneRef = useRef<string>('');
   const [showBridgeModal, setShowBridgeModal] = useState<boolean>(false);
 
@@ -359,6 +367,23 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const triggerLiveAutoPrint = async (order: PrintOrder, forceManual = false) => {
     if (!order.id) return;
     if (!forceManual && (printedOrderIdsRef.current.has(order.id) || (order as any).printJobDispatched)) return;
+
+    // Hardware readiness gate: Do not dispatch print jobs while printer is crashed, out of paper, jammed, or errored
+    const currentReadiness = evaluateRelayPrinterReadiness(relaySnapshotRef.current, Date.now());
+    const hasHardwareFault =
+      currentReadiness.reasonCode === 'OUT_OF_PAPER' ||
+      currentReadiness.reasonCode === 'PAPER_JAM' ||
+      currentReadiness.reasonCode === 'PRINTER_ERROR' ||
+      currentReadiness.reasonCode === 'PRINTER_PAUSED' ||
+      currentReadiness.reasonCode === 'NOT_READY';
+
+    if (!forceManual && !currentReadiness.ready) {
+      return;
+    }
+    if (forceManual && hasHardwareFault) {
+      toast.error(`${currentReadiness.statusLabel}: ${currentReadiness.message}`);
+      return;
+    }
 
     // Server-verified payment gate: NEVER print an order unless payment (or active Admin Test Demo) is verified
     try {
@@ -548,15 +573,27 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
   // Real-Time Firestore Relay Sync + Local Agent Check
   useEffect(() => {
+    const t = setInterval(() => setPrinterNowTick(Date.now()), 10_000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
     if (!shop?.id) return;
     const relayDocId = getRelayDocId(shop.id);
     const unsub = onSnapshot(
       doc(db, 'device_sessions', relayDocId),
       (snap) => {
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          relaySnapshotRef.current = null;
+          setRelaySnapshotData(null);
+          setIsBridgeOnline(false);
+          return;
+        }
         const data = snap.data() as any;
+        relaySnapshotRef.current = data;
+        setRelaySnapshotData(data);
         const lastPing = Number(data?.lastPing || 0);
-        const online = lastPing > 0 && Date.now() - lastPing < 65_000;
+        const online = lastPing > 0 && Date.now() - lastPing < 90_000;
         setIsBridgeOnline(online);
         if (data?.version) setAgentVersion(String(data.version));
         setLastAgentError(String(data?.lastOrderError || ''));
@@ -1083,17 +1120,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     }
   };
 
-  // Metrics (always show the shop's exact print earnings)
-  const todayRevenue = orders
-    .filter(o => o.status !== 'Uploaded' && o.status !== 'Cancelled')
-    .reduce((acc, curr) => {
-      const breakdown = getOrderSettlementBreakdown(curr);
-      return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
-    }, 0);
+  // Strictly filter dashboard to successfully paid orders (hide failed, cancelled, or abandoned unpaid attempts)
+  const paidOrders = orders.filter(isPaidOrder);
 
-  const waitingOrders = orders.filter(o => o.status === 'Waiting' || o.status === 'Uploaded' || o.status === 'Payment Complete');
-  const processingOrders = orders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
-  const readyOrders = orders.filter(o => o.status === 'Ready for Pickup');
+  // Live hardware printer readiness (evaluated from active relay heartbeat + hardware fault codes)
+  const printerReadiness = evaluateRelayPrinterReadiness(relaySnapshotData, printerNowTick);
+
+  // Metrics (always show the shop's exact earnings from verified paid orders only)
+  const todayRevenue = paidOrders.reduce((acc, curr) => {
+    const breakdown = getOrderSettlementBreakdown(curr);
+    return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
+  }, 0);
+
+  const waitingOrders = paidOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
+  const processingOrders = paidOrders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
+  const readyOrders = paidOrders.filter(o => o.status === 'Ready for Pickup');
   
   const isToday = (timestamp?: number) => {
     if (!timestamp) return false;
@@ -1103,9 +1144,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
            d.getMonth() === now.getMonth() &&
            d.getFullYear() === now.getFullYear();
   };
-  const completedToday = orders.filter(o => o.status === 'Completed' && isToday(o.createdAt));
+  const completedToday = paidOrders.filter(o => o.status === 'Completed' && isToday(o.createdAt));
 
-  // Plan limits
+  // Plan limits: count ONLY successfully printed orders (never failed or unpaid attempts)
   const activePlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
   const now = new Date();
@@ -1113,17 +1154,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const billingCycleStart = shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
     ? shop.subscription.periodStart
     : startOfCurrentMonth;
-  const currentMonthBillableOrders = orders.filter(o => (o.createdAt || 0) >= billingCycleStart && o.status !== 'Cancelled');
+  const currentMonthBillableOrders = paidOrders.filter(
+    o => (o.createdAt || 0) >= billingCycleStart && isSuccessfulPrintOrder(o)
+  );
   const ordersUsed = currentMonthBillableOrders.length;
   const orderLimit = currentPlanConfig.orderLimit;
   const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
   const isMonthlyLimitReached = orderLimit !== null && ordersUsed >= orderLimit;
   const usagePercent = orderLimit !== null ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100)) : 100;
 
-  // Retain only the latest 5 orders per shop in active queue (older orders have their files auto-cleaned)
-  const retainedOrders = orders.slice(0, 5);
+  // Retain only the latest 5 paid orders per shop in active queue (older orders have their files auto-cleaned)
+  const retainedOrders = paidOrders.slice(0, 5);
   const filteredOrders = retainedOrders.filter(o => {
-    if (orderFilter === 'waiting') return o.status === 'Waiting' || o.status === 'Uploaded' || o.status === 'Payment Complete';
+    if (orderFilter === 'waiting') return o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded';
     if (orderFilter === 'processing') return o.status === 'Printing Started' || o.status === 'Printing Completed';
     if (orderFilter === 'ready') return o.status === 'Ready for Pickup';
     if (orderFilter === 'completed') return o.status === 'Completed';
@@ -1512,7 +1555,11 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                  isBridgeOnline ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+                  printerReadiness.ready
+                    ? 'bg-emerald-50 text-emerald-600'
+                    : isBridgeOnline
+                    ? 'bg-rose-50 text-rose-600'
+                    : 'bg-amber-50 text-amber-600'
                 }`}>
                   <Printer className="w-4 h-4" />
                 </div>
@@ -1522,9 +1569,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                       {editPrinters.length > 0 ? editPrinters[0]?.name : 'No Printer Connected'}
                     </span>
                     <span className={`text-[11px] font-semibold whitespace-nowrap ${
-                      isBridgeOnline ? 'text-emerald-600' : 'text-amber-600'
+                      printerReadiness.ready
+                        ? 'text-emerald-600'
+                        : isBridgeOnline
+                        ? 'text-rose-600'
+                        : 'text-amber-600'
                     }`}>
-                      {isBridgeOnline ? '• Connected' : '• Offline'}
+                      {printerReadiness.ready ? '• Ready' : `• ${printerReadiness.statusLabel}`}
                     </span>
                   </div>
                   {autoPrintedCount > 0 && (
@@ -1595,6 +1646,16 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
               </div>
             )}
 
+            {!printerReadiness.ready && (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-900 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                <span>
+                  <strong>Customer orders &amp; payments paused ({printerReadiness.statusLabel}):</strong>{' '}
+                  {printerReadiness.message}
+                </span>
+              </div>
+            )}
+
             {lastAgentError && (
               <div className="bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5 text-[11px] text-rose-700 flex items-center gap-2">
                 <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-500" />
@@ -1607,7 +1668,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white px-3 py-2.5 rounded-xl border border-slate-200/80 shadow-xs">
             <div className="flex flex-wrap gap-1">
               {[
-                { id: 'all', label: 'All', count: orders.length },
+                { id: 'all', label: 'All Paid', count: paidOrders.length },
                 { id: 'waiting', label: 'Waiting', count: waitingOrders.length },
                 { id: 'processing', label: 'Printing', count: processingOrders.length },
                 { id: 'ready', label: 'Ready', count: readyOrders.length },
@@ -1887,7 +1948,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           <ShopSettlementsPanel
             shop={shop}
             shopId={shop.id}
-            orders={orders}
+            orders={paidOrders}
           />
         </div>
       )}

@@ -1872,12 +1872,25 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       periodEnd = Number(shop.subscription.periodEnd);
     }
 
-    // Query non-cancelled orders created within the current period
+    // Count ONLY successfully printed paid orders toward plan limits (failed/unpaid attempts never consume trial or monthly quota)
+    const isSuccessfulPrintOrder = (o: any): boolean => {
+      if (!o || o.status === 'Cancelled') return false;
+      const isPaid = o.paymentStatus === 'PAID' || (o.testModeNoPayment === true && o.status !== 'Waiting');
+      if (!isPaid) return false;
+      if (o.autoPrinted === true || Number(o.printedAt || 0) > 0) return true;
+      return (
+        o.status === 'Printing Started' ||
+        o.status === 'Printing Completed' ||
+        o.status === 'Ready for Pickup' ||
+        o.status === 'Completed'
+      );
+    };
+
     let ordersUsed = 0;
     try {
       const orders = await queryFirestoreOrders(shopId, periodStart);
       for (const o of orders) {
-        if (o.status !== 'Cancelled') {
+        if (isSuccessfulPrintOrder(o)) {
           ordersUsed++;
         }
       }
@@ -1921,6 +1934,164 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     };
   }
 
+  // Real-Time Shop Printer Readiness Gate (blocks order & payment collection if offline, out of paper, jammed, or crashed)
+  const PRINTER_FAULT_RE =
+    /offline|error|paper|jam|paused|stopped|cover|door|toner|ink|fault|crash|unavailable|service|bin full/i;
+
+  async function checkShopPrinterReadiness(shopId: string): Promise<{
+    ready: boolean;
+    online: boolean;
+    reasonCode: string;
+    statusLabel: string;
+    message: string;
+    printerName: string;
+  }> {
+    if (!shopId || shopId === 'demo-local-shop') {
+      return {
+        ready: true,
+        online: true,
+        reasonCode: 'READY',
+        statusLabel: 'Printer Ready',
+        message: 'Demo printer ready.',
+        printerName: 'Demo Printer',
+      };
+    }
+
+    const cleanShopId = String(shopId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'shop';
+    const relayDoc = await getFirestoreDoc('device_sessions', `relay_${cleanShopId}`);
+
+    if (!relayDoc) {
+      return {
+        ready: false,
+        online: false,
+        reasonCode: 'PRINTER_OFFLINE',
+        statusLabel: 'Printer Offline',
+        message: 'Shop printer is currently offline. Online printing and payments are paused until the printer is back online.',
+        printerName: '',
+      };
+    }
+
+    const lastPing = Number(relayDoc.lastPing || 0);
+    const online = lastPing > 0 && Date.now() - lastPing < 90_000;
+    if (!online) {
+      return {
+        ready: false,
+        online: false,
+        reasonCode: 'PRINTER_OFFLINE',
+        statusLabel: 'Printer Offline',
+        message: 'Shop printer is currently offline. Online printing and payments are paused until the printer reconnects.',
+        printerName: '',
+      };
+    }
+
+    let printers: any[] = [];
+    if (typeof relayDoc.printersJson === 'string') {
+      try {
+        const parsed = JSON.parse(relayDoc.printersJson);
+        if (Array.isArray(parsed)) printers = parsed;
+      } catch {}
+    }
+
+    if (printers.length === 0) {
+      return {
+        ready: false,
+        online: true,
+        reasonCode: 'NO_PRINTER_CONNECTED',
+        statusLabel: 'No Printer Connected',
+        message: 'No physical printer is connected at this shop right now. Payments are paused until a printer is ready.',
+        printerName: '',
+      };
+    }
+
+    const isHealthy = (p: any) => {
+      const st = String(p?.status || '').trim();
+      if (p?.isReady === false) return false;
+      if (st && PRINTER_FAULT_RE.test(st)) return false;
+      return true;
+    };
+
+    const healthy =
+      printers.find((p) => p?.isDefault && isHealthy(p)) ||
+      printers.find((p) => isHealthy(p));
+
+    if (healthy) {
+      return {
+        ready: true,
+        online: true,
+        reasonCode: 'READY',
+        statusLabel: 'Printer Ready',
+        message: `${healthy.name || 'Printer'} is online and ready.`,
+        printerName: String(healthy.name || ''),
+      };
+    }
+
+    const primary = printers.find((p) => p?.isDefault) || printers[0];
+    const rawStatus = String(primary?.status || 'Unavailable').trim();
+    const lower = rawStatus.toLowerCase();
+    const pName = String(primary?.name || 'Shop printer');
+
+    if (lower.includes('jam')) {
+      return {
+        ready: false,
+        online: true,
+        reasonCode: 'PAPER_JAM',
+        statusLabel: 'Paper Jam',
+        message: `${pName} has a paper jam. Printing and payments are paused until the jam is cleared.`,
+        printerName: pName,
+      };
+    }
+    if (lower.includes('paper')) {
+      return {
+        ready: false,
+        online: true,
+        reasonCode: 'OUT_OF_PAPER',
+        statusLabel: 'Out of Paper',
+        message: `${pName} is out of paper. Printing and payments are paused until paper is reloaded.`,
+        printerName: pName,
+      };
+    }
+    if (lower.includes('offline')) {
+      return {
+        ready: false,
+        online: true,
+        reasonCode: 'PRINTER_OFFLINE',
+        statusLabel: 'Printer Offline',
+        message: `${pName} is offline or powered off. Printing and payments are paused until it is ready.`,
+        printerName: pName,
+      };
+    }
+    if (lower.includes('pause') || lower.includes('stop')) {
+      return {
+        ready: false,
+        online: true,
+        reasonCode: 'PRINTER_PAUSED',
+        statusLabel: 'Printer Paused',
+        message: `${pName} is paused. Printing and payments will resume once it is ready.`,
+        printerName: pName,
+      };
+    }
+
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'PRINTER_ERROR',
+      statusLabel: rawStatus || 'Printer Error',
+      message: `${pName} is not ready (${rawStatus}). Printing and payments are paused until resolved.`,
+      printerName: pName,
+    };
+  }
+
+  // API to check live shop printer readiness before accepting orders/payments
+  app.get('/api/shops/:shopId/printer-readiness', async (req, res) => {
+    try {
+      const { shopId } = req.params;
+      const readiness = await checkShopPrinterReadiness(shopId);
+      res.json({ success: true, ...readiness });
+    } catch (err: any) {
+      res.status(500).json({ success: false, ready: false, error: err.message });
+    }
+  });
+
   // API to fetch real-time plan usage for a shop
   app.get('/api/shops/:shopId/plan-usage', async (req, res) => {
     try {
@@ -1938,15 +2109,24 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     try {
       const { shopId } = req.body;
       if (!shopId) return res.status(400).json({ error: 'Shop ID is required' });
+      const readiness = await checkShopPrinterReadiness(shopId);
+      if (!readiness.ready) {
+        return res.status(503).json({
+          allowed: false,
+          printerUnavailable: true,
+          printerStatus: readiness,
+          error: readiness.message,
+        });
+      }
       const usage = await calculateShopPlanUsage(shopId);
       if (usage.isLimitReached) {
         return res.status(403).json({
           allowed: false,
-          error: `Monthly order limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
+          error: `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
           usage
         });
       }
-      res.json({ allowed: true, usage });
+      res.json({ allowed: true, usage, printerStatus: readiness });
     } catch (err: any) {
       console.error('Order limit validation error:', err);
       res.status(500).json({ error: err.message });
@@ -1969,12 +2149,23 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(404).json({ error: 'Assigned print shop not found.' });
       }
 
+      // Mandatory Printer Readiness Gate: never accept orders or payments while printer is offline/errored/out of paper
+      const printerReadiness = await checkShopPrinterReadiness(orderData.shopId);
+      if (!printerReadiness.ready) {
+        return res.status(503).json({
+          allowed: false,
+          printerUnavailable: true,
+          printerStatus: printerReadiness,
+          error: printerReadiness.message,
+        });
+      }
+
       const usage = await calculateShopPlanUsage(orderData.shopId, shop);
       if (usage.isLimitReached) {
         return res.status(403).json({
           allowed: false,
           limitReached: true,
-          error: `Monthly order limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan.`,
+          error: `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan.`,
           usage
         });
       }
@@ -2960,18 +3151,29 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
-      // 5. Check Shop & Plan Limits
+      // 5. Check Shop, Live Printer Readiness & Plan Limits
       const shop = await getFirestoreDoc('shops', shopId);
       if (!shop) {
         releaseOrderLock(orderId);
         return res.status(404).json({ error: 'Assigned print shop not found.' });
       }
 
+      // Stop collecting customer payments whenever the shop's printer is offline, out of paper, jammed, or crashed
+      const printerReadiness = await checkShopPrinterReadiness(shopId);
+      if (!printerReadiness.ready) {
+        releaseOrderLock(orderId);
+        return res.status(503).json({
+          error: printerReadiness.message,
+          printerUnavailable: true,
+          printerStatus: printerReadiness,
+        });
+      }
+
       const planUsage = await calculateShopPlanUsage(shopId, shop);
       if (planUsage.isLimitReached) {
         releaseOrderLock(orderId);
         return res.status(403).json({
-          error: `Shop has reached its monthly order limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} orders used on the ${planUsage.planName} plan).`,
+          error: `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} successful prints used on the ${planUsage.planName} plan).`,
           limitReached: true,
           upgradeRequired: true,
           usage: planUsage

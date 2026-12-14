@@ -209,7 +209,7 @@ function Get-RealPrinters {
     $out = @()
     $raw = @()
     try {
-        $raw = @(Get-CimInstance -ClassName Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, WorkOffline, Default)
+        $raw = @(Get-CimInstance -ClassName Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, PrinterState, DetectedErrorState, ExtendedDetectedErrorState, WorkOffline, Default)
     } catch {}
     if (-not $raw -or $raw.Count -eq 0) {
         try {
@@ -229,12 +229,38 @@ function Get-RealPrinters {
         elseif ($pt -match "(?i)wsd|ip_|tcp|socket|http|\\d+\\.\\d+\\.\\d+\\.\\d+") { $conn = "Wi-Fi / Network" }
         $offline = [bool]$p.WorkOffline
         $rawSt = [string]$p.PrinterStatus
+        $errCode = 0
+        try { if ($p.DetectedErrorState) { $errCode = [int]$p.DetectedErrorState } } catch {}
+        $extErrCode = 0
+        try { if ($p.ExtendedDetectedErrorState) { $extErrCode = [int]$p.ExtendedDetectedErrorState } } catch {}
+        $pState = 0
+        try { if ($p.PrinterState) { $pState = [int]$p.PrinterState } } catch {}
         $st = "Ready"
-        if ($offline) { $st = "Offline" }
-        elseif ($rawSt -eq "4" -or $rawSt -eq "Printing") { $st = "Printing" }
-        elseif ($rawSt -eq "5" -or $rawSt -eq "Warmup") { $st = "Warming Up" }
-        elseif ($rawSt -eq "3" -or $rawSt -eq "0" -or $rawSt -eq "Normal" -or -not $rawSt) { $st = "Ready" }
-        else { $st = $rawSt }
+        if ($offline -or $errCode -eq 9 -or $extErrCode -eq 9 -or ($pState -band 128) -ne 0 -or $rawSt -eq "7" -or $rawSt -eq "Offline") {
+            $st = "Offline"
+        } elseif ($errCode -eq 8 -or $extErrCode -eq 8 -or ($pState -band 16) -ne 0 -or $rawSt -match "(?i)jam") {
+            $st = "Paper Jam"
+        } elseif ($errCode -eq 4 -or $extErrCode -eq 4 -or ($pState -band 32) -ne 0 -or $rawSt -match "(?i)paperout|out of paper|no paper") {
+            $st = "Out of Paper"
+        } elseif ($errCode -eq 6 -or $extErrCode -eq 6 -or ($pState -band 131072) -ne 0 -or $rawSt -match "(?i)notoner|toner|ink") {
+            $st = "Out of Ink / Toner"
+        } elseif ($errCode -eq 7 -or $extErrCode -eq 7 -or ($pState -band 4194304) -ne 0 -or $rawSt -match "(?i)door|cover") {
+            $st = "Cover Open"
+        } elseif ($errCode -eq 11 -or $extErrCode -eq 11) {
+            $st = "Output Bin Full"
+        } elseif ($errCode -eq 10 -or $extErrCode -eq 10 -or ($pState -band 2) -ne 0 -or $rawSt -eq "1" -or $rawSt -match "(?i)error|fault") {
+            $st = "Printer Error"
+        } elseif (($pState -band 1) -ne 0 -or $rawSt -eq "6" -or $rawSt -match "(?i)pause|stop") {
+            $st = "Paused"
+        } elseif ($rawSt -eq "4" -or $rawSt -eq "Printing") {
+            $st = "Printing"
+        } elseif ($rawSt -eq "5" -or $rawSt -eq "Warmup") {
+            $st = "Warming Up"
+        } elseif ($rawSt -eq "3" -or $rawSt -eq "0" -or $rawSt -eq "Normal" -or -not $rawSt) {
+            $st = "Ready"
+        } else {
+            $st = $rawSt
+        }
         $ready = (-not $offline) -and ($st -eq "Ready" -or $st -eq "Printing" -or $st -eq "Warming Up")
         $out += @{
             id = "win_" + (([string]$p.Name) -replace "[^a-zA-Z0-9]","_")
@@ -520,7 +546,20 @@ function Process-CloudOrderJob($oj) {
         return
     }
 
+    $prnNow = Get-RealPrinters
     $target = Resolve-PrinterName $oj.printerName
+    $targetObj = $null
+    foreach ($pItem in $prnNow) {
+        if ($pItem.name -eq $target) { $targetObj = $pItem; break }
+    }
+    if ($targetObj -and -not $targetObj.isReady) {
+        foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
+        $script:LastOrderErr = "Printing paused: " + [string]$targetObj.name + " is " + [string]$targetObj.status
+        Write-AgentLog $script:LastOrderErr
+        Sync-CloudHeartbeat $prnNow "" "" $jobId "" $script:LastOrderErr | Out-Null
+        return
+    }
+
     $copies = if ($oj.copies -and [int]$oj.copies -gt 1) { [Math]::Min(50, [int]$oj.copies) } else { 1 }
     $duplex = [bool]$oj.duplex
     $landscape = ([string]$oj.orientation -eq "Landscape")
@@ -909,17 +948,52 @@ def get_printers():
         pass
     printers = []
     try:
-        out = subprocess.check_output(["lpstat", "-p"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["lpstat", "-p", "-l"], text=True, stderr=subprocess.DEVNULL)
+        blocks = []
+        cur = None
         for line in out.splitlines():
-            parts = line.split()
+            if line.startswith("printer "):
+                if cur:
+                    blocks.append(cur)
+                cur = line
+            elif cur is not None:
+                cur += " " + line.strip()
+        if cur:
+            blocks.append(cur)
+        for blk in blocks:
+            parts = blk.split()
             if len(parts) >= 2 and parts[0] == "printer":
                 name = parts[1].strip()
+                low = blk.lower()
+                status = "Ready"
+                is_ready = True
+                if "paper-jam" in low or "media-jam" in low or "jam" in low:
+                    status = "Paper Jam"
+                    is_ready = False
+                elif "media-empty" in low or "out of paper" in low or "no paper" in low:
+                    status = "Out of Paper"
+                    is_ready = False
+                elif "door-open" in low or "cover-open" in low:
+                    status = "Cover Open"
+                    is_ready = False
+                elif "toner-empty" in low or "marker-supply-empty" in low:
+                    status = "Out of Ink / Toner"
+                    is_ready = False
+                elif "disabled" in low or "paused" in low:
+                    status = "Paused"
+                    is_ready = False
+                elif "offline" in low or "unreachable" in low or "not connected" in low:
+                    status = "Offline"
+                    is_ready = False
+                elif "error" in low or "fault" in low or "stopped" in low:
+                    status = "Printer Error"
+                    is_ready = False
                 printers.append({
                     "id": "cups_" + re.sub(r"[^a-zA-Z0-9]", "_", name),
                     "name": name,
                     "connectionType": "AirPrint / IPP" if platform.system() == "Darwin" else "CUPS",
-                    "status": "Ready",
-                    "isReady": True,
+                    "status": status,
+                    "isReady": is_ready,
                     "isDefault": name == default_prn,
                 })
     except Exception:

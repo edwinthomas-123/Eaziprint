@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { PrintSettings, Shop } from '../types';
 import {
@@ -13,15 +13,19 @@ import {
   Plus,
   Minus,
   AlertCircle,
+  AlertTriangle,
   LayoutGrid,
 } from 'lucide-react';
 import { getPdfPageCount, parsePageRange } from '../utils';
 import { IDCardPrintWorkflow } from '../components/IDCardPrintWorkflow';
 import { CollagePrintWorkflow } from '../components/CollagePrintWorkflow';
+import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
   getTestDemoRemainingMs,
   formatDemoCountdown,
+  evaluateRelayPrinterReadiness,
+  PrinterReadinessState,
 } from '../utils/printDispatch';
 import { applyPlatformPriceDistribution } from '../utils/pricingAdjustment';
 import {
@@ -54,15 +58,52 @@ export function Upload() {
   const [error, setError] = useState<string | null>(null);
   const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [relayData, setRelayData] = useState<any | null>(null);
+  const [printerChecking, setPrinterChecking] = useState<boolean>(
+    () => Boolean(shopId && shopId !== 'demo-local-shop')
+  );
 
   useEffect(() => {
-    if (!shop?.testDemoUntil || shop.testDemoUntil <= Date.now()) return;
-    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    if (!shopId || shopId === 'demo-local-shop') {
+      setPrinterChecking(false);
+      return;
+    }
+    setPrinterChecking(true);
+    const unsub = onSnapshot(
+      doc(db, 'device_sessions', getRelayDocId(shopId)),
+      (snap) => {
+        setRelayData(snap.exists() ? snap.data() : null);
+        setPrinterChecking(false);
+      },
+      () => {
+        setRelayData(null);
+        setPrinterChecking(false);
+      }
+    );
+    return () => unsub();
+  }, [shopId]);
+
+  useEffect(() => {
+    const isDemoCounting = Boolean(shop?.testDemoUntil && shop.testDemoUntil > Date.now());
+    const intervalMs = isDemoCounting ? 1000 : 5000;
+    const t = setInterval(() => setNowTick(Date.now()), intervalMs);
     return () => clearInterval(t);
   }, [shop?.testDemoUntil]);
 
   const demoRemainingMs = getTestDemoRemainingMs(shop, nowTick);
   const isFreeDemoActive = TESTING_SKIP_PAYMENT || demoRemainingMs > 0;
+
+  const printerReadiness: PrinterReadinessState =
+    !shopId || shopId === 'demo-local-shop'
+      ? {
+          ready: true,
+          online: true,
+          reasonCode: 'READY',
+          statusLabel: 'Printer Ready',
+          message: 'Demo printer is ready.',
+          printerName: 'Demo Printer',
+        }
+      : evaluateRelayPrinterReadiness(relayData, nowTick);
 
   const [uploadFiles, setUploadFiles] = useState<UploadFile[]>(() => {
     if (location.state && location.state.uploadFiles) {
@@ -379,6 +420,10 @@ export function Upload() {
 
   const handleContinue = () => {
     if (uploadFiles.length === 0) return;
+    if (!printerChecking && !printerReadiness.ready) {
+      setError(printerReadiness.message);
+      return;
+    }
     setError(null);
 
     const filesForReview = uploadFiles.map((uf, idx) => ({
@@ -492,6 +537,20 @@ export function Upload() {
           </button>
         </div>
       </div>
+
+      {!printerChecking && !printerReadiness.ready && (
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="text-sm font-bold text-amber-950">
+              {printerReadiness.statusLabel} — Printing &amp; Payments Temporarily Paused
+            </p>
+            <p className="text-xs text-amber-800 leading-relaxed">
+              {printerReadiness.message}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* ID Card Mode */}
       {activeTab === 'idcard' && (
@@ -874,10 +933,20 @@ export function Upload() {
                 <button
                   type="button"
                   onClick={handleContinue}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white px-6 py-3 rounded-xl font-semibold text-sm transition cursor-pointer whitespace-nowrap"
+                  disabled={!printerChecking && !printerReadiness.ready}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white px-6 py-3 rounded-xl font-semibold text-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                 >
-                  <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
-                  <ChevronRight className="w-4 h-4" />
+                  {!printerChecking && !printerReadiness.ready ? (
+                    <>
+                      <AlertTriangle className="w-4 h-4" />
+                      <span>Paused ({printerReadiness.statusLabel})</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </>
+                  )}
                 </button>
               </div>
             </div>

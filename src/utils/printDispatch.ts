@@ -46,6 +46,174 @@ export function formatDemoCountdown(remainingMs: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export interface PrinterReadinessState {
+  ready: boolean;
+  online: boolean;
+  reasonCode:
+    | 'READY'
+    | 'PRINTER_OFFLINE'
+    | 'NO_PRINTER_CONNECTED'
+    | 'OUT_OF_PAPER'
+    | 'PAPER_JAM'
+    | 'PRINTER_ERROR'
+    | 'PRINTER_PAUSED'
+    | 'NOT_READY';
+  statusLabel: string;
+  message: string;
+  printerName: string;
+}
+
+const PRINTER_FAULT_REGEX =
+  /offline|error|paper|jam|paused|stopped|cover|door|toner|ink|fault|crash|unavailable|service|bin full/i;
+
+export function isPaidOrder(order: Partial<PrintOrder> | null | undefined): boolean {
+  if (!order) return false;
+  if (order.status === 'Cancelled') return false;
+  if (order.paymentStatus === 'PAID') return true;
+  if ((order as any).testModeNoPayment === true && order.status !== 'Waiting') return true;
+  return false;
+}
+
+export function isSuccessfulPrintOrder(order: Partial<PrintOrder> | null | undefined): boolean {
+  if (!order) return false;
+  if (order.status === 'Cancelled') return false;
+  if (!isPaidOrder(order)) return false;
+  if (order.autoPrinted === true) return true;
+  if (Number((order as any).printedAt || 0) > 0) return true;
+  const printedStatuses = new Set([
+    'Printing Started',
+    'Printing Completed',
+    'Ready for Pickup',
+    'Completed',
+  ]);
+  return Boolean(order.status && printedStatuses.has(order.status));
+}
+
+export function evaluateRelayPrinterReadiness(
+  relayData: any | null | undefined,
+  now: number = Date.now()
+): PrinterReadinessState {
+  if (!relayData) {
+    return {
+      ready: false,
+      online: false,
+      reasonCode: 'PRINTER_OFFLINE',
+      statusLabel: 'Printer Offline',
+      message: 'Shop printer is currently offline. Printing and payments are paused until the printer is back online.',
+      printerName: '',
+    };
+  }
+
+  const lastPing = Number(relayData.lastPing || 0);
+  const online = lastPing > 0 && now - lastPing < 90_000;
+  if (!online) {
+    return {
+      ready: false,
+      online: false,
+      reasonCode: 'PRINTER_OFFLINE',
+      statusLabel: 'Printer Offline',
+      message: 'Shop printer is currently offline. Printing and payments are paused until the printer reconnects.',
+      printerName: '',
+    };
+  }
+
+  let printers: any[] = [];
+  if (typeof relayData.printersJson === 'string') {
+    try {
+      const parsed = JSON.parse(relayData.printersJson);
+      if (Array.isArray(parsed)) printers = parsed;
+    } catch {}
+  }
+
+  if (printers.length === 0) {
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'NO_PRINTER_CONNECTED',
+      statusLabel: 'No Printer Found',
+      message: 'No physical printer is connected at this shop right now. Payments are paused until a printer is ready.',
+      printerName: '',
+    };
+  }
+
+  const isPrinterHealthy = (p: any): boolean => {
+    const st = String(p?.status || '').trim();
+    if (p?.isReady === false) return false;
+    if (st && PRINTER_FAULT_REGEX.test(st)) return false;
+    return true;
+  };
+
+  const healthyPrinter =
+    printers.find((p) => p?.isDefault && isPrinterHealthy(p)) ||
+    printers.find((p) => isPrinterHealthy(p));
+
+  if (healthyPrinter) {
+    return {
+      ready: true,
+      online: true,
+      reasonCode: 'READY',
+      statusLabel: 'Printer Ready',
+      message: `${healthyPrinter.name || 'Printer'} is online and ready to print.`,
+      printerName: String(healthyPrinter.name || ''),
+    };
+  }
+
+  const primary = printers.find((p) => p?.isDefault) || printers[0];
+  const rawStatus = String(primary?.status || 'Unavailable').trim();
+  const lower = rawStatus.toLowerCase();
+  const pName = String(primary?.name || 'Shop printer');
+
+  if (lower.includes('jam')) {
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'PAPER_JAM',
+      statusLabel: 'Paper Jam',
+      message: `${pName} has a paper jam. Printing and payments are paused until cleared.`,
+      printerName: pName,
+    };
+  }
+  if (lower.includes('paper')) {
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'OUT_OF_PAPER',
+      statusLabel: 'Out of Paper',
+      message: `${pName} is out of paper. Printing and payments are paused until paper is reloaded.`,
+      printerName: pName,
+    };
+  }
+  if (lower.includes('offline')) {
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'PRINTER_OFFLINE',
+      statusLabel: 'Printer Offline',
+      message: `${pName} is offline or powered off. Printing and payments are paused until it is back online.`,
+      printerName: pName,
+    };
+  }
+  if (lower.includes('pause') || lower.includes('stop')) {
+    return {
+      ready: false,
+      online: true,
+      reasonCode: 'PRINTER_PAUSED',
+      statusLabel: 'Printer Paused',
+      message: `${pName} is currently paused. Printing and payments will resume once it is ready.`,
+      printerName: pName,
+    };
+  }
+
+  return {
+    ready: false,
+    online: true,
+    reasonCode: 'PRINTER_ERROR',
+    statusLabel: rawStatus || 'Printer Error',
+    message: `${pName} is not ready (${rawStatus}). Printing and payments are paused until the issue is fixed.`,
+    printerName: pName,
+  };
+}
+
 export interface PrintableFileInput {
   file?: File;
   fileUrl?: string;

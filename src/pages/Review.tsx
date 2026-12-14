@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { collection, doc, getDoc, updateDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, updateDoc } from 'firebase/firestore';
 import {
   ArrowLeft,
   Eye,
@@ -8,6 +8,7 @@ import {
   Loader2,
   Printer,
   AlertCircle,
+  AlertTriangle,
   CreditCard,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -15,11 +16,14 @@ import { auth, db } from '../firebase';
 import { PrintSettings, Shop } from '../types';
 import { parseResponseJson } from '../utils/api';
 import { openRazorpayModal } from '../utils/razorpay';
+import { getRelayDocId } from '../utils/printerConnectorScripts';
 import {
   TESTING_SKIP_PAYMENT,
   dispatchOrderToConnectedPrinter,
   getTestDemoRemainingMs,
   formatDemoCountdown,
+  evaluateRelayPrinterReadiness,
+  PrinterReadinessState,
 } from '../utils/printDispatch';
 import {
   FilePreviewModal,
@@ -72,6 +76,10 @@ export function Review() {
   const [error, setError] = useState<string | null>(null);
   const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [relayData, setRelayData] = useState<any | null>(null);
+  const [printerChecking, setPrinterChecking] = useState<boolean>(
+    () => Boolean(shopId && shopId !== 'demo-local-shop')
+  );
 
   const state = location.state as {
     uploadFiles: ReviewFile[];
@@ -90,13 +98,46 @@ export function Review() {
   }, [shopId]);
 
   useEffect(() => {
-    if (!shop?.testDemoUntil || shop.testDemoUntil <= Date.now()) return;
-    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    if (!shopId || shopId === 'demo-local-shop') {
+      setPrinterChecking(false);
+      return;
+    }
+    setPrinterChecking(true);
+    const unsub = onSnapshot(
+      doc(db, 'device_sessions', getRelayDocId(shopId)),
+      (snap) => {
+        setRelayData(snap.exists() ? snap.data() : null);
+        setPrinterChecking(false);
+      },
+      () => {
+        setRelayData(null);
+        setPrinterChecking(false);
+      }
+    );
+    return () => unsub();
+  }, [shopId]);
+
+  useEffect(() => {
+    const isDemoCounting = Boolean(shop?.testDemoUntil && shop.testDemoUntil > Date.now());
+    const intervalMs = isDemoCounting ? 1000 : 5000;
+    const t = setInterval(() => setNowTick(Date.now()), intervalMs);
     return () => clearInterval(t);
   }, [shop?.testDemoUntil]);
 
   const demoRemainingMs = getTestDemoRemainingMs(shop, nowTick);
   const isFreeDemoActive = TESTING_SKIP_PAYMENT || demoRemainingMs > 0;
+
+  const printerReadiness: PrinterReadinessState =
+    !shopId || shopId === 'demo-local-shop'
+      ? {
+          ready: true,
+          online: true,
+          reasonCode: 'READY',
+          statusLabel: 'Printer Ready',
+          message: 'Demo printer is ready.',
+          printerName: 'Demo Printer',
+        }
+      : evaluateRelayPrinterReadiness(relayData, nowTick);
 
   if (!state || !state.uploadFiles || state.uploadFiles.length === 0) {
     return (
@@ -222,6 +263,14 @@ export function Review() {
   };
 
   const handleTestModePrintNow = async () => {
+    if (printerChecking) {
+      setError('Checking shop printer status. Please wait a moment...');
+      return;
+    }
+    if (!printerReadiness.ready) {
+      setError(printerReadiness.message);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -270,6 +319,14 @@ export function Review() {
   };
 
   const handleRazorpayPayment = async () => {
+    if (printerChecking) {
+      setError('Checking shop printer status. Please wait a moment...');
+      return;
+    }
+    if (!printerReadiness.ready) {
+      setError(printerReadiness.message);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -407,6 +464,23 @@ export function Review() {
         </div>
 
         <div className="p-6 space-y-6">
+          {!printerChecking && !printerReadiness.ready && (
+            <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-3 text-sm text-amber-950">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold text-amber-900">
+                  {printerReadiness.statusLabel} — Payments &amp; Printing Paused
+                </p>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  {printerReadiness.message}
+                </p>
+                <p className="text-[11px] text-amber-700">
+                  No payment will be collected until the shop&apos;s printer is ready again. This screen updates automatically.
+                </p>
+              </div>
+            </div>
+          )}
+
           {error && (
             <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-center gap-2.5 text-sm text-red-700">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -480,13 +554,23 @@ export function Review() {
               <button
                 type="button"
                 onClick={handleTestModePrintNow}
-                disabled={loading}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                disabled={loading || printerChecking || !printerReadiness.ready}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>{statusText || 'Printing...'}</span>
+                  </>
+                ) : printerChecking ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Checking Printer...</span>
+                  </>
+                ) : !printerReadiness.ready ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Paused ({printerReadiness.statusLabel})</span>
                   </>
                 ) : (
                   <>
@@ -499,13 +583,23 @@ export function Review() {
               <button
                 type="button"
                 onClick={handleRazorpayPayment}
-                disabled={loading}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                disabled={loading || printerChecking || !printerReadiness.ready}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>{statusText || 'Processing...'}</span>
+                  </>
+                ) : printerChecking ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Checking Printer...</span>
+                  </>
+                ) : !printerReadiness.ready ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Payments Paused ({printerReadiness.statusLabel})</span>
                   </>
                 ) : (
                   <>
