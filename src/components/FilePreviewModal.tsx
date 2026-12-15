@@ -675,7 +675,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </div>
             {settings && (
               <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                {settings.color} · {settings.paperSize || 'A4'} · {settings.orientation} ·{' '}
+                {settings.color} · {settings.orientation} ·{' '}
                 {settings.sides}-sided ·{' '}
                 {settings.scaleOption === 'custom'
                   ? `Custom ${customPercent}%`

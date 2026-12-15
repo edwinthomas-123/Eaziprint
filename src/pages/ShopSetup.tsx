@@ -9,6 +9,9 @@ import {
   KERALA_DISTRICTS,
   isValidGoogleMapsLink,
   parseCoordsFromMapLink,
+  PrinterColorMode,
+  getPrinterColorMode,
+  mappedServicesForColorMode,
 } from '../types';
 import {
   Store,
@@ -63,11 +66,11 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [cover, setCover] = useState<string | null>(null);
   const [uploadingMedia, setUploadingMedia] = useState<'logo' | 'cover' | null>(null);
 
-  const [paperSizes, setPaperSizes] = useState<string[]>(['A4']);
   const [printers, setPrinters] = useState<
-    { id: string; name: string; mappedServices: string[]; testPrinted: boolean }[]
+    { id: string; name: string; mappedServices: string[]; colorMode?: PrinterColorMode; testPrinted: boolean }[]
   >([]);
   const [manualPrinterName, setManualPrinterName] = useState('');
+  const [manualPrinterMode, setManualPrinterMode] = useState<PrinterColorMode>('both');
   const [showAddPrinterInput, setShowAddPrinterInput] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [openingHours, setOpeningHours] = useState({ open: '09:00', close: '18:00' });
@@ -140,8 +143,18 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           setServices(data.services || ['Black & White Printing', 'Color Printing']);
           if (data.coverImage) setCover(data.coverImage);
           if (data.logo) setLogo(data.logo);
-          if (data.paperSizes) setPaperSizes(data.paperSizes);
-          if (data.printers) setPrinters(data.printers);
+          if (data.printers) {
+            setPrinters(
+              data.printers.map((p) => {
+                const mode = getPrinterColorMode(p);
+                return {
+                  ...p,
+                  colorMode: mode,
+                  mappedServices: mappedServicesForColorMode(mode),
+                };
+              })
+            );
+          }
           if (data.openingHours) setOpeningHours(data.openingHours);
           if (data.workingDays) setWorkingDays(data.workingDays);
           const isLegacyDemoLink =
@@ -181,12 +194,6 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     );
   };
 
-  const togglePaperSize = (size: string) => {
-    setPaperSizes((prev) =>
-      prev.includes(size) ? prev.filter((s) => s !== size) : [...prev, size]
-    );
-  };
-
   const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -220,12 +227,19 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   };
 
   const handlePrintersImported = (imported: Array<{ name: string; isDefault?: boolean }>) => {
+    const defaultMode: PrinterColorMode =
+      services.includes('Color Printing') && !services.includes('Black & White Printing')
+        ? 'color'
+        : services.includes('Black & White Printing') && !services.includes('Color Printing')
+        ? 'bw'
+        : 'both';
     const newPrinters = imported
       .filter((p) => !isFakeMockPrinter(p.name))
       .map((p) => ({
         id: Math.random().toString(36).substring(7),
         name: p.name,
-        mappedServices: [...services],
+        colorMode: defaultMode,
+        mappedServices: mappedServicesForColorMode(defaultMode),
         testPrinted: true,
       }));
     if (newPrinters.length === 0) return;
@@ -294,11 +308,13 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       {
         id: Math.random().toString(36).substring(7),
         name: trimmed,
-        mappedServices: services.length > 0 ? [...services] : ['Black & White Printing', 'Color Printing'],
+        colorMode: manualPrinterMode,
+        mappedServices: mappedServicesForColorMode(manualPrinterMode),
         testPrinted: false,
       },
     ]);
     setManualPrinterName('');
+    setManualPrinterMode('both');
     setShowAddPrinterInput(false);
     toast.success(`Added printer "${trimmed}"`);
   };
@@ -385,7 +401,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       services: services.length > 0 ? services : ['Black & White Printing', 'Color Printing'],
       coverImage: cover,
       logo,
-      paperSizes: paperSizes.length > 0 ? paperSizes : ['A4'],
+      paperSizes: ['A4'],
       printers,
       openingHours,
       workingDays,
@@ -404,7 +420,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     // (firestore.rules restricts non-admin updates from modifying `status`)
     if (!isExistingShop) {
       shopData.status = isSuperAdmin ? 'approved' : 'pending';
-      shopData.isOpen = isSuperAdmin;
+      // Allow new shops to immediately use the app (QR, printers, dashboard) while awaiting admin verification
+      shopData.isOpen = true;
       shopData.rating = 5.0;
       shopData.createdAt = Date.now();
     }
@@ -413,7 +430,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       await setDoc(doc(db, 'shops', user.uid), shopData, { merge: true });
 
       if (!isExistingShop && !isSuperAdmin) {
-        toast.success('Shop account created! Submitted for Admin approval.', { duration: 5000 });
+        toast.success('Shop account created! You can start using your dashboard while we verify your store.', { duration: 5000 });
       } else {
         toast.success(isExistingShop ? 'Shop settings saved!' : 'Shop account created!');
       }
@@ -887,26 +904,6 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 ))}
               </div>
             </div>
-
-            <div className="pt-1">
-              <label className="block text-xs font-bold text-slate-700 mb-2">Supported Paper Sizes</label>
-              <div className="flex flex-wrap gap-2">
-                {['A4', 'A3', 'Legal'].map((size) => (
-                  <button
-                    type="button"
-                    key={size}
-                    onClick={() => togglePaperSize(size)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-bold transition border cursor-pointer active:scale-95 ${
-                      paperSizes.includes(size)
-                        ? 'bg-indigo-50 border-indigo-200 text-indigo-700 shadow-xs ring-1 ring-indigo-500/20'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'
-                    }`}
-                  >
-                    {size}
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
 
           {/* SECTION 3: CONNECTED PRINTERS (OPTIONAL DURING SIGNUP) */}
@@ -947,7 +944,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
             </div>
 
             {showAddPrinterInput && (
-              <div className="flex items-center gap-2 p-3 bg-indigo-50/60 border border-indigo-200 rounded-2xl">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 p-3 bg-indigo-50/60 border border-indigo-200 rounded-2xl">
                 <input
                   type="text"
                   value={manualPrinterName}
@@ -961,24 +958,37 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                   placeholder="Enter printer model (e.g. Canon G2010, Epson L3210, HP LaserJet)"
                   className="flex-1 bg-white border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500"
                 />
-                <button
-                  type="button"
-                  onClick={handleAddManualPrinter}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                <select
+                  value={manualPrinterMode}
+                  onChange={(e) => setManualPrinterMode(e.target.value as PrinterColorMode)}
+                  className="bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+                  aria-label="Printer color type"
                 >
-                  Add
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAddPrinterInput(false);
-                    setManualPrinterName('');
-                  }}
-                  className="p-2 rounded-xl text-slate-500 hover:bg-white cursor-pointer"
-                  aria-label="Cancel"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                  <option value="both">Color &amp; B&amp;W</option>
+                  <option value="bw">B&amp;W Only</option>
+                  <option value="color">Color Only</option>
+                </select>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleAddManualPrinter}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddPrinterInput(false);
+                      setManualPrinterName('');
+                      setManualPrinterMode('both');
+                    }}
+                    className="p-2 rounded-xl text-slate-500 hover:bg-white cursor-pointer"
+                    aria-label="Cancel"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -988,32 +998,67 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               </div>
             ) : (
               <div className="space-y-3">
-                {printers.map((printer) => (
-                  <div
-                    key={printer.id}
-                    className="p-4 bg-slate-50/70 border border-slate-200/80 rounded-2xl flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 flex-1 min-w-0">
-                      <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl shrink-0">
-                        <Printer className="w-4 h-4" />
-                      </div>
-                      <input
-                        type="text"
-                        value={printer.name}
-                        onChange={(e) => updatePrinter(printer.id, { name: e.target.value })}
-                        className="bg-white border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-500 flex-1 min-w-0"
-                        placeholder="Printer model name"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => removePrinter(printer.id)}
-                      className="text-slate-400 hover:text-rose-500 p-1.5 hover:bg-rose-50 rounded-lg transition cursor-pointer shrink-0"
+                {printers.map((printer) => {
+                  const currentMode = getPrinterColorMode(printer);
+                  return (
+                    <div
+                      key={printer.id}
+                      className="p-4 bg-slate-50/70 border border-slate-200/80 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center gap-3 flex-1 min-w-0">
+                        <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl shrink-0">
+                          <Printer className="w-4 h-4" />
+                        </div>
+                        <input
+                          type="text"
+                          value={printer.name}
+                          onChange={(e) => updatePrinter(printer.id, { name: e.target.value })}
+                          className="bg-white border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-500 flex-1 min-w-0"
+                          placeholder="Printer model name"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                        <div className="flex items-center gap-1">
+                          {(
+                            [
+                              { id: 'bw', label: 'B&W Only' },
+                              { id: 'color', label: 'Color Only' },
+                              { id: 'both', label: 'Color & B&W' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                updatePrinter(printer.id, {
+                                  colorMode: opt.id,
+                                  mappedServices: mappedServicesForColorMode(opt.id),
+                                })
+                              }
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                                currentMode === opt.id
+                                  ? opt.id === 'bw'
+                                    ? 'bg-slate-900 border-slate-900 text-white'
+                                    : 'bg-indigo-600 border-indigo-600 text-white'
+                                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removePrinter(printer.id)}
+                          className="text-slate-400 hover:text-rose-500 p-1.5 hover:bg-rose-50 rounded-lg transition cursor-pointer shrink-0"
+                          aria-label="Remove printer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1071,22 +1116,19 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <h3 className="font-black text-white text-sm tracking-tight flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400" /> Partner Account Plan
+                      <ShieldCheck className="w-4 h-4 text-emerald-400" /> Instant Counter Access
                     </h3>
                     <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold px-2 py-0.5 rounded-md uppercase">
-                      Free Start
+                      Ready to Use
                     </span>
                   </div>
                   <p className="text-slate-300 text-xs leading-relaxed">
-                    Start with <strong>10 free orders</strong> on signup, or unlock <strong>Unlimited Orders</strong> with <strong>Business (₹599/mo Auto-Renew)</strong> or the <strong>1-Year Pass (₹5,999/yr)</strong>.
+                    Right after registration, you can connect your printer, print your counter QR standee, and start using your dashboard immediately while our team verifies your shop profile.
                   </p>
                 </div>
-                <Link
-                  to="/pricing"
-                  className="text-left text-xs font-bold text-indigo-300 hover:text-white flex items-center gap-1 transition"
-                >
-                  View Partner Plans &rarr;
-                </Link>
+                <p className="text-[11px] font-semibold text-slate-400">
+                  Full partner account details unlock in your dashboard once verification is complete.
+                </p>
               </div>
             </div>
           </div>

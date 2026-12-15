@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'rea
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
-import { PrintSettings, Shop } from '../types';
+import { PrintSettings, Shop, getShopColorCapabilities } from '../types';
 import {
   UploadCloud,
   File as FileIcon,
@@ -204,17 +204,60 @@ export function Upload() {
     return [];
   });
 
-  const defaultSettings: PrintSettings = {
-    color: 'Black & White',
-    paperSize: 'A4',
-    paperType: 'Plain',
-    orientation: 'Portrait',
-    sides: 'Single',
-    copies: 1,
-    pages: 'All',
-    fitToPage: true,
-    scaleOption: 'fit',
+  const colorCapabilities = useMemo(() => getShopColorCapabilities(shop), [shop]);
+
+  const clampColorToShop = (requested: 'Black & White' | 'Color'): 'Black & White' | 'Color' => {
+    if (requested === 'Color' && !colorCapabilities.supportsColor && colorCapabilities.supportsBw) {
+      return 'Black & White';
+    }
+    if (requested === 'Black & White' && !colorCapabilities.supportsBw && colorCapabilities.supportsColor) {
+      return 'Color';
+    }
+    return requested;
   };
+
+  const defaultSettings: PrintSettings = useMemo(
+    () => ({
+      color: colorCapabilities.supportsBw ? 'Black & White' : 'Color',
+      paperSize: 'A4',
+      paperType: 'Plain',
+      orientation: 'Portrait',
+      sides: 'Single',
+      copies: 1,
+      pages: 'All',
+      fitToPage: true,
+      scaleOption: 'fit',
+    }),
+    [colorCapabilities.supportsBw]
+  );
+
+  // Always keep uploaded files aligned with A4 Plain paper and the shop's printer color support
+  useEffect(() => {
+    setUploadFiles((prev) => {
+      let changed = false;
+      const next = prev.map((uf) => {
+        const clampedColor = clampColorToShop(uf.settings.color);
+        if (
+          uf.settings.color !== clampedColor ||
+          uf.settings.paperSize !== 'A4' ||
+          uf.settings.paperType !== 'Plain'
+        ) {
+          changed = true;
+          return {
+            ...uf,
+            settings: {
+              ...uf.settings,
+              color: clampedColor,
+              paperSize: 'A4' as const,
+              paperType: 'Plain' as const,
+            },
+          };
+        }
+        return uf;
+      });
+      return changed ? next : prev;
+    });
+  }, [colorCapabilities.supportsBw, colorCapabilities.supportsColor]);
 
   const filesRef = useRef<UploadFile[]>([]);
   useEffect(() => {
@@ -400,6 +443,7 @@ export function Upload() {
     previewUrl: string,
     settings: Partial<PrintSettings>
   ) => {
+    const requestedColor = settings.color === 'Black & White' ? 'Black & White' : 'Color';
     setUploadFiles((prev) => [
       ...prev,
       {
@@ -408,9 +452,11 @@ export function Upload() {
         pagesCount: 1,
         settings: {
           ...defaultSettings,
-          color: 'Color',
           isIdCard: true,
           ...settings,
+          color: clampColorToShop(requestedColor),
+          paperSize: 'A4',
+          paperType: 'Plain',
         },
         previewUrl,
         isIdCard: true,
@@ -428,6 +474,7 @@ export function Upload() {
     try {
       pagesCount = await getPdfPageCount(file);
     } catch {}
+    const requestedColor = settings.color === 'Black & White' ? 'Black & White' : 'Color';
     setUploadFiles((prev) => [
       ...prev,
       {
@@ -436,10 +483,11 @@ export function Upload() {
         pagesCount,
         settings: {
           ...defaultSettings,
-          color: 'Color',
-          paperType: 'Glossy',
           isCollage: true,
           ...settings,
+          color: clampColorToShop(requestedColor),
+          paperSize: 'A4',
+          paperType: 'Plain',
         },
         previewUrl,
         isCollage: true,
@@ -522,7 +570,12 @@ export function Upload() {
       fileSize: uf.file.size,
       fileType: uf.file.type || 'application/octet-stream',
       pagesCount: uf.pagesCount,
-      settings: uf.settings,
+      settings: {
+        ...uf.settings,
+        color: clampColorToShop(uf.settings.color),
+        paperSize: 'A4' as const,
+        paperType: 'Plain' as const,
+      },
       price: priceDistribution.adjustedFilePrices[idx] ?? rawFilePrices[idx] ?? 0,
       shopPrice: priceDistribution.rawFilePrices[idx] ?? rawFilePrices[idx] ?? 0,
       fileUrl: '',
@@ -830,12 +883,7 @@ export function Upload() {
                         50,
                         Math.min(200, Number(uf.settings.customScalePercent || 100))
                       );
-                      const paperSize = uf.settings.paperSize || 'A4';
-                      let ratio = 210 / 297;
-                      if (paperSize === 'Legal') ratio = 215.9 / 355.6;
-                      else if (paperSize === '6x4 Photo') ratio = 4 / 6;
-                      else if (paperSize === '7x5 Photo') ratio = 5 / 7;
-                      else if (paperSize === '8x6 Photo') ratio = 6 / 8;
+                      const ratio = 210 / 297;
                       const effectiveRatio = isLand ? 1 / ratio : ratio;
                       const boxW = isLand ? 148 : 108;
                       const boxH = Math.min(168, Math.max(76, Math.round(boxW / effectiveRatio)));
@@ -906,7 +954,7 @@ export function Upload() {
                             </div>
                           )}
                           <span className="text-[11px] text-slate-500 mt-2 text-center leading-snug">
-                            {uf.settings.color === 'Color' ? 'Color' : 'B&W'} · {paperSize} ·{' '}
+                            {uf.settings.color === 'Color' ? 'Color' : 'B&W'} ·{' '}
                             {uf.settings.orientation}
                             {scaleMode === 'custom' ? ` · ${customPct}%` : ''}
                           </span>
@@ -925,22 +973,29 @@ export function Upload() {
                           <label className="block text-xs font-medium text-slate-600 mb-1.5">
                             Color
                           </label>
-                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
-                            {(['Black & White', 'Color'] as const).map((mode) => (
-                              <button
-                                key={mode}
-                                type="button"
-                                onClick={() => updateFileSettings(uf.id, { color: mode })}
-                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                  uf.settings.color === mode
-                                    ? 'bg-white text-slate-900 shadow-xs'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                {mode === 'Black & White' ? 'B&W' : 'Color'}
-                              </button>
-                            ))}
-                          </div>
+                          {colorCapabilities.supportsBw && colorCapabilities.supportsColor ? (
+                            <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
+                              {(['Black & White', 'Color'] as const).map((mode) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  onClick={() => updateFileSettings(uf.id, { color: mode })}
+                                  className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                                    uf.settings.color === mode
+                                      ? 'bg-white text-slate-900 shadow-xs'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {mode === 'Black & White' ? 'B&W' : 'Color'}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="h-9 bg-slate-100 border border-slate-200/80 rounded-lg px-2.5 flex items-center justify-between text-xs font-semibold text-slate-800">
+                              <span>{colorCapabilities.supportsColor ? 'Color' : 'Black & White'}</span>
+                              <span className="text-[10px] font-medium text-slate-500">Shop only</span>
+                            </div>
+                          )}
                         </div>
 
                         {/* Orientation */}
@@ -1190,51 +1245,6 @@ export function Upload() {
                           </div>
                         );
                       })()}
-
-                      {/* Paper Size */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Paper Size
-                          </label>
-                          <select
-                            value={uf.settings.paperSize || 'A4'}
-                            onChange={(e) =>
-                              updateFileSettings(uf.id, {
-                                paperSize: e.target.value as PrintSettings['paperSize'],
-                              })
-                            }
-                            className="w-full h-9 bg-slate-50 border border-slate-200 rounded-lg px-2.5 text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
-                          >
-                            <option value="A4">A4 (Standard)</option>
-                            <option value="A3">A3 (Large)</option>
-                            <option value="Legal">Legal</option>
-                            <option value="6x4 Photo">4×6&quot; Photo</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Paper Type
-                          </label>
-                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
-                            {(['Plain', 'Glossy'] as const).map((pt) => (
-                              <button
-                                key={pt}
-                                type="button"
-                                onClick={() => updateFileSettings(uf.id, { paperType: pt })}
-                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                  (uf.settings.paperType || 'Plain') === pt
-                                    ? 'bg-white text-slate-900 shadow-xs'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                {pt}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
 
                       {/* Pages */}
                       {uf.pagesCount > 1 && (

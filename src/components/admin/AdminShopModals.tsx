@@ -25,6 +25,9 @@ import {
   KERALA_DISTRICTS,
   AdminVerificationRequest,
   parseCoordsFromMapLink,
+  PrinterColorMode,
+  getPrinterColorMode,
+  mappedServicesForColorMode,
 } from '../../types';
 import { adminService } from '../../services/adminService';
 
@@ -35,7 +38,6 @@ const ALL_SERVICES = [
   'Double-Sided Printing',
   'Document Binding',
 ];
-const ALL_PAPER_SIZES = ['A4', 'A3', 'Legal'];
 
 interface AdminShopDetailsModalProps {
   shop: Shop | null;
@@ -65,11 +67,11 @@ export function AdminShopDetailsModal({
   const [openingHours, setOpeningHours] = useState({ open: '09:00', close: '18:00' });
   const [workingDays, setWorkingDays] = useState<string[]>([]);
   const [services, setServices] = useState<string[]>([]);
-  const [paperSizes, setPaperSizes] = useState<string[]>(['A4']);
   const [printers, setPrinters] = useState<
-    { id: string; name: string; mappedServices: string[]; testPrinted: boolean }[]
+    { id: string; name: string; mappedServices: string[]; colorMode?: PrinterColorMode; testPrinted: boolean }[]
   >([]);
   const [newPrinterName, setNewPrinterName] = useState('');
+  const [newPrinterMode, setNewPrinterMode] = useState<PrinterColorMode>('both');
   const [pricing, setPricing] = useState({
     bwPage1: 5,
     bwPage2To15: 3,
@@ -98,8 +100,16 @@ export function AdminShopDetailsModal({
     setOpeningHours(shop.openingHours || { open: '09:00', close: '18:00' });
     setWorkingDays(shop.workingDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
     setServices(shop.services || ['Black & White Printing', 'Color Printing']);
-    setPaperSizes(shop.paperSizes || ['A4']);
-    setPrinters(shop.printers || []);
+    setPrinters(
+      (shop.printers || []).map((p) => {
+        const mode = getPrinterColorMode(p);
+        return {
+          ...p,
+          colorMode: mode,
+          mappedServices: mappedServicesForColorMode(mode),
+        };
+      })
+    );
     setPricing({
       bwPage1: shop.pricing?.bwPage1 ?? shop.pricing?.bwBase ?? 5,
       bwPage2To15: shop.pricing?.bwPage2To15 ?? shop.pricing?.bwBase ?? 3,
@@ -140,11 +150,23 @@ export function AdminShopDetailsModal({
       {
         id: `prn_${Date.now().toString(36)}`,
         name: trimmed,
-        mappedServices: services.length ? [...services] : ['Black & White Printing', 'Color Printing'],
+        colorMode: newPrinterMode,
+        mappedServices: mappedServicesForColorMode(newPrinterMode),
         testPrinted: true,
       },
     ]);
     setNewPrinterName('');
+    setNewPrinterMode('both');
+  };
+
+  const handleUpdatePrinterMode = (id: string, mode: PrinterColorMode) => {
+    setPrinters((prev) =>
+      prev.map((p) =>
+        p.id === id
+          ? { ...p, colorMode: mode, mappedServices: mappedServicesForColorMode(mode) }
+          : p
+      )
+    );
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -177,7 +199,7 @@ export function AdminShopDetailsModal({
         openingHours,
         workingDays,
         services: services.length ? services : ['Black & White Printing', 'Color Printing'],
-        paperSizes: paperSizes.length ? paperSizes : ['A4'],
+        paperSizes: ['A4'],
         printers,
         pricing: {
           ...(shop.pricing || {}),
@@ -194,6 +216,11 @@ export function AdminShopDetailsModal({
       });
       if (!cleanMapLink) {
         cleanUpdates.location = null;
+      }
+      // Automatically clear any pending verification request once the shop is approved
+      if (status === 'approved') {
+        cleanUpdates.adminVerificationRequest = null;
+        cleanUpdates.adminRequestDismissedId = '';
       }
 
       await adminService.updateShopByAdmin(shop.id, cleanUpdates);
@@ -343,11 +370,11 @@ export function AdminShopDetailsModal({
           </div>
 
           {shop.adminVerificationRequest && (
-            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-wrap items-start justify-between gap-2">
-              <div className="space-y-0.5">
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-0.5 flex-1 min-w-0">
                 <p className="text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
-                  <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600" />
-                  Active Admin Request: {shop.adminVerificationRequest.title}
+                  <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Active Admin Request: {shop.adminVerificationRequest.title}</span>
                 </p>
                 <p className="text-[11px] text-amber-800">{shop.adminVerificationRequest.message}</p>
                 <p className="text-[10px] text-amber-700/80">
@@ -357,6 +384,33 @@ export function AdminShopDetailsModal({
                     : 'Will pop up next time owner opens dashboard'}
                 </p>
               </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  setSaving(true);
+                  const tId = toast.loading('Clearing verification request...');
+                  try {
+                    await adminService.updateShopByAdmin(shop.id, {
+                      adminVerificationRequest: null,
+                      adminRequestDismissedId: '',
+                    });
+                    onSaved({
+                      ...shop,
+                      adminVerificationRequest: null,
+                      adminRequestDismissedId: '',
+                    });
+                    toast.success('Verification request cleared.', { id: tId });
+                  } catch (err: any) {
+                    toast.error(err?.message || 'Failed to clear request', { id: tId });
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-bold cursor-pointer transition shrink-0"
+              >
+                Clear Request
+              </button>
             </div>
           )}
 
@@ -519,11 +573,11 @@ export function AdminShopDetailsModal({
             </div>
           </div>
 
-          {/* Section 4: Hours, Working Days, Services & Paper Sizes */}
+          {/* Section 4: Hours, Working Days & Services */}
           <div className="space-y-3">
             <h4 className="text-xs font-black text-slate-900 uppercase tracking-wider border-b border-slate-100 pb-2 flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5 text-indigo-600" />
-              4. Hours, Services &amp; Paper Sizes
+              4. Hours &amp; Services
             </h4>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
@@ -565,44 +619,23 @@ export function AdminShopDetailsModal({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block font-bold text-slate-700 mb-1.5">Services</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {ALL_SERVICES.map((svc) => (
-                    <button
-                      type="button"
-                      key={svc}
-                      onClick={() => toggleItem(services, setServices, svc)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
-                        services.includes(svc)
-                          ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
-                          : 'bg-white text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      {svc}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-700 mb-1.5">Supported Paper Sizes</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {ALL_PAPER_SIZES.map((sz) => (
-                    <button
-                      type="button"
-                      key={sz}
-                      onClick={() => toggleItem(paperSizes, setPaperSizes, sz)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
-                        paperSizes.includes(sz)
-                          ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
-                          : 'bg-white text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      {sz}
-                    </button>
-                  ))}
-                </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1.5">Services</label>
+              <div className="flex flex-wrap gap-1.5">
+                {ALL_SERVICES.map((svc) => (
+                  <button
+                    type="button"
+                    key={svc}
+                    onClick={() => toggleItem(services, setServices, svc)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                      services.includes(svc)
+                        ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                        : 'bg-white text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {svc}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
@@ -647,7 +680,7 @@ export function AdminShopDetailsModal({
               <Printer className="w-3.5 h-3.5 text-indigo-600" />
               6. Mapped Printers ({printers.length})
             </h4>
-            <div className="flex gap-2">
+            <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="text"
                 value={newPrinterName}
@@ -661,34 +694,73 @@ export function AdminShopDetailsModal({
                 placeholder="Add printer name (e.g. Epson L3210)"
                 className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-semibold text-slate-800"
               />
+              <select
+                value={newPrinterMode}
+                onChange={(e) => setNewPrinterMode(e.target.value as PrinterColorMode)}
+                className="px-3 py-2 rounded-xl border border-slate-200 bg-white font-semibold text-slate-800 outline-none focus:border-indigo-500"
+                aria-label="New printer color type"
+              >
+                <option value="both">Color &amp; B&amp;W</option>
+                <option value="bw">B&amp;W Only</option>
+                <option value="color">Color Only</option>
+              </select>
               <button
                 type="button"
                 onClick={handleAddPrinter}
-                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add</span>
               </button>
             </div>
             {printers.length > 0 && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                {printers.map((p) => (
-                  <div
-                    key={p.id}
-                    className="inline-flex items-center gap-2 bg-slate-100 border border-slate-200 rounded-xl px-3 py-1.5"
-                  >
-                    <Printer className="w-3.5 h-3.5 text-indigo-600" />
-                    <span className="font-bold text-slate-800">{p.name}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPrinters((prev) => prev.filter((item) => item.id !== p.id))}
-                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                      aria-label="Remove printer"
+              <div className="space-y-2 pt-1">
+                {printers.map((p) => {
+                  const mode = getPrinterColorMode(p);
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Printer className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        <span className="font-bold text-slate-800 truncate">{p.name}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {(
+                          [
+                            { id: 'bw', label: 'B&W' },
+                            { id: 'color', label: 'Color' },
+                            { id: 'both', label: 'Color & B&W' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleUpdatePrinterMode(p.id, opt.id)}
+                            className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                              mode === opt.id
+                                ? opt.id === 'bw'
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setPrinters((prev) => prev.filter((item) => item.id !== p.id))}
+                          className="ml-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          aria-label="Remove printer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -804,32 +876,36 @@ export function AdminRequestDetailsModal({
   onClose,
   onUpdated,
 }: AdminRequestDetailsModalProps) {
-  const [category, setCategory] = useState<AdminVerificationRequest['category']>('map_link');
-  const [title, setTitle] = useState(REQUEST_TEMPLATES[0].title);
-  const [message, setMessage] = useState(REQUEST_TEMPLATES[0].message);
+  const [selectedPreset, setSelectedPreset] = useState<string>('');
+  const [category, setCategory] = useState<AdminVerificationRequest['category']>('general');
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
 
+  // Always start completely blank when opened so nothing can ever be sent accidentally without explicit admin input
   useEffect(() => {
-    if (!shop) return;
-    setCategory('map_link');
-    setTitle(REQUEST_TEMPLATES[0].title);
-    setMessage(REQUEST_TEMPLATES[0].message);
-  }, [shop]);
+    setSelectedPreset('');
+    setCategory('general');
+    setTitle('');
+    setMessage('');
+  }, [shop?.id]);
 
   if (!shop) return null;
 
   const applyTemplate = (tpl: (typeof REQUEST_TEMPLATES)[number]) => {
+    setSelectedPreset(tpl.category);
     setCategory(tpl.category);
     setTitle(tpl.title);
     setMessage(tpl.message);
   };
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanTitle = title.trim() || 'Verification Details Requested';
+  const canSend = Boolean(title.trim() && message.trim()) && !sending;
+
+  const handleSend = async () => {
+    const cleanTitle = title.trim();
     const cleanMsg = message.trim();
-    if (!cleanMsg) {
-      toast.error('Please enter the message or details you want to request from the shop owner.');
+    if (!cleanTitle || !cleanMsg) {
+      toast.error('Please pick a preset or enter both a title and message before sending.');
       return;
     }
 
@@ -910,12 +986,12 @@ export function AdminRequestDetailsModal({
           </button>
         </div>
 
-        <form onSubmit={handleSend} className="p-6 space-y-4 text-xs">
+        <div className="p-6 space-y-4 text-xs">
           {shop.adminVerificationRequest && (
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start justify-between gap-2">
               <div className="space-y-0.5">
                 <p className="text-[11px] font-bold text-slate-800">
-                  Previous Request: {shop.adminVerificationRequest.title}
+                  Active Request: {shop.adminVerificationRequest.title}
                 </p>
                 <p className="text-[11px] text-slate-600 line-clamp-2">
                   {shop.adminVerificationRequest.message}
@@ -933,7 +1009,9 @@ export function AdminRequestDetailsModal({
           )}
 
           <div>
-            <label className="block font-bold text-slate-700 mb-1.5">Quick Presets</label>
+            <label className="block font-bold text-slate-700 mb-1.5">
+              Quick Presets <span className="text-slate-400 font-normal">(optional — click to fill)</span>
+            </label>
             <div className="flex flex-wrap gap-1.5">
               {REQUEST_TEMPLATES.map((tpl) => (
                 <button
@@ -941,7 +1019,7 @@ export function AdminRequestDetailsModal({
                   key={tpl.category}
                   onClick={() => applyTemplate(tpl)}
                   className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
-                    category === tpl.category
+                    selectedPreset === tpl.category
                       ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                   }`}
@@ -953,13 +1031,17 @@ export function AdminRequestDetailsModal({
           </div>
 
           <div>
-            <label className="block font-bold text-slate-700 mb-1">Popup Title</label>
+            <label className="block font-bold text-slate-700 mb-1">
+              Popup Title <span className="text-rose-500">*</span>
+            </label>
             <input
               type="text"
-              required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Please Update Your Google Maps Link"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') e.preventDefault();
+              }}
+              placeholder="Choose a preset above or type a title..."
               className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-semibold text-slate-900"
             />
           </div>
@@ -970,14 +1052,13 @@ export function AdminRequestDetailsModal({
             </label>
             <textarea
               rows={4}
-              required
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               placeholder="Describe the missing or incorrect details you need the shop owner to update..."
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-medium text-slate-800 resize-none leading-relaxed"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              This message will pop up automatically on the shop owner&apos;s dashboard the next time they open it, with a Close button and quick link to update their settings.
+              Nothing is sent until you explicitly click &ldquo;Send to Shop Dashboard&rdquo; below.
             </p>
           </div>
 
@@ -991,15 +1072,16 @@ export function AdminRequestDetailsModal({
               Cancel
             </button>
             <button
-              type="submit"
-              disabled={sending}
-              className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs"
+              type="button"
+              disabled={!canSend}
+              onClick={handleSend}
+              className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
               {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               <span>{sending ? 'Sending...' : 'Send to Shop Dashboard'}</span>
             </button>
           </div>
-        </form>
+        </div>
       </div>
     </div>
   );

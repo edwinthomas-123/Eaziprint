@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { User } from 'firebase/auth';
 import { useNavigate } from 'react-router-dom';
-import { Shop } from '../types';
+import { Shop, isShopVerifiedForPricing } from '../types';
 import { signInWithGoogle } from '../firebase';
 import toast from 'react-hot-toast';
 import {
@@ -26,6 +26,7 @@ export function BusinessPlusGate({
   onOpenFreePassport,
 }: BusinessPlusGateProps) {
   const navigate = useNavigate();
+  const isVerifiedPartner = isShopVerifiedForPricing(shop, user?.email);
   const currentPlan = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase();
   const [signingIn, setSigningIn] = useState(false);
 
@@ -98,35 +99,37 @@ export function BusinessPlusGate({
 
           <div className="pt-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
             {user ? (
-              <button
-                type="button"
-                onClick={() => navigate('/pricing?plan=business_plus')}
-                className="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-100 text-slate-900 font-semibold px-6 py-3 rounded-xl transition text-xs cursor-pointer"
-              >
-                <Crown className="w-4 h-4 text-amber-600" />
-                <span>Upgrade to Business Plus (₹1,499/mo)</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={handlePartnerSignIn}
-                  disabled={signingIn}
-                  className="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-100 text-slate-900 font-semibold px-5 py-3 rounded-xl transition text-xs cursor-pointer disabled:opacity-60"
-                >
-                  <Store className="w-4 h-4" />
-                  <span>{signingIn ? 'Signing in...' : 'Partner Sign In'}</span>
-                </button>
+              isVerifiedPartner ? (
                 <button
                   type="button"
                   onClick={() => navigate('/pricing?plan=business_plus')}
-                  className="inline-flex items-center justify-center gap-2 bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold px-5 py-3 rounded-xl transition text-xs cursor-pointer"
+                  className="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-100 text-slate-900 font-semibold px-6 py-3 rounded-xl transition text-xs cursor-pointer"
                 >
-                  <span>View Plan Details</span>
+                  <Crown className="w-4 h-4 text-amber-600" />
+                  <span>Upgrade to Business Plus (₹1,499/mo)</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
-              </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => navigate('/dashboard')}
+                  className="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-100 text-slate-900 font-semibold px-6 py-3 rounded-xl transition text-xs cursor-pointer"
+                >
+                  <Store className="w-4 h-4" />
+                  <span>Go to Partner Dashboard</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={handlePartnerSignIn}
+                disabled={signingIn}
+                className="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-100 text-slate-900 font-semibold px-5 py-3 rounded-xl transition text-xs cursor-pointer disabled:opacity-60"
+              >
+                <Store className="w-4 h-4" />
+                <span>{signingIn ? 'Signing in...' : 'Partner Sign In'}</span>
+              </button>
             )}
 
             <button
@@ -138,7 +141,7 @@ export function BusinessPlusGate({
             </button>
           </div>
 
-          {user && (
+          {user && isVerifiedPartner && (
             <p className="text-xs text-slate-400">
               Current plan: <span className="font-semibold text-slate-200 uppercase">{currentPlan}</span>
             </p>

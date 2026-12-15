@@ -1136,9 +1136,7 @@ export function Review() {
                       {uf.fileName}
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {uf.settings.color} · {uf.settings.paperSize || 'A4'}
-                      {uf.settings.paperType === 'Glossy' ? ' (Glossy)' : ''} ·{' '}
-                      {uf.settings.orientation} · {uf.settings.sides}-sided ·{' '}
+                      {uf.settings.color} · {uf.settings.orientation} · {uf.settings.sides}-sided ·{' '}
                       {uf.settings.scaleOption === 'custom'
                         ? `Custom ${Math.round(uf.settings.customScalePercent || 100)}%`
                         : uf.settings.scaleOption === 'actual' || uf.settings.fitToPage === false

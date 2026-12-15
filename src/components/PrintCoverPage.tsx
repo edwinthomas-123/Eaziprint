@@ -202,16 +202,7 @@ export function PrintCoverPage({
           <span className="h-[1px] bg-slate-300 flex-1"></span>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <div className="p-3 border border-slate-100 rounded-xl bg-slate-50/30 flex items-center gap-3">
-            <div className="p-1.5 bg-slate-100 rounded-lg text-slate-600 shrink-0">
-              <Maximize className="w-4 h-4" />
-            </div>
-            <div className="overflow-hidden">
-              <span className="block text-[9px] font-bold text-slate-400 uppercase tracking-wider">Paper Size</span>
-              <span className="text-xs font-bold text-slate-700 block truncate">{paperSize}</span>
-            </div>
-          </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="p-3 border border-slate-100 rounded-xl bg-slate-50/30 flex items-center gap-3">
             <div className="p-1.5 bg-slate-100 rounded-lg text-slate-600 shrink-0">
               <Paintbrush className="w-4 h-4" />

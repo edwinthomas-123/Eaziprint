@@ -29,10 +29,17 @@ import {
   triggerFileDownload,
 } from '../utils/printerConnectorScripts';
 
+import {
+  PrinterColorMode,
+  getPrinterColorMode,
+  mappedServicesForColorMode,
+} from '../types';
+
 interface MappedPrinter {
   id: string;
   name: string;
   mappedServices: string[];
+  colorMode?: PrinterColorMode;
   testPrinted?: boolean;
   isDefault?: boolean;
   connectionType?: string;
@@ -133,6 +140,7 @@ export function WindowsPrinterManager({
   const [deletingPrinter, setDeletingPrinter] = useState<string | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [manualPrinterName, setManualPrinterName] = useState('');
+  const [manualPrinterMode, setManualPrinterMode] = useState<PrinterColorMode>('both');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [deletedNames, setDeletedNames] = useState<string[]>(() => loadDeletedPrinterNames(shopId));
 
@@ -239,10 +247,12 @@ export function WindowsPrinterManager({
         const prevByName = new Map<string, MappedPrinter>(prev.map((x) => [x.name.toLowerCase(), x]));
         const merged: MappedPrinter[] = real.map((rp) => {
           const existing = prevByName.get(rp.name.toLowerCase());
+          const mode = existing ? getPrinterColorMode(existing) : 'both';
           return {
             id: existing?.id || rp.id,
             name: rp.name,
-            mappedServices: existing?.mappedServices || ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+            colorMode: mode,
+            mappedServices: mappedServicesForColorMode(mode),
             testPrinted: existing?.testPrinted ?? true,
             isDefault: rp.isDefault,
             connectionType: rp.connectionType,
@@ -620,7 +630,8 @@ export function WindowsPrinterManager({
       {
         id: `man_${Date.now()}`,
         name: trimmed,
-        mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+        colorMode: manualPrinterMode,
+        mappedServices: mappedServicesForColorMode(manualPrinterMode),
         testPrinted: false,
         connectionType: 'Local',
         status: 'Ready',
@@ -630,16 +641,19 @@ export function WindowsPrinterManager({
     setPrinters(next);
     onPrintersUpdated?.(next);
     setManualPrinterName('');
+    setManualPrinterMode('both');
     setShowManualAdd(false);
     toast.success(`Added "${trimmed}"!`);
   };
 
-  const toggleService = (printerId: string, service: string) => {
+  const setPrinterColorMode = (printerId: string, mode: PrinterColorMode) => {
     const updated = printers.map((p) => {
       if (p.id !== printerId) return p;
-      const has = p.mappedServices.includes(service);
-      const nextSvcs = has ? p.mappedServices.filter((s) => s !== service) : [...p.mappedServices, service];
-      return { ...p, mappedServices: nextSvcs.length > 0 ? nextSvcs : ['Black & White Printing'] };
+      return {
+        ...p,
+        colorMode: mode,
+        mappedServices: mappedServicesForColorMode(mode),
+      };
     });
     setPrinters(updated);
     onPrintersUpdated?.(updated);
@@ -927,6 +941,16 @@ export function WindowsPrinterManager({
               placeholder="Exact Windows printer name (e.g. Canon G3030 series)"
               className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
+            <select
+              value={manualPrinterMode}
+              onChange={(e) => setManualPrinterMode(e.target.value as PrinterColorMode)}
+              className="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              aria-label="Printer color capability"
+            >
+              <option value="both">Color &amp; B&amp;W</option>
+              <option value="bw">B&amp;W Only</option>
+              <option value="color">Color Only</option>
+            </select>
             <button
               type="button"
               onClick={handleAddManualPrinter}
@@ -977,22 +1001,34 @@ export function WindowsPrinterManager({
                       )}
                     </div>
 
-                    <div className="flex flex-wrap gap-1.5">
-                      {['Black & White Printing', 'Color Printing', 'Photo Printing'].map((svc) => {
-                        const active = p.mappedServices.includes(svc);
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mr-1">
+                        Printer Type:
+                      </span>
+                      {(
+                        [
+                          { id: 'bw', label: 'B&W Only' },
+                          { id: 'color', label: 'Color Only' },
+                          { id: 'both', label: 'Color & B&W' },
+                        ] as const
+                      ).map((opt) => {
+                        const currentMode = getPrinterColorMode(p);
+                        const active = currentMode === opt.id;
                         return (
                           <button
-                            key={svc}
+                            key={opt.id}
                             type="button"
-                            onClick={() => toggleService(p.id, svc)}
+                            onClick={() => setPrinterColorMode(p.id, opt.id)}
                             className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold transition cursor-pointer flex items-center gap-1 ${
                               active
-                                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                                : 'bg-white border-slate-200 text-slate-400 hover:text-slate-600'
+                                ? opt.id === 'bw'
+                                  ? 'bg-slate-900 border-slate-900 text-white'
+                                  : 'bg-indigo-600 border-indigo-600 text-white'
+                                : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300'
                             }`}
                           >
                             {active && <Check className="w-3 h-3" />}
-                            <span>{svc}</span>
+                            <span>{opt.label}</span>
                           </button>
                         );
                       })}

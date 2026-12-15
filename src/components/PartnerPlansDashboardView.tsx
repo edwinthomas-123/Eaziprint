@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { User } from 'firebase/auth';
-import { Shop, SubscriptionPlanId, PARTNER_PLANS } from '../types';
+import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } from '../types';
 import { openRazorpayModal } from '../utils/razorpay';
 import {
   Check, ArrowRight, ShieldCheck, Loader2, CheckCircle2,
@@ -16,6 +16,20 @@ interface PartnerPlansDashboardViewProps {
 
 export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: PartnerPlansDashboardViewProps) {
   const [upgradingPlan, setUpgradingPlan] = useState<string | null>(null);
+
+  if (!isShopVerifiedForPricing(shop, user?.email)) {
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+        <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
+          <ShieldCheck className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-bold text-slate-900">Verification in Progress</h3>
+        <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+          You can continue using your dashboard, printers, and counter QR right away. Partner plans will appear here once your shop is verified by the admin team.
+        </p>
+      </div>
+    );
+  }
 
   const currentPlanId: SubscriptionPlanId = (shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlan = PARTNER_PLANS[currentPlanId] || PARTNER_PLANS.free;

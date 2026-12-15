@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { Shop } from '../types';
+import { Shop, getShopColorCapabilities } from '../types';
 import { MapPin, Clock, FileUp, Loader2, Phone } from 'lucide-react';
 import { isShopCurrentlyOpen } from '../utils';
 import { getTestDemoRemainingMs, formatDemoCountdown } from '../utils/printDispatch';
@@ -34,7 +34,7 @@ export function ShopProfile() {
           isOpen: true,
           phone: '+91 98765 43210',
           openingHours: { open: '09:00', close: '21:00' },
-          services: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+          services: ['Black & White Printing', 'Color Printing'],
         });
         setLoading(false);
         return;
@@ -138,12 +138,25 @@ export function ShopProfile() {
           </div>
         </div>
 
-        {shop.services && shop.services.length > 0 && (
-          <div className="pt-4 border-t border-slate-100">
-            <p className="text-xs font-semibold text-slate-500 mb-2">Available Services</p>
-            <p className="text-sm text-slate-700">{shop.services.join(' · ')}</p>
-          </div>
-        )}
+        {(() => {
+          const caps = getShopColorCapabilities(shop);
+          const displayServices: string[] = [];
+          if (caps.supportsBw) displayServices.push('Black & White Printing');
+          if (caps.supportsColor) displayServices.push('Color Printing');
+          if (shop.services?.includes('Double-Sided Printing')) {
+            displayServices.push('Double-Sided Printing');
+          }
+          if (shop.services?.includes('Document Binding')) {
+            displayServices.push('Document Binding');
+          }
+          if (displayServices.length === 0) return null;
+          return (
+            <div className="pt-4 border-t border-slate-100">
+              <p className="text-xs font-semibold text-slate-500 mb-2">Available Services</p>
+              <p className="text-sm text-slate-700">{displayServices.join(' · ')}</p>
+            </div>
+          );
+        })()}
 
         {getTestDemoRemainingMs(shop, nowTick) > 0 && (
           <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2 text-xs text-emerald-900">

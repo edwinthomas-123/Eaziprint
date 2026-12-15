@@ -3,7 +3,7 @@ import { User } from 'firebase/auth';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, signInWithGoogle } from '../firebase';
-import { Shop, SubscriptionPlanId, PARTNER_PLANS } from '../types';
+import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } from '../types';
 import toast from 'react-hot-toast';
 import { openRazorpayModal } from '../utils/razorpay';
 import {
@@ -292,6 +292,62 @@ export function Pricing({ user }: { user: User | null }) {
     return (
       <div className="min-h-[50vh] flex items-center justify-center">
         <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+      </div>
+    );
+  }
+
+  const canViewPricing = isShopVerifiedForPricing(shop, user?.email);
+
+  if (!canViewPricing) {
+    return (
+      <div className="max-w-xl mx-auto py-12 px-4 animate-fade-in">
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-8 sm:p-10 text-center space-y-6">
+          <div className="w-14 h-14 rounded-2xl bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">
+              Partner Verification
+            </p>
+            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
+              {shop
+                ? 'Plans Unlock After Shop Verification'
+                : 'Register Your Shop First'}
+            </h1>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              {shop
+                ? `Your shop "${shop.name}" is active and ready to use right now. Partner plans will appear in your dashboard once our admin team completes your shop verification.`
+                : 'Create your print shop account to start using the dashboard, printers, and counter QR right away. Partner plans become available once your shop is verified.'}
+            </p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+            {shop ? (
+              <Link
+                to="/dashboard"
+                className="w-full sm:w-auto px-6 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs shadow-xs transition inline-flex items-center justify-center gap-2"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Go to Shop Dashboard</span>
+              </Link>
+            ) : (
+              <Link
+                to="/shop-setup"
+                className="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition inline-flex items-center justify-center gap-2"
+              >
+                <span>Register Your Print Shop</span>
+                <ArrowRight className="w-4 h-4" />
+              </Link>
+            )}
+            <Link
+              to="/"
+              className="w-full sm:w-auto px-5 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs transition inline-flex items-center justify-center"
+            >
+              Back to Home
+            </Link>
+          </div>
+        </div>
       </div>
     );
   }

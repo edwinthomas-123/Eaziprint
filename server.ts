@@ -1906,7 +1906,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       business_plus: null    // UNLIMITED + VIP Special Support
     };
 
-    const orderLimit = PLAN_LIMITS[plan];
+    const isPendingVerification = shop?.status === 'pending';
+    const orderLimit = isPendingVerification ? null : PLAN_LIMITS[plan];
     const isLimitReached = orderLimit !== null ? ordersUsed >= orderLimit : false;
     const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
 
@@ -5672,18 +5673,51 @@ async function startServer() {
                        process.argv[1]?.includes('server.cjs');
   const PORT = resolveServerPort(isProduction);
 
+  let viteInstance: any = null;
+
   // Vite middleware for development (dynamic specifier keeps vite out of serverless NFT traces)
   if (!isProduction) {
-    const vitePkg = 'vite';
-    const { createServer: createViteServer } = await import(vitePkg);
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-      },
-      appType: 'spa',
+    let viteMiddleware: express.RequestHandler | null = null;
+    let viteInitError: Error | null = null;
+    const disableHmr = process.env.DISABLE_HMR === 'true';
+
+    const viteReadyPromise = (async () => {
+      const vitePkg = 'vite';
+      const { createServer: createViteServer } = await import(vitePkg);
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: disableHmr ? false : { server: httpServer },
+          watch: disableHmr ? null : undefined,
+        },
+        appType: 'spa',
+      });
+      viteInstance = vite;
+      viteMiddleware = vite.middlewares;
+      return vite;
+    })().catch((err) => {
+      viteInitError = err instanceof Error ? err : new Error(String(err));
+      console.error('Failed to initialize Vite dev middleware:', viteInitError);
+      return null;
     });
-    app.use(vite.middlewares);
+
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
+      if (viteInitError) {
+        return res.status(500).send(`Dev server failed to initialize Vite: ${viteInitError.message}`);
+      }
+      viteReadyPromise
+        .then(() => {
+          if (viteMiddleware) {
+            viteMiddleware(req, res, next);
+          } else {
+            res.status(500).send('Dev server Vite middleware unavailable');
+          }
+        })
+        .catch(next);
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -5696,6 +5730,18 @@ async function startServer() {
     console.error(`Server failed to listen on port ${PORT}:`, err.message);
     process.exit(1);
   });
+
+  const shutdown = () => {
+    if (viteInstance && typeof viteInstance.close === 'function') {
+      viteInstance.close().catch(() => {});
+    }
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);

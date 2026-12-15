@@ -320,12 +320,34 @@ export function MasterAdmin({ user }: { user: User | null }) {
         status: 'approved',
         approvedAt: Date.now(),
         approvedBy: user?.email || 'master_admin',
-        isOpen: true
+        isOpen: true,
+        adminVerificationRequest: null,
+        adminRequestDismissedId: '',
       });
-      toast.success(`Partner shop "${shop.name}" approved and live.`, { id: toastId });
+      toast.success(`Partner shop "${shop.name}" verified & live! Pricing/plans are now unlocked for this shop.`, { id: toastId });
       loadDashboard();
     } catch (err: any) {
       toast.error(err.message || 'Failed to approve shop', { id: toastId });
+    }
+  };
+
+  const handleClearAdminRequest = async (shop: Shop) => {
+    const toastId = toast.loading(`Clearing verification request for "${shop.name}"...`);
+    try {
+      await adminService.updateShopByAdmin(shop.id, {
+        adminVerificationRequest: null,
+        adminRequestDismissedId: '',
+      });
+      setShops((prev) =>
+        prev.map((s) =>
+          s.id === shop.id
+            ? { ...s, adminVerificationRequest: null, adminRequestDismissedId: '' }
+            : s
+        )
+      );
+      toast.success('Verification request cleared.', { id: toastId });
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to clear request', { id: toastId });
     }
   };
 
@@ -1060,9 +1082,18 @@ export function MasterAdmin({ user }: { user: User | null }) {
                           <span className="truncate">
                             <strong>Requested:</strong> {pShop.adminVerificationRequest.title}
                           </span>
-                          <span className="text-[10px] font-bold shrink-0 text-amber-700">
-                            {pShop.adminRequestDismissedId === pShop.adminVerificationRequest.id ? 'Seen' : 'Pending Popup'}
-                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-[10px] font-bold text-amber-700">
+                              {pShop.adminRequestDismissedId === pShop.adminVerificationRequest.id ? 'Seen' : 'Pending Popup'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleClearAdminRequest(pShop)}
+                              className="text-[10px] font-bold text-rose-600 hover:text-rose-800 underline cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          </div>
                         </div>
                       )}
 
@@ -1168,9 +1199,17 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             {shop.adminVerificationRequest && (
                               <span
                                 title={`Details requested: ${shop.adminVerificationRequest.title}`}
-                                className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200"
+                                className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200"
                               >
-                                Info Requested
+                                <span>Info Requested</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleClearAdminRequest(shop)}
+                                  title="Clear verification request"
+                                  className="text-rose-600 hover:text-rose-900 font-black ml-0.5 cursor-pointer"
+                                >
+                                  ×
+                                </button>
                               </span>
                             )}
                           </div>

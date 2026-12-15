@@ -6,7 +6,7 @@
 
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
-import { PrintOrder, PrintSettings, StagedPrintGroup } from '../types';
+import { PrintOrder, PrintSettings, StagedPrintGroup, PrinterColorMode, getPrinterColorMode } from '../types';
 import {
   LOCAL_AGENT_URL,
   AGENT_VERSION,
@@ -294,19 +294,9 @@ function normalizePrintSettings(raw?: Partial<PrintSettings> | null): PrintSetti
     s.orientation === 'Landscape' ? 'Landscape' : 'Portrait';
   const sides: 'Single' | 'Double' =
     s.sides === 'Double' ? 'Double' : 'Single';
-  const paperType: 'Plain' | 'Glossy' =
-    s.paperType === 'Glossy' ? 'Glossy' : 'Plain';
-  const validSizes: PrintSettings['paperSize'][] = [
-    'A4',
-    'A3',
-    'Legal',
-    '6x4 Photo',
-    '7x5 Photo',
-    '8x6 Photo',
-  ];
-  const paperSize: PrintSettings['paperSize'] = validSizes.includes(s.paperSize as any)
-    ? (s.paperSize as PrintSettings['paperSize'])
-    : 'A4';
+  // App standard: strictly A4 Plain paper (Color or Black & White only)
+  const paperType: 'Plain' = 'Plain';
+  const paperSize: 'A4' = 'A4';
   const copies = Math.max(1, Math.min(50, Math.round(Number(s.copies || 1))));
   const scaleOption: PrintSettings['scaleOption'] =
     s.scaleOption === 'custom'
@@ -654,11 +644,11 @@ export async function renderPrintableFilesToPages(
 }
 
 /**
- * Picks the best ready physical printer for a specific print group's needs
- * (Color Printing vs Black & White Printing vs Photo Printing).
+ * Picks the best ready physical printer for a specific print group's color mode
+ * (Color vs Black & White on standard A4 plain paper).
  */
 export function pickBestPrinterForSettings(
-  shopPrinters: Array<{ name?: string; mappedServices?: string[] }> | undefined,
+  shopPrinters: Array<{ name?: string; mappedServices?: string[]; colorMode?: PrinterColorMode }> | undefined,
   relayPrinters: Array<{ name?: string; isReady?: boolean; isDefault?: boolean }> | undefined,
   settings: { color?: string; paperType?: string; paperSize?: string },
   explicitPreferred?: string
@@ -681,40 +671,39 @@ export function pickBestPrinterForSettings(
   }
 
   const isColor = settings.color === 'Color';
-  const isPhoto =
-    settings.paperType === 'Glossy' ||
-    String(settings.paperSize || '').toLowerCase().includes('photo');
-  const requiredService = isColor ? 'Color Printing' : 'Black & White Printing';
 
   if (Array.isArray(shopPrinters) && shopPrinters.length > 0) {
-    // 1. Exact photo + color match if photo paper requested
-    if (isPhoto) {
-      const photoMatch = shopPrinters.find(
-        (p) =>
-          p?.name &&
-          p.mappedServices?.includes('Photo Printing') &&
-          (!isColor || p.mappedServices?.includes('Color Printing')) &&
-          (readyRelay.length === 0 || Boolean(findRelayMatch(p.name)))
-      );
-      if (photoMatch?.name) return photoMatch.name;
+    // Match printers that support the requested color mode (preferring ready relay printers)
+    const capableMatches = shopPrinters.filter((p) => {
+      if (!p?.name) return false;
+      const mode = getPrinterColorMode(p);
+      const matchesMode = isColor
+        ? mode === 'color' || mode === 'both'
+        : mode === 'bw' || mode === 'both';
+      return matchesMode && (readyRelay.length === 0 || Boolean(findRelayMatch(p.name)));
+    });
+
+    if (capableMatches.length > 0) {
+      // Strongly prefer a dedicated Color printer for Color jobs, and a dedicated B&W printer for B&W jobs
+      const dedicated = capableMatches.find((p) => {
+        const mode = getPrinterColorMode(p);
+        return isColor ? mode === 'color' : mode === 'bw';
+      });
+      return String((dedicated || capableMatches[0]).name || '');
     }
 
-    // 2. Strict service match (Color -> Color Printing, B&W -> Black & White Printing)
-    // Prefer a printer specifically dedicated to that service if multiple printers exist
-    const strictMatches = shopPrinters.filter(
-      (p) =>
-        p?.name &&
-        p.mappedServices?.includes(requiredService) &&
-        (readyRelay.length === 0 || Boolean(findRelayMatch(p.name)))
-    );
-    if (strictMatches.length > 0) {
-      const dedicated = strictMatches.find((p) => {
-        const svcs = p.mappedServices || [];
-        return isColor
-          ? !svcs.includes('Black & White Printing') || strictMatches.length === 1
-          : !svcs.includes('Color Printing') || strictMatches.length === 1;
+    // Fallback: match by mode even if relay readiness didn't report that printer name
+    const modeOnlyMatches = shopPrinters.filter((p) => {
+      if (!p?.name) return false;
+      const mode = getPrinterColorMode(p);
+      return isColor ? mode === 'color' || mode === 'both' : mode === 'bw' || mode === 'both';
+    });
+    if (modeOnlyMatches.length > 0) {
+      const dedicated = modeOnlyMatches.find((p) => {
+        const mode = getPrinterColorMode(p);
+        return isColor ? mode === 'color' : mode === 'bw';
       });
-      return String((dedicated || strictMatches[0]).name || '');
+      return String((dedicated || modeOnlyMatches[0]).name || '');
     }
   }
 
@@ -734,7 +723,7 @@ async function resolveShopPrinterAndStatus(
   version?: string;
   existingQueue: any[];
   relayPrinters: any[];
-  shopPrinters: Array<{ name?: string; mappedServices?: string[] }>;
+  shopPrinters: Array<{ name?: string; mappedServices?: string[]; colorMode?: PrinterColorMode }>;
 }> {
   if (!shopId) {
     return {

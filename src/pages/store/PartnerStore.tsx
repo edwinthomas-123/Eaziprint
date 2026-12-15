@@ -365,10 +365,10 @@ export function PartnerStore({ user }: { user: User | null }) {
               </Link>
             ) : (
               <Link
-                to="/pricing"
+                to="/shop-setup"
                 className="w-full sm:w-auto px-6 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs transition flex items-center justify-center gap-2"
               >
-                <span>Become an EaziPrints Partner</span>
+                <span>Register Your Print Shop</span>
               </Link>
             )}
           </div>

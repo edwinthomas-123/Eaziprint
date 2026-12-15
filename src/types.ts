@@ -59,6 +59,61 @@ export function parseCoordsFromMapLink(link: string): { lat: number; lng: number
   return { lat, lng };
 }
 
+export type PrinterColorMode = 'bw' | 'color' | 'both';
+
+export function getPrinterColorMode(printer?: {
+  colorMode?: PrinterColorMode;
+  mappedServices?: string[];
+}): PrinterColorMode {
+  if (
+    printer?.colorMode === 'bw' ||
+    printer?.colorMode === 'color' ||
+    printer?.colorMode === 'both'
+  ) {
+    return printer.colorMode;
+  }
+  const svcs = printer?.mappedServices || [];
+  const hasBw = svcs.includes('Black & White Printing');
+  const hasColor = svcs.includes('Color Printing');
+  if (hasBw && !hasColor) return 'bw';
+  if (hasColor && !hasBw) return 'color';
+  return 'both';
+}
+
+export function mappedServicesForColorMode(mode: PrinterColorMode): string[] {
+  if (mode === 'bw') return ['Black & White Printing'];
+  if (mode === 'color') return ['Color Printing'];
+  return ['Black & White Printing', 'Color Printing'];
+}
+
+export function getShopColorCapabilities(shop?: Shop | null): {
+  supportsBw: boolean;
+  supportsColor: boolean;
+} {
+  if (!shop) return { supportsBw: true, supportsColor: true };
+  if (Array.isArray(shop.printers) && shop.printers.length > 0) {
+    const supportsBw = shop.printers.some((p) => {
+      const m = getPrinterColorMode(p);
+      return m === 'bw' || m === 'both';
+    });
+    const supportsColor = shop.printers.some((p) => {
+      const m = getPrinterColorMode(p);
+      return m === 'color' || m === 'both';
+    });
+    if (supportsBw || supportsColor) {
+      return { supportsBw, supportsColor };
+    }
+  }
+  if (Array.isArray(shop.services) && shop.services.length > 0) {
+    const supportsBw = shop.services.includes('Black & White Printing');
+    const supportsColor = shop.services.includes('Color Printing');
+    if (supportsBw || supportsColor) {
+      return { supportsBw, supportsColor };
+    }
+  }
+  return { supportsBw: true, supportsColor: true };
+}
+
 export type Shop = {
   id: string;
   name: string;
@@ -81,7 +136,7 @@ export type Shop = {
   testDemoUntil?: number;
   services?: string[];
   paperSizes?: string[];
-  printers?: { id: string, name: string, mappedServices: string[], testPrinted: boolean }[];
+  printers?: { id: string, name: string, mappedServices: string[], colorMode?: PrinterColorMode, testPrinted: boolean }[];
   openingHours?: { open: string, close: string };
   workingDays?: string[];
   mapLink?: string;
@@ -394,4 +449,19 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
     ]
   }
 };
+
+/**
+ * Subscription/plan pricing is hidden from new and unverified users until the
+ * admin explicitly approves/verifies their shop in Master Admin.
+ */
+export function isShopVerifiedForPricing(
+  shop?: Shop | null,
+  userEmail?: string | null
+): boolean {
+  if (userEmail && userEmail.toLowerCase().trim() === 'edwinmoothedan2006@gmail.com') {
+    return true;
+  }
+  return Boolean(shop && shop.status === 'approved');
+}
+
 

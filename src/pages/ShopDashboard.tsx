@@ -13,6 +13,10 @@ import {
   KERALA_DISTRICTS,
   isValidGoogleMapsLink,
   parseCoordsFromMapLink,
+  PrinterColorMode,
+  getPrinterColorMode,
+  mappedServicesForColorMode,
+  isShopVerifiedForPricing,
 } from '../types';
 import { 
   Loader2, QrCode, Printer, Check, Settings, FileText, Store, Clock, Eye, 
@@ -228,8 +232,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const [editLogo, setEditLogo] = useState<string | null>(null);
   const [editCover, setEditCover] = useState<string | null>(null);
   const [editServices, setEditServices] = useState<string[]>([]);
-  const [editPaperSizes, setEditPaperSizes] = useState<string[]>([]);
-  const [editPrinters, setEditPrinters] = useState<{ id: string, name: string, mappedServices: string[], testPrinted: boolean }[]>(() => {
+  const [editPrinters, setEditPrinters] = useState<{ id: string, name: string, mappedServices: string[], colorMode?: PrinterColorMode, testPrinted: boolean }[]>(() => {
     try {
       const saved = localStorage.getItem('eaziprints_saved_printers');
       if (saved) {
@@ -237,12 +240,16 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         if (Array.isArray(parsed)) {
           return parsed
             .filter((p: any) => !isFakeMockPrinter(p.name || p))
-            .map((p: any) => ({
-              id: p.id || `prn_${(p.name || p).replace(/[^a-zA-Z0-9]/g, '_')}`,
-              name: p.name || p,
-              mappedServices: p.mappedServices || ['Black & White Printing', 'Color Printing'],
-              testPrinted: Boolean(p.testPrinted)
-            }));
+            .map((p: any) => {
+              const mode = getPrinterColorMode(p);
+              return {
+                id: p.id || `prn_${(p.name || p).replace(/[^a-zA-Z0-9]/g, '_')}`,
+                name: p.name || p,
+                colorMode: mode,
+                mappedServices: mappedServicesForColorMode(mode),
+                testPrinted: Boolean(p.testPrinted)
+              };
+            });
         }
       }
       return [];
@@ -649,8 +656,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             isOpen: true,
             ownerId: user.uid,
             rating: 5.0,
-            services: ['Black & White Printing', 'Color Printing', 'Photo Printing', 'Spiral Binding'],
-            paperSizes: ['A4', 'A3', 'Legal', 'Photo Paper'],
+            services: ['Black & White Printing', 'Color Printing'],
+            paperSizes: ['A4'],
             printers: [],
             pricing: DEFAULT_PRICING,
             subscription: {
@@ -824,14 +831,29 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             .map((p: any) => ({
               id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
               name: p.name,
-              mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+              colorMode: 'both' as PrinterColorMode,
+              mappedServices: ['Black & White Printing', 'Color Printing'],
               testPrinted: true,
             }));
           if (cleaned.length > 0) {
             setEditPrinters((prev) => {
               const prevNames = prev.map((x) => x.name).join('|');
               const nextNames = cleaned.map((x: any) => x.name).join('|');
-              return prevNames === nextNames ? prev : cleaned;
+              if (prevNames === nextNames) return prev;
+              const prevMap = new Map<string, (typeof prev)[number]>(
+                prev.map((x) => [x.name.toLowerCase(), x])
+              );
+              return cleaned.map((c: any) => {
+                const existing = prevMap.get(c.name.toLowerCase());
+                if (!existing) return c;
+                const mode = getPrinterColorMode(existing);
+                return {
+                  ...c,
+                  id: existing.id || c.id,
+                  colorMode: mode,
+                  mappedServices: mappedServicesForColorMode(mode),
+                };
+              });
             });
           }
         }
@@ -861,14 +883,29 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
               .map((p: any) => ({
                 id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
                 name: p.name,
-                mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+                colorMode: 'both' as PrinterColorMode,
+                mappedServices: ['Black & White Printing', 'Color Printing'],
                 testPrinted: true,
               }));
             if (cleaned.length > 0) {
               setEditPrinters((prev) => {
                 const prevNames = prev.map((x) => x.name).join('|');
                 const nextNames = cleaned.map((x: any) => x.name).join('|');
-                return prevNames === nextNames ? prev : cleaned;
+                if (prevNames === nextNames) return prev;
+                const prevMap = new Map<string, (typeof prev)[number]>(
+                  prev.map((x) => [x.name.toLowerCase(), x])
+                );
+                return cleaned.map((c: any) => {
+                  const existing = prevMap.get(c.name.toLowerCase());
+                  if (!existing) return c;
+                  const mode = getPrinterColorMode(existing);
+                  return {
+                    ...c,
+                    id: existing.id || c.id,
+                    colorMode: mode,
+                    mappedServices: mappedServicesForColorMode(mode),
+                  };
+                });
               });
             }
             return;
@@ -939,26 +976,49 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     }
   }, [shop]);
 
-  // Auto-open Admin Verification Request popup when admin sends a new request
+  // Auto-open Admin Verification Request popup ONLY when admin explicitly sent a valid request and shop is not yet approved
   useEffect(() => {
     const req = shop?.adminVerificationRequest;
-    if (!shop?.id || !req?.id) {
+    const isValidExplicitRequest = Boolean(
+      shop?.id &&
+      shop.status !== 'approved' &&
+      req &&
+      typeof req === 'object' &&
+      typeof req.id === 'string' &&
+      req.id.startsWith('req_') &&
+      typeof req.message === 'string' &&
+      req.message.trim().length > 0 &&
+      Number(req.requestedAt || 0) > 0
+    );
+
+    if (!isValidExplicitRequest || !req) {
       setShowAdminRequestModal(false);
       return;
     }
+
     let localDismissed = '';
     try {
-      localDismissed = localStorage.getItem(`eaziprints_dismissed_admin_req_${shop.id}`) || '';
+      localDismissed = localStorage.getItem(`eaziprints_dismissed_admin_req_${shop!.id}`) || '';
     } catch (_) {}
 
     if (
-      shop.adminRequestDismissedId !== req.id &&
+      shop!.adminRequestDismissedId !== req.id &&
       dismissedAdminReqId !== req.id &&
       localDismissed !== req.id
     ) {
       setShowAdminRequestModal(true);
+    } else {
+      setShowAdminRequestModal(false);
     }
-  }, [shop?.id, shop?.adminVerificationRequest?.id, shop?.adminRequestDismissedId, dismissedAdminReqId]);
+  }, [shop?.id, shop?.status, shop?.adminVerificationRequest?.id, shop?.adminVerificationRequest?.message, shop?.adminRequestDismissedId, dismissedAdminReqId]);
+
+  // Never allow unverified shops to remain on the subscription Plans tab
+  const isVerifiedForPricing = isShopVerifiedForPricing(shop, user?.email);
+  useEffect(() => {
+    if (!isVerifiedForPricing && activeTab === 'plans') {
+      setActiveTab('overview');
+    }
+  }, [isVerifiedForPricing, activeTab]);
 
   const handleDismissAdminRequest = async (targetTab?: 'settings' | 'payments') => {
     const reqId = shop?.adminVerificationRequest?.id;
@@ -988,7 +1048,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const newPrinters = realImported.map((p) => ({
       id: `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
       name: p.name,
-      mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+      colorMode: 'both' as PrinterColorMode,
+      mappedServices: ['Black & White Printing', 'Color Printing'],
       testPrinted: true
     }));
     setEditPrinters(prev => {
@@ -1139,7 +1200,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const newPrn = {
       id: `prn_${Date.now()}_${Math.random().toString(36).substring(7)}`,
       name: trimmed,
-      mappedServices: ['Black & White Printing', 'Color Printing', 'Photo Printing'],
+      colorMode: 'both' as PrinterColorMode,
+      mappedServices: ['Black & White Printing', 'Color Printing'],
       testPrinted: false
     };
     const updated = [...editPrinters, newPrn];
@@ -1357,7 +1419,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         logo: editLogo,
         coverImage: editCover,
         services: editServices,
-        paperSizes: editPaperSizes,
+        paperSizes: ['A4'],
         printers: editPrinters,
         openingHours: editOpeningHours,
         workingDays: editWorkingDays,
@@ -1366,10 +1428,20 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         upiId: shop?.upiId || '',
         upiName: shop?.upiName || '',
         upiEnabled: Boolean(shop?.upiEnabled),
+        ...(shop?.adminVerificationRequest?.id
+          ? { adminRequestDismissedId: shop.adminVerificationRequest.id }
+          : {}),
         updatedAt: Date.now()
       };
       
       await setDoc(doc(db, 'shops', shop.id), shopData, { merge: true });
+      if (shop?.adminVerificationRequest?.id) {
+        setDismissedAdminReqId(shop.adminVerificationRequest.id);
+        setShowAdminRequestModal(false);
+        try {
+          localStorage.setItem(`eaziprints_dismissed_admin_req_${shop.id}`, shop.adminVerificationRequest.id);
+        } catch (_) {}
+      }
       toast.success("Shop profile updated successfully!", { id: toastId });
     } catch (err: any) {
       toast.error(`Error: ${err.message || err}`, { id: toastId });
@@ -1416,9 +1488,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     o => (o.createdAt || 0) >= billingCycleStart && isSuccessfulPrintOrder(o)
   );
   const ordersUsed = currentMonthBillableOrders.length;
-  const orderLimit = currentPlanConfig.orderLimit;
+  const orderLimit = isVerifiedForPricing ? currentPlanConfig.orderLimit : null;
   const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
-  const isMonthlyLimitReached = orderLimit !== null && ordersUsed >= orderLimit;
+  const isMonthlyLimitReached = isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit;
   const usagePercent = orderLimit !== null ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100)) : 100;
 
   // Retain only the latest 5 paid orders per shop in active queue (older orders have their files auto-cleaned)
@@ -1532,8 +1604,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             <p className="text-slate-500 mt-0.5">Name, address & hours</p>
           </div>
           <div>
-            <p className="font-bold text-slate-800">2. Rates & UPI</p>
-            <p className="text-slate-500 mt-0.5">Pricing & weekly payout</p>
+            <p className="font-bold text-slate-800">2. Rates &amp; UPI</p>
+            <p className="text-slate-500 mt-0.5">Print rates &amp; weekly payout</p>
           </div>
           <div>
             <p className="font-bold text-slate-800">3. Go Live</p>
@@ -1656,19 +1728,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         }
       />
 
-      {/* PENDING APPROVAL HOLDING BANNER */}
+      {/* PENDING VERIFICATION INFO BANNER (shop stays active and usable while admin verifies) */}
       {shop && shop.status === 'pending' && user?.email?.toLowerCase() !== 'edwinmoothedan2006@gmail.com' && (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="bg-indigo-50/70 border border-indigo-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
-              <Clock className="w-5 h-5" />
+            <div className="w-10 h-10 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                Shop Registration Under Review
+                Shop Active — Verification in Progress
               </h2>
               <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                <strong>{shop.name}</strong> is awaiting approval. You can complete your shop address, Google Maps link, and printer setup while we verify your store.
+                <strong>{shop.name}</strong> is ready to use. Connect your printer, print your counter QR, and start accepting orders right away while our team verifies your shop profile.
               </p>
             </div>
           </div>
@@ -1677,7 +1749,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             onClick={() => setActiveTab('settings')}
             className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition shrink-0 cursor-pointer"
           >
-            Edit Shop Details
+            Edit Shop Profile
           </button>
         </div>
       )}
@@ -1767,33 +1839,43 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           </div>
         </div>
 
-        <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Plan Usage</span>
-            <button
-              onClick={() => setActiveTab('plans')}
-              className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer"
-            >
-              {currentPlanConfig.name}
-            </button>
-          </div>
-          <div className="mt-1">
-            <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1 tabular-nums">
-              <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
-              <span className="text-[11px] text-slate-400 font-normal">
-                {orderLimit === null ? 'High Volume' : `${ordersRemaining} left`}
-              </span>
+        {isVerifiedForPricing ? (
+          <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-500">Plan Usage</span>
+              <button
+                onClick={() => setActiveTab('plans')}
+                className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer"
+              >
+                {currentPlanConfig.name}
+              </button>
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all ${
-                  isMonthlyLimitReached ? 'bg-rose-600' : usagePercent > 80 ? 'bg-amber-500' : 'bg-slate-900'
-                }`}
-                style={{ width: `${Math.min(100, Math.max(4, usagePercent))}%` }}
-              />
+            <div className="mt-1">
+              <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1 tabular-nums">
+                <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
+                <span className="text-[11px] text-slate-400 font-normal">
+                  {orderLimit === null ? 'High Volume' : `${ordersRemaining} left`}
+                </span>
+              </div>
+              <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    isMonthlyLimitReached ? 'bg-rose-600' : usagePercent > 80 ? 'bg-amber-500' : 'bg-slate-900'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(4, usagePercent))}%` }}
+                />
+              </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
+            <span className="text-xs font-medium text-slate-500">Account Status</span>
+            <div className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="text-lg font-bold text-emerald-700">Active</span>
+              <span className="text-[11px] text-slate-500 font-medium">Verification Pending</span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* SINGLE-ROW NAVIGATION TABS */}
@@ -1854,7 +1936,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           }`}
         >
           <Settings className="w-3.5 h-3.5" />
-          <span>Pricing</span>
+          <span>Print Rates</span>
         </button>
 
         <button
@@ -1869,17 +1951,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           <span>Profile</span>
         </button>
 
-        <button
-          onClick={() => setActiveTab('plans')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-            activeTab === 'plans'
-              ? 'bg-slate-900 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-          }`}
-        >
-          <Crown className="w-3.5 h-3.5 text-amber-500" />
-          <span>Plans</span>
-        </button>
+        {isVerifiedForPricing && (
+          <button
+            onClick={() => setActiveTab('plans')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              activeTab === 'plans'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5 text-amber-500" />
+            <span>Plans</span>
+          </button>
+        )}
       </div>
 
       {/* TAB 1: ORDERS & QUEUE */}
@@ -2169,8 +2253,6 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                                       >
                                         {isColorFile ? 'Color' : 'B&W'}
                                       </span>
-                                      <span>{fSettings.paperSize || 'A4'}</span>
-                                      <span>•</span>
                                       <span>{fSettings.orientation || 'Portrait'}</span>
                                       <span>•</span>
                                       <span>{fSettings.sides === 'Double' ? 'Double-Sided' : 'Single-Sided'}</span>
@@ -2308,8 +2390,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             mappedPrinters={editPrinters}
             onRelayOnlineChange={setIsBridgeOnline}
             onPrintersUpdated={(printers) => {
-              setEditPrinters(printers);
-              setDoc(doc(db, 'shops', shop.id), { printers, updatedAt: Date.now() }, { merge: true })
+              const normalized = printers.map((p) => {
+                const mode = getPrinterColorMode(p);
+                return {
+                  id: p.id,
+                  name: p.name,
+                  colorMode: mode,
+                  mappedServices: mappedServicesForColorMode(mode),
+                  testPrinted: Boolean(p.testPrinted),
+                };
+              });
+              setEditPrinters(normalized);
+              try {
+                localStorage.setItem('eaziprints_saved_printers', JSON.stringify(normalized));
+              } catch (_) {}
+              setDoc(doc(db, 'shops', shop.id), { printers: normalized, paperSizes: ['A4'], updatedAt: Date.now() }, { merge: true })
                 .catch((e) => console.error("Error updating printers:", e));
             }}
           />
@@ -2426,15 +2521,29 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             </button>
           </div>
 
-          {shop.adminVerificationRequest && (
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
-              <MessageSquareWarning className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-              <div className="space-y-1 text-xs">
-                <p className="font-bold text-amber-950">
-                  Verification Note from Admin: {shop.adminVerificationRequest.title}
-                </p>
-                <p className="text-amber-900 leading-relaxed">{shop.adminVerificationRequest.message}</p>
+          {shop.status !== 'approved' &&
+            shop.adminVerificationRequest?.id &&
+            shop.adminVerificationRequest.id.startsWith('req_') &&
+            shop.adminVerificationRequest.message?.trim() &&
+            shop.adminRequestDismissedId !== shop.adminVerificationRequest.id && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <MessageSquareWarning className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-1 text-xs">
+                  <p className="font-bold text-amber-950">
+                    Verification Note from Admin: {shop.adminVerificationRequest.title}
+                  </p>
+                  <p className="text-amber-900 leading-relaxed">{shop.adminVerificationRequest.message}</p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => handleDismissAdminRequest()}
+                className="text-[11px] font-bold text-amber-800 hover:text-amber-950 shrink-0 cursor-pointer"
+                title="Dismiss note"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           )}
 
@@ -2678,8 +2787,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </form>
       )}
 
-      {/* TAB 6: PARTNER MEMBERSHIP PLANS */}
-      {activeTab === 'plans' && shop && (
+      {/* TAB 6: PARTNER MEMBERSHIP PLANS (Only shown once admin verifies shop) */}
+      {activeTab === 'plans' && shop && isVerifiedForPricing && (
         <div className="animate-fade-in">
           <PartnerPlansDashboardView 
             shop={shop} 

@@ -6,7 +6,7 @@ import {
   HelpCircle, Eye, RefreshCw
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
-import { PrintSettings, Shop } from '../types';
+import { PrintSettings, Shop, getShopColorCapabilities } from '../types';
 import toast from 'react-hot-toast';
 
 interface CollageImage {
@@ -40,11 +40,21 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
   const [borderStyle, setBorderStyle] = useState<'neat' | 'polaroid' | 'none'>('neat');
   const [orientation, setOrientation] = useState<'Portrait' | 'Landscape'>('Portrait');
   
-  // Standard Print Settings
-  const [colorMode, setColorMode] = useState<'Color' | 'Black & White'>('Color');
-  const [paperSize, setPaperSize] = useState<'A4' | 'A3' | '6x4 Photo'>('A4');
-  const [paperType, setPaperType] = useState<'Plain' | 'Glossy'>('Glossy');
+  const colorCapabilities = useMemo(() => getShopColorCapabilities(shop), [shop]);
+
+  // Standard Print Settings (always A4 Plain paper; Color/B&W based on shop capability)
+  const [colorMode, setColorMode] = useState<'Color' | 'Black & White'>(() =>
+    getShopColorCapabilities(shop).supportsColor ? 'Color' : 'Black & White'
+  );
   const [copies, setCopies] = useState<number>(1);
+
+  useEffect(() => {
+    if (colorMode === 'Color' && !colorCapabilities.supportsColor && colorCapabilities.supportsBw) {
+      setColorMode('Black & White');
+    } else if (colorMode === 'Black & White' && !colorCapabilities.supportsBw && colorCapabilities.supportsColor) {
+      setColorMode('Color');
+    }
+  }, [colorMode, colorCapabilities.supportsBw, colorCapabilities.supportsColor]);
   
   // Sheet Preview navigation
   const [currentSheetIndex, setCurrentSheetIndex] = useState<number>(0);
@@ -192,44 +202,34 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     return images.slice(start, start + effectivePerPage);
   }, [images, currentSheetIndex, effectivePerPage]);
 
-  // Calculate pricing for collage order
+  // Calculate pricing for collage order (standard A4 plain B&W / Color rates)
   const calculatedPrice = useMemo(() => {
     if (!shop || totalSheets === 0) return 0;
     const pricing = shop.pricing || {
       bwBase: 2,
       colorBase: 10,
-      photo6x4: 15,
-      photo8x6: 25,
-      glossyAddon: 5
     };
 
-    let baseRate = colorMode === 'Color' ? (pricing.colorBase || 10) : (pricing.bwBase || 2);
-    if (paperSize === '6x4 Photo') {
-      baseRate = pricing.photo6x4 || 15;
-    } else if (paperSize === 'A3') {
-      baseRate = baseRate * 2;
+    const totalPages = totalSheets * copies;
+    let baseRate: number;
+    if (colorMode === 'Color') {
+      const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
+      const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
+      const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+      baseRate = totalPages === 1 ? p1 : totalPages <= 15 ? p2 : p16;
+    } else {
+      const p1 = pricing.bwPage1 ?? pricing.bwBase ?? 5;
+      const p2 = pricing.bwPage2To15 ?? pricing.bwBase ?? 3;
+      const p16 = pricing.bwPage16Plus ?? pricing.bwBase ?? 2;
+      baseRate = totalPages === 1 ? p1 : totalPages <= 15 ? p2 : p16;
     }
 
-    if (paperType === 'Glossy' && paperSize !== '6x4 Photo') {
-      baseRate += (pricing.glossyAddon || 5);
-    }
+    return baseRate * totalPages;
+  }, [shop, totalSheets, copies, colorMode]);
 
-    return baseRate * totalSheets * copies;
-  }, [shop, totalSheets, copies, colorMode, paperSize, paperType]);
-
-  const getPageDimensionsMm = (
-    size: 'A4' | 'A3' | '6x4 Photo',
-    ori: 'Portrait' | 'Landscape'
-  ) => {
-    let pageW = ori === 'Portrait' ? 210 : 297;
-    let pageH = ori === 'Portrait' ? 297 : 210;
-    if (size === 'A3') {
-      pageW = ori === 'Portrait' ? 297 : 420;
-      pageH = ori === 'Portrait' ? 420 : 297;
-    } else if (size === '6x4 Photo') {
-      pageW = ori === 'Portrait' ? 101.6 : 152.4;
-      pageH = ori === 'Portrait' ? 152.4 : 101.6;
-    }
+  const getPageDimensionsMm = (ori: 'Portrait' | 'Landscape') => {
+    const pageW = ori === 'Portrait' ? 210 : 297;
+    const pageH = ori === 'Portrait' ? 297 : 210;
     return { pageW, pageH };
   };
 
@@ -259,7 +259,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
       showSlotGuides: boolean;
     }
   ) => {
-    const { pageW, pageH } = getPageDimensionsMm(paperSize, orientation);
+    const { pageW, pageH } = getPageDimensionsMm(orientation);
     const { scaleFactor, showSlotGuides } = options;
     const canvasW = Math.round(pageW * scaleFactor);
     const canvasH = Math.round(pageH * scaleFactor);
@@ -429,7 +429,6 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     currentSheetImages,
     effectivePerPage,
     gridLayout,
-    paperSize,
     orientation,
     borderStyle,
     fitMode,
@@ -448,7 +447,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     const toastId = toast.loading('Rendering high-resolution collage print sheets...');
 
     try {
-      const { pageW, pageH } = getPageDimensionsMm(paperSize, orientation);
+      const { pageW, pageH } = getPageDimensionsMm(orientation);
 
       const pdf = new jsPDF({
         orientation: orientation === 'Portrait' ? 'p' : 'l',
@@ -491,8 +490,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
       // Complete workflow and pass to Upload
       onComplete(generatedFile, firstPagePreviewUrl, {
         color: colorMode,
-        paperSize: paperSize,
-        paperType: paperType,
+        paperSize: 'A4',
+        paperType: 'Plain',
         orientation: orientation,
         sides: 'Single',
         copies: copies,
@@ -995,67 +994,43 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
               </h3>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {/* Color Mode */}
               <div className="space-y-1">
                 <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
                   Color Mode
                 </span>
-                <div className="flex flex-col gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setColorMode('Color')}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
-                      colorMode === 'Color'
-                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
-                        : 'bg-slate-50 text-slate-700 border-slate-200'
-                    }`}
-                  >
-                    Full Color
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setColorMode('Black & White')}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
-                      colorMode === 'Black & White'
-                        ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
-                        : 'bg-slate-50 text-slate-700 border-slate-200'
-                    }`}
-                  >
-                    Black &amp; White
-                  </button>
-                </div>
-              </div>
-
-              {/* Paper Size */}
-              <div className="space-y-1">
-                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Paper Size
-                </span>
-                <select
-                  value={paperSize}
-                  onChange={(e) => setPaperSize(e.target.value as any)}
-                  className="w-full py-2 px-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-800 bg-white outline-none focus:border-indigo-600"
-                >
-                  <option value="A4">A4 (Standard)</option>
-                  <option value="A3">A3 (Large Poster)</option>
-                  <option value="6x4 Photo">4x6" Photo Postcard</option>
-                </select>
-              </div>
-
-              {/* Paper Type */}
-              <div className="space-y-1">
-                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Paper Finish
-                </span>
-                <select
-                  value={paperType}
-                  onChange={(e) => setPaperType(e.target.value as any)}
-                  className="w-full py-2 px-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-800 bg-white outline-none focus:border-indigo-600"
-                >
-                  <option value="Glossy">Glossy Photo Paper (Premium)</option>
-                  <option value="Plain">Standard Document Paper (75gsm)</option>
-                </select>
+                {colorCapabilities.supportsBw && colorCapabilities.supportsColor ? (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setColorMode('Color')}
+                      className={`py-2 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
+                        colorMode === 'Color'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Full Color
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setColorMode('Black & White')}
+                      className={`py-2 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
+                        colorMode === 'Black & White'
+                          ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Black &amp; White
+                    </button>
+                  </div>
+                ) : (
+                  <div className="py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-between">
+                    <span>{colorCapabilities.supportsColor ? 'Full Color' : 'Black & White'}</span>
+                    <span className="text-[10px] font-semibold text-slate-500">Shop only</span>
+                  </div>
+                )}
               </div>
 
               {/* Copies Stepper */}
@@ -1169,8 +1144,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
                   <span className="font-bold text-slate-900">{totalSheets} sheet{totalSheets > 1 ? 's' : ''} × {copies} copy</span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600">
-                  <span>Paper &amp; Mode:</span>
-                  <span className="font-bold text-slate-900">{paperSize} • {colorMode}</span>
+                  <span>Color Mode:</span>
+                  <span className="font-bold text-slate-900">{colorMode}</span>
                 </div>
                 {calculatedPrice > 0 && (
                   <div className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-900 font-bold">

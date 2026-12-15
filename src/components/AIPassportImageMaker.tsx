@@ -515,10 +515,10 @@ export function AIPassportImageMaker({ onBack, onUseInGrid, shopId }: AIPassport
                   <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-2">
                     {upgradeRequired ? (
                       <button 
-                        onClick={() => navigate('/pricing?plan=business_plus')} 
+                        onClick={() => navigate('/dashboard')} 
                         className="py-2.5 px-5 bg-gradient-to-r from-amber-500 to-yellow-500 text-slate-950 text-xs font-black rounded-xl hover:from-amber-400 hover:to-yellow-400 shadow-md transition flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Crown className="w-4 h-4 fill-current" /> Upgrade to Business Plus (₹1,499/mo)
+                        <Crown className="w-4 h-4 fill-current" /> Manage Partner Account
                       </button>
                     ) : (
                       <button 
