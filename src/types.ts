@@ -1,7 +1,69 @@
+export const KERALA_DISTRICTS = [
+  'Alappuzha',
+  'Ernakulam',
+  'Idukki',
+  'Kannur',
+  'Kasaragod',
+  'Kollam',
+  'Kottayam',
+  'Kozhikode',
+  'Malappuram',
+  'Palakkad',
+  'Pathanamthitta',
+  'Thiruvananthapuram',
+  'Thrissur',
+  'Wayanad',
+] as const;
+
+export type KeralaDistrict = (typeof KERALA_DISTRICTS)[number];
+
+export interface AdminVerificationRequest {
+  id: string;
+  title: string;
+  message: string;
+  category: 'map_link' | 'address' | 'upi' | 'documents' | 'general';
+  requestedAt: number;
+  requestedBy?: string;
+}
+
+export function isValidGoogleMapsLink(link: string): boolean {
+  const trimmed = (link || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    const full = trimmed.toLowerCase();
+    return (
+      host === 'maps.app.goo.gl' ||
+      host === 'goo.gl' ||
+      host === 'g.page' ||
+      host === 'maps.google.com' ||
+      host === 'maps.google.co.in' ||
+      (host.includes('google.') && (full.includes('/maps') || full.includes('maps.google')))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function parseCoordsFromMapLink(link: string): { lat: number; lng: number } | null {
+  const match =
+    link.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) ||
+    link.match(/[?&](?:q|ll)=(-?\d+\.\d+),(-?\d+\.\d+)/) ||
+    link.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+  if (!match) return null;
+  const lat = parseFloat(match[1]);
+  const lng = parseFloat(match[2]);
+  if (isNaN(lat) || isNaN(lng)) return null;
+  return { lat, lng };
+}
+
 export type Shop = {
   id: string;
   name: string;
   address: string;
+  city?: string;
   phone?: string;
   email?: string;
   district?: string;
@@ -30,8 +92,15 @@ export type Shop = {
   razorpayKeySecret?: string;
   razorpayEnabled?: boolean;
   upiId?: string;
+  upiName?: string;
   upiEnabled?: boolean;
   cashOnCounterEnabled?: boolean;
+  termsAccepted?: boolean;
+  termsAcceptedAt?: number;
+  adminVerificationRequest?: AdminVerificationRequest | null;
+  adminRequestDismissedId?: string;
+  createdAt?: number;
+  updatedAt?: number;
   settlementHistory?: ShopSettlementRecord[];
   plan?: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
   businessPlusPrice?: number;
@@ -168,6 +237,7 @@ export interface ShopSettlementRecord {
   platformFee: number;
   orderCount: number;
   upiId: string;
+  upiName?: string;
   reference?: string;
   settledAt: number;
   settledBy?: string;

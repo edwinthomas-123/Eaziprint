@@ -9,6 +9,7 @@ interface CounterQRPosterModalProps {
   onClose: () => void;
   shopId: string;
   shopName: string;
+  shopCity?: string;
   shopAddress?: string;
   connectedPrinterName?: string;
   isPrinterOnline?: boolean;
@@ -162,7 +163,7 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
   onClose,
   shopId,
   shopName,
-  shopAddress,
+  shopCity,
   connectedPrinterName,
   isPrinterOnline,
 }) => {
@@ -278,12 +279,13 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
       });
       currentY += (nameLines.length - 1) * (titleSize + 10);
 
-      if (shopAddress) {
+      const cleanCity = (shopCity || '').trim();
+      if (cleanCity) {
         ctx.fillStyle = '#64748B';
-        ctx.font = '500 22px Inter, system-ui, -apple-system, Segoe UI, sans-serif';
-        const addrLine = wrapTextLines(ctx, shopAddress, cardW - 220, 1)[0] || '';
-        if (addrLine) {
-          ctx.fillText(addrLine, centerX, currentY + 42);
+        ctx.font = '600 24px Inter, system-ui, -apple-system, Segoe UI, sans-serif';
+        const cityLine = wrapTextLines(ctx, cleanCity, cardW - 220, 1)[0] || '';
+        if (cityLine) {
+          ctx.fillText(cityLine, centerX, currentY + 42);
           currentY += 44;
         }
       }
@@ -467,7 +469,7 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
     }, 60);
 
     return () => window.clearTimeout(timer);
-  }, [isOpen, shopId, shopName, shopAddress, shortShopCode]);
+  }, [isOpen, shopId, shopName, shopCity, shortShopCode]);
 
   if (!isOpen) return null;
 

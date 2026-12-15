@@ -48,15 +48,15 @@ export function TermsAndConditions() {
             Shop Owners who register on our platform must provide valid business details and ensure their printing equipment is capable of fulfilling orders as configured. Shop Owners are responsible for setting their own prices, managing their hardware, and processing jobs in a timely manner.
           </p>
 
-          <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">5. Payments, Processing Adjustment &amp; Weekly Partner Settlements</h2>
+          <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">5. Payments, Order Processing &amp; Weekly Partner Settlements</h2>
           <p>
-            All online print transactions are collected and processed securely through EaziPrints's authorized payment gateway (Razorpay, supporting UPI, Cards, and Net Banking). By completing checkout, you authorize EaziPrints to collect the total payable amount displayed for your print order.
+            All online print transactions are collected and processed securely through EaziPrints's authorized payment gateway infrastructure. By confirming checkout, customers authorize EaziPrints to collect the total payable amount displayed for the print order, and shop partners authorize EaziPrints to receive and reconcile customer payments on their behalf in accordance with applicable settlement schedules.
           </p>
           <p>
-            <strong>All-Inclusive Processing Adjustment:</strong> Online print order totals include a <strong>3.50% payment gateway and platform processing adjustment</strong>, always rounded up to the nearest whole rupee (minimum ₹1.00 — for example, ₹0.15 or ₹0.90 is rounded up to ₹1.00, and ₹9.10 or ₹9.90 is rounded up to ₹10.00). This adjustment is evenly incorporated across the documents in your print order so the price displayed on each document represents your final all-inclusive payable amount.
+            To keep online checkout fast, reliable, and free of setup friction for print partners, EaziPrints operates a unified payment gateway for all partner counters. In order to cover third-party payment gateway transaction costs and associated processing expenses, a small handling amount is collected directly from the customer within the checkout total, allowing partner shops to retain their configured per-page printing rates without gateway deductions.
           </p>
           <p>
-            <strong>Weekly Sunday Partner Settlements:</strong> Print shop partners do not need to configure an external payment gateway. Partners provide a valid UPI ID during shop setup, and EaziPrints settles the shop's exact print earnings for all verified paid orders every <strong>Sunday</strong> directly to the partner's registered UPI ID. Partners are responsible for keeping their UPI ID accurate in Dashboard &rarr; Settlements.
+            Print shop partners are not required to maintain an independent payment gateway account. Partners provide a valid UPI ID along with the registered UPI account holder name during onboarding, and EaziPrints settles verified partner print earnings every Sunday to the registered UPI credentials on file. Partners are responsible for keeping their UPI ID and registered account name accurate in Dashboard &rarr; Settlements.
           </p>
 
           <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">6. Refunds, Cancellations &amp; Quality Guarantee</h2>

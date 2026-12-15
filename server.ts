@@ -3105,6 +3105,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           hasRazorpaySecret: hasSecret,
           upiEnabled: Boolean(shop?.upiEnabled),
           upiId: shop?.upiId || '',
+          upiName: shop?.upiName || '',
           cashOnCounterEnabled: shop?.cashOnCounterEnabled !== false
         }
       });
@@ -3125,6 +3126,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         razorpayWebhookSecret,
         upiEnabled,
         upiId,
+        upiName,
         cashOnCounterEnabled
       } = req.body;
 
@@ -3137,6 +3139,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         upiId: (upiId || '').trim(),
         cashOnCounterEnabled: cashOnCounterEnabled !== false
       };
+      if (typeof upiName === 'string') {
+        publicUpdateData.upiName = upiName.trim();
+      }
 
       await updateFirestoreDoc('shops', shopId, publicUpdateData, authToken);
 

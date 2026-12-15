@@ -197,6 +197,7 @@ export const adminService = {
         platformFee: totalPlatformFee,
         orderCount: settleable.length,
         upiId: shop.upiId || 'Not set',
+        ...(shop.upiName ? { upiName: shop.upiName } : {}),
         settledAt,
         settledBy: settledBy || 'master_admin',
         ...(cleanRef ? { reference: cleanRef } : {}),

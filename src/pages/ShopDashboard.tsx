@@ -3,10 +3,21 @@ import { User } from 'firebase/auth';
 import React, { useEffect, useState, useRef } from 'react';
 import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, signInWithGoogle, logOut } from '../firebase';
-import { PrintOrder, PrintSettings, Shop, UserProfile, SubscriptionPlanId, PARTNER_PLANS } from '../types';
+import {
+  PrintOrder,
+  PrintSettings,
+  Shop,
+  UserProfile,
+  SubscriptionPlanId,
+  PARTNER_PLANS,
+  KERALA_DISTRICTS,
+  isValidGoogleMapsLink,
+  parseCoordsFromMapLink,
+} from '../types';
 import { 
   Loader2, QrCode, Printer, Check, Settings, FileText, Store, Clock, Eye, 
-  CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw
+  CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw,
+  MessageSquareWarning, X
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { isShopCurrentlyOpen } from '../utils';
@@ -207,10 +218,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const [editName, setEditName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
+  const [editCity, setEditCity] = useState('');
   const [editDistrict, setEditDistrict] = useState('');
   const [editPinCode, setEditPinCode] = useState('');
   const [editLocation, setEditLocation] = useState<{ lat: number; lng: number } | undefined>(undefined);
   const [editMapLink, setEditMapLink] = useState('');
+  const [showAdminRequestModal, setShowAdminRequestModal] = useState(false);
+  const [dismissedAdminReqId, setDismissedAdminReqId] = useState<string>('');
   const [editLogo, setEditLogo] = useState<string | null>(null);
   const [editCover, setEditCover] = useState<string | null>(null);
   const [editServices, setEditServices] = useState<string[]>([]);
@@ -892,6 +906,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       setEditName(shop.name || '');
       setEditPhone(shop.phone || '');
       setEditAddress(shop.address || '');
+      setEditCity(shop.city || '');
       setEditDistrict(shop.district || '');
       setEditPinCode(shop.pinCode || '');
       const isLegacyDemoLoc = Boolean(
@@ -923,6 +938,48 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       setEditWorkingDays(shop.workingDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
     }
   }, [shop]);
+
+  // Auto-open Admin Verification Request popup when admin sends a new request
+  useEffect(() => {
+    const req = shop?.adminVerificationRequest;
+    if (!shop?.id || !req?.id) {
+      setShowAdminRequestModal(false);
+      return;
+    }
+    let localDismissed = '';
+    try {
+      localDismissed = localStorage.getItem(`eaziprints_dismissed_admin_req_${shop.id}`) || '';
+    } catch (_) {}
+
+    if (
+      shop.adminRequestDismissedId !== req.id &&
+      dismissedAdminReqId !== req.id &&
+      localDismissed !== req.id
+    ) {
+      setShowAdminRequestModal(true);
+    }
+  }, [shop?.id, shop?.adminVerificationRequest?.id, shop?.adminRequestDismissedId, dismissedAdminReqId]);
+
+  const handleDismissAdminRequest = async (targetTab?: 'settings' | 'payments') => {
+    const reqId = shop?.adminVerificationRequest?.id;
+    setShowAdminRequestModal(false);
+    if (targetTab) {
+      setActiveTab(targetTab);
+    }
+    if (!shop?.id || !reqId) return;
+
+    setDismissedAdminReqId(reqId);
+    try {
+      localStorage.setItem(`eaziprints_dismissed_admin_req_${shop.id}`, reqId);
+    } catch (_) {}
+    try {
+      await setDoc(
+        doc(db, 'shops', shop.id),
+        { adminRequestDismissedId: reqId, updatedAt: Date.now() },
+        { merge: true }
+      );
+    } catch (_) {}
+  };
 
   const handlePrintersImportedDashboard = (imported: Array<{ name: string; isDefault?: boolean }>, showToast = true) => {
     const realImported = imported.filter(p => !isFakeMockPrinter(p.name));
@@ -1265,18 +1322,37 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const saveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shop) return;
+
+    const cleanCity = editCity.trim();
+    const cleanDistrict = editDistrict.trim();
+    const cleanMapLink = editMapLink.trim();
+
+    if (!cleanCity) {
+      toast.error('Please enter your City / Town name.');
+      return;
+    }
+    if (!cleanDistrict) {
+      toast.error('Please select your District from the list.');
+      return;
+    }
+    if (!cleanMapLink || !isValidGoogleMapsLink(cleanMapLink)) {
+      toast.error('Please enter a valid Google Maps link for your shop (required for verification).');
+      return;
+    }
+
     setSavingSettings(true);
     const toastId = toast.loading("Saving changes...");
     
     try {
-      const cleanMapLink = editMapLink.trim();
+      const parsedCoords = parseCoordsFromMapLink(cleanMapLink);
       const shopData: Record<string, any> = {
         name: editName.trim(),
         phone: editPhone.trim(),
         address: editAddress.trim(),
-        district: editDistrict.trim(),
+        city: cleanCity,
+        district: cleanDistrict,
         pinCode: editPinCode.trim(),
-        location: cleanMapLink && editLocation ? editLocation : null,
+        location: parsedCoords || editLocation || null,
         mapLink: cleanMapLink,
         logo: editLogo,
         coverImage: editCover,
@@ -1288,6 +1364,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         razorpayKeyId: shop?.razorpayKeyId || '',
         razorpayEnabled: shop?.razorpayEnabled !== false,
         upiId: shop?.upiId || '',
+        upiName: shop?.upiName || '',
         upiEnabled: Boolean(shop?.upiEnabled),
         updatedAt: Date.now()
       };
@@ -1486,10 +1563,87 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         onClose={() => setShowQRModal(false)}
         shopId={shop.id}
         shopName={shop.name}
-        shopAddress={shop.address}
+        shopCity={shop.city || shop.district || ''}
         connectedPrinterName={editPrinters[0]?.name}
         isPrinterOnline={isBridgeOnline}
       />
+
+      {/* Admin Verification Details Request Auto-Popup Modal */}
+      {showAdminRequestModal && shop.adminVerificationRequest && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          onClick={() => handleDismissAdminRequest()}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-md w-full shadow-2xl border border-amber-200 overflow-hidden animate-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 bg-amber-50 border-b border-amber-200 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <MessageSquareWarning className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                    Message from EaziPrints Verification Team
+                  </p>
+                  <h3 className="text-sm font-black text-slate-900 mt-0.5">
+                    {shop.adminVerificationRequest.title || 'Details Required for Verification'}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDismissAdminRequest()}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-amber-100/70 transition cursor-pointer"
+                aria-label="Close message"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
+                {shop.adminVerificationRequest.message}
+              </div>
+
+              {shop.adminVerificationRequest.requestedAt && (
+                <p className="text-[11px] text-slate-400">
+                  Sent on{' '}
+                  {new Date(shop.adminVerificationRequest.requestedAt).toLocaleString('en-IN', {
+                    day: 'numeric',
+                    month: 'short',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </p>
+              )}
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleDismissAdminRequest()}
+                  className="flex-1 py-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleDismissAdminRequest(
+                      shop.adminVerificationRequest?.category === 'upi' ? 'payments' : 'settings'
+                    )
+                  }
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition cursor-pointer shadow-xs"
+                >
+                  Update Details Now
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* In-Dashboard Customer File Preview Modal */}
       <FilePreviewModal
@@ -2272,6 +2426,18 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             </button>
           </div>
 
+          {shop.adminVerificationRequest && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+              <MessageSquareWarning className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="font-bold text-amber-950">
+                  Verification Note from Admin: {shop.adminVerificationRequest.title}
+                </p>
+                <p className="text-amber-900 leading-relaxed">{shop.adminVerificationRequest.message}</p>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-4">
               <div>
@@ -2309,16 +2475,41 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="text-xs font-semibold text-slate-700 block mb-1">District / City</label>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">
+                    City / Town <span className="text-rose-500">*</span>
+                  </label>
                   <input
                     type="text"
-                    placeholder="e.g. Ernakulam"
+                    required
+                    placeholder="e.g. Aluva"
+                    value={editCity}
+                    onChange={(e) => setEditCity(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-1">Shown on your Counter QR</p>
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">
+                    District <span className="text-rose-500">*</span>
+                  </label>
+                  <select
+                    required
                     value={editDistrict}
                     onChange={(e) => setEditDistrict(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-2 text-xs font-medium text-slate-800 transition"
-                  />
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-2 text-xs font-medium text-slate-800 transition cursor-pointer"
+                  >
+                    <option value="">Select District</option>
+                    {KERALA_DISTRICTS.map((dist) => (
+                      <option key={dist} value={dist}>
+                        {dist}
+                      </option>
+                    ))}
+                    {editDistrict && !KERALA_DISTRICTS.includes(editDistrict as any) && (
+                      <option value={editDistrict}>{editDistrict}</option>
+                    )}
+                  </select>
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">PIN Code</label>
@@ -2329,15 +2520,17 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                     placeholder="e.g. 683544"
                     value={editPinCode}
                     onChange={(e) => setEditPinCode(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3 py-2 text-xs font-medium text-slate-800 transition"
+                    className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
                   />
                 </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-slate-700">Google Maps Link</label>
-                  {editMapLink && (
+                  <label className="text-xs font-semibold text-slate-700">
+                    Google Maps Link <span className="text-rose-500">*</span>
+                  </label>
+                  {editMapLink && isValidGoogleMapsLink(editMapLink) && (
                     <a
                       href={editMapLink}
                       target="_blank"
@@ -2351,27 +2544,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 </div>
                 <input
                   type="url"
+                  required
                   placeholder="Paste your Google Maps share link (https://maps.app.goo.gl/...)"
                   value={editMapLink}
                   onChange={(e) => {
                     const link = e.target.value;
                     setEditMapLink(link);
-                    const match =
-                      link.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) ||
-                      link.match(/[?&](?:q|ll)=(-?\d+\.\d+),(-?\d+\.\d+)/) ||
-                      link.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
-                    if (match) {
-                      const lat = parseFloat(match[1]);
-                      const lng = parseFloat(match[2]);
-                      if (!isNaN(lat) && !isNaN(lng)) {
-                        setEditLocation({ lat, lng });
-                      }
+                    const coords = parseCoordsFromMapLink(link);
+                    if (coords) {
+                      setEditLocation(coords);
                     }
                   }}
                   className="w-full bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-600 focus:outline-none rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 transition"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
-                  Open Google Maps → tap your shop → Share → Copy link and paste it here.
+                  Required for verification. Open Google Maps → tap your shop → Share → Copy link and paste it here.
                 </p>
               </div>
 

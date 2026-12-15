@@ -26,11 +26,13 @@ interface ShopSettlementsPanelProps {
 
 export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPanelProps) {
   const [upiId, setUpiId] = useState(shop?.upiId || '');
+  const [upiName, setUpiName] = useState(shop?.upiName || '');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setUpiId(shop?.upiId || '');
-  }, [shop?.upiId]);
+    setUpiName(shop?.upiName || '');
+  }, [shop?.upiId, shop?.upiName]);
 
   const summary = useMemo(() => {
     let pendingAmount = 0;
@@ -69,27 +71,33 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
   const handleSaveUpi = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = upiId.trim();
+    const cleanedName = upiName.trim();
     if (!cleaned || !cleaned.includes('@')) {
       toast.error('Please enter a valid UPI ID (e.g. yourshop@okaxis or 9876543210@ybl).');
       return;
     }
+    if (!cleanedName || cleanedName.length < 2) {
+      toast.error('Please enter the UPI registered account holder name.');
+      return;
+    }
 
     setSaving(true);
-    const toastId = toast.loading('Saving payout UPI ID...');
+    const toastId = toast.loading('Saving payout UPI details...');
     try {
       await setDoc(
         doc(db, 'shops', shopId),
         {
           upiId: cleaned,
+          upiName: cleanedName,
           upiEnabled: true,
           razorpayEnabled: true,
           updatedAt: Date.now(),
         },
         { merge: true }
       );
-      toast.success('Payout UPI ID saved! Settlements will be sent here every Sunday.', { id: toastId });
+      toast.success('Payout UPI ID & Name saved! Settlements will be sent here every Sunday.', { id: toastId });
     } catch (err: any) {
-      toast.error(err?.message || 'Could not save UPI ID.', { id: toastId });
+      toast.error(err?.message || 'Could not save UPI details.', { id: toastId });
     } finally {
       setSaving(false);
     }
@@ -160,40 +168,65 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
               <Smartphone className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Settlement UPI ID</h3>
+              <h3 className="text-sm font-bold text-slate-900">Settlement UPI Details</h3>
               <p className="text-xs text-slate-500">
-                Enter your GPay, PhonePe, Paytm, or Bank UPI ID for weekly payouts.
+                Enter your GPay, PhonePe, Paytm, or Bank UPI ID and registered account holder name for weekly payouts.
               </p>
             </div>
           </div>
 
           <span
             className={`text-xs font-semibold px-2.5 py-1 rounded-lg ${
-              shop?.upiId
+              shop?.upiId && shop?.upiName
                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                 : 'bg-amber-50 text-amber-800 border border-amber-200'
             }`}
           >
-            {shop?.upiId ? 'UPI Ready' : 'UPI Required for Payouts'}
+            {shop?.upiId && shop?.upiName
+              ? 'UPI Ready'
+              : shop?.upiId
+              ? 'Add UPI Name'
+              : 'UPI Required for Payouts'}
           </span>
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="text"
-            value={upiId}
-            onChange={(e) => setUpiId(e.target.value)}
-            placeholder="e.g. yourshop@okaxis or 9876543210@ybl"
-            required
-            className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-indigo-500 outline-none transition"
-          />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+              Payout UPI ID <span className="text-rose-500">*</span>
+            </label>
+            <input
+              type="text"
+              value={upiId}
+              onChange={(e) => setUpiId(e.target.value)}
+              placeholder="e.g. yourshop@okaxis or 9876543210@ybl"
+              required
+              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-indigo-500 outline-none transition"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+              UPI Registered Name (Account Holder) <span className="text-rose-500">*</span>
+            </label>
+            <input
+              type="text"
+              value={upiName}
+              onChange={(e) => setUpiName(e.target.value)}
+              placeholder="Name shown on your UPI app / bank account"
+              required
+              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-indigo-500 outline-none transition"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
           <button
             type="submit"
             disabled={saving}
             className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 whitespace-nowrap"
           >
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-            <span>Save UPI ID</span>
+            <span>Save UPI Details</span>
           </button>
         </div>
       </form>
@@ -274,6 +307,7 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span className="font-bold text-slate-900">
                       Settled to {rec.upiId || shop?.upiId || 'Registered UPI'}
+                      {(rec.upiName || shop?.upiName) ? ` (${rec.upiName || shop?.upiName})` : ''}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 pl-6">

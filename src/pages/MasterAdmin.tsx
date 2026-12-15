@@ -5,13 +5,14 @@ import {
   Settings, RefreshCw, Search, CheckCircle2, XCircle, AlertTriangle, 
   ExternalLink, Eye, Edit, Trash2, Plus, ArrowRight, Printer, 
   CreditCard, Sparkles, Megaphone, Lock, ChevronRight, Check, Ban, ShoppingCart, MapPin, Clock,
-  Mail, Send, Key, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2
+  Mail, Send, Key, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
 import { adminService, GlobalPlatformStats, PlatformAnnouncement } from '../services/adminService';
 import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord } from '../types';
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
+import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
 import {
   TEST_DEMO_DURATION_MS,
   getTestDemoRemainingMs,
@@ -47,10 +48,14 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [orderSearch, setOrderSearch] = useState('');
   const [orderStatusFilter, setOrderStatusFilter] = useState('all');
 
-  // Edit Shop Modal
+  // Edit Shop Plan Modal
   const [editingShop, setEditingShop] = useState<Shop | null>(null);
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlanId>('free');
   const [customPlusPrice, setCustomPlusPrice] = useState<number>(1499);
+
+  // Full View/Edit Shop Details Modal & Request Details Modal
+  const [inspectingShop, setInspectingShop] = useState<Shop | null>(null);
+  const [requestingDetailsShop, setRequestingDetailsShop] = useState<Shop | null>(null);
 
   // Delete Shop Modal (Password/PIN-Confirmed)
   const [deletingShop, setDeletingShop] = useState<Shop | null>(null);
@@ -672,6 +677,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
         return (
           (row.shop.name || '').toLowerCase().includes(q) ||
           (row.shop.upiId || '').toLowerCase().includes(q) ||
+          (row.shop.upiName || '').toLowerCase().includes(q) ||
           (row.shop.id || '').toLowerCase().includes(q)
         );
       }
@@ -704,9 +710,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
     if (shopSearch.trim()) {
       const q = shopSearch.toLowerCase().trim();
       return (
-        s.name.toLowerCase().includes(q) ||
-        s.address.toLowerCase().includes(q) ||
-        s.id.toLowerCase().includes(q)
+        (s.name || '').toLowerCase().includes(q) ||
+        (s.address || '').toLowerCase().includes(q) ||
+        (s.city || '').toLowerCase().includes(q) ||
+        (s.district || '').toLowerCase().includes(q) ||
+        (s.phone || '').toLowerCase().includes(q) ||
+        (s.id || '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -974,76 +983,124 @@ export function MasterAdmin({ user }: { user: User | null }) {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {pendingShops.map((pShop) => (
-                  <div key={pShop.id} className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3 shadow-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h4 className="font-black text-slate-900 text-sm">{pShop.name}</h4>
-                        <p className="text-xs text-slate-500">{pShop.address || 'Address not specified'}</p>
-                        <div className="flex items-center gap-2 mt-1">
-                          <span className="text-[10px] font-bold bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
-                            {pShop.district || 'Kerala'}
-                          </span>
-                          {pShop.pinCode && (
-                            <span className="text-[10px] font-mono font-bold text-slate-500">
-                              PIN: {pShop.pinCode}
+                {pendingShops.map((pShop) => {
+                  const pMapHref =
+                    (pShop.mapLink || '').trim() ||
+                    (pShop.location
+                      ? `https://www.google.com/maps?q=${pShop.location.lat},${pShop.location.lng}`
+                      : '');
+                  return (
+                    <div key={pShop.id} className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3 shadow-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h4 className="font-black text-slate-900 text-sm truncate">{pShop.name}</h4>
+                          <p className="text-xs text-slate-500">{pShop.address || 'Address not specified'}</p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                            {pShop.city && (
+                              <span className="text-[10px] font-bold bg-slate-100 text-slate-700 px-2 py-0.5 rounded">
+                                {pShop.city}
+                              </span>
+                            )}
+                            <span className="text-[10px] font-bold bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
+                              {pShop.district || 'Kerala'}
                             </span>
+                            {pShop.pinCode && (
+                              <span className="text-[10px] font-mono font-bold text-slate-500">
+                                PIN: {pShop.pinCode}
+                              </span>
+                            )}
+                            {pShop.phone && (
+                              <span className="text-[10px] font-semibold text-slate-500">
+                                • {pShop.phone}
+                              </span>
+                            )}
+                          </div>
+                          {pShop.upiId && (
+                            <p className="text-[10px] text-slate-500 mt-1">
+                              UPI: <span className="font-mono font-bold text-slate-700">{pShop.upiId}</span>
+                              {pShop.upiName ? ` (${pShop.upiName})` : ''}
+                            </p>
                           )}
                         </div>
-                      </div>
-                      <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
-                        Pending
-                      </span>
-                    </div>
-
-                    {/* GPS Location badge with Maps link */}
-                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-1.5 text-slate-700">
-                        <MapPin className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                        <span className="font-mono text-[11px]">
-                          {pShop.location ? `${pShop.location.lat.toFixed(4)}°N, ${pShop.location.lng.toFixed(4)}°E` : 'No GPS set'}
+                        <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 shrink-0">
+                          Pending
                         </span>
                       </div>
-                      {pShop.location && (
-                        <a
-                          href={`https://www.google.com/maps?q=${pShop.location.lat},${pShop.location.lng}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
-                        >
-                          <span>View Map</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                    </div>
 
-                    {/* Approval Action Buttons */}
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        onClick={() => handleApproveShop(pShop)}
-                        className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Approve Partner Shop</span>
-                      </button>
-                      <button
-                        onClick={() => handleRejectShop(pShop)}
-                        className="py-2 px-3 rounded-xl border border-slate-200 hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-bold text-xs transition cursor-pointer"
-                      >
-                        Reject
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openDeleteShopModal(pShop)}
-                        title="Permanently delete this shop"
-                        className="py-2 px-3 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 font-bold text-xs transition cursor-pointer flex items-center gap-1"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
-                      </button>
+                      {/* Google Maps verification row + Request Details shortcut */}
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5 text-slate-700 min-w-0">
+                          <MapPin className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          {pMapHref ? (
+                            <a
+                              href={pMapHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1 truncate"
+                            >
+                              <span>Open Google Maps Link</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ) : (
+                            <span className="text-[11px] font-bold text-rose-600">No Google Maps link submitted</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setRequestingDetailsShop(pShop)}
+                          className="text-[11px] font-bold text-amber-800 bg-amber-100 hover:bg-amber-200 border border-amber-300 px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer transition shrink-0"
+                        >
+                          <MessageSquareWarning className="w-3 h-3" />
+                          <span>Request Details</span>
+                        </button>
+                      </div>
+
+                      {pShop.adminVerificationRequest && (
+                        <div className="text-[11px] bg-amber-50/80 border border-amber-200 rounded-xl px-2.5 py-1.5 text-amber-900 flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            <strong>Requested:</strong> {pShop.adminVerificationRequest.title}
+                          </span>
+                          <span className="text-[10px] font-bold shrink-0 text-amber-700">
+                            {pShop.adminRequestDismissedId === pShop.adminVerificationRequest.id ? 'Seen' : 'Pending Popup'}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Approval Action Buttons */}
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          onClick={() => handleApproveShop(pShop)}
+                          className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Approve</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInspectingShop(pShop)}
+                          className="py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold text-xs transition cursor-pointer flex items-center gap-1"
+                        >
+                          <Edit className="w-3.5 h-3.5" />
+                          <span>View / Edit</span>
+                        </button>
+                        <button
+                          onClick={() => handleRejectShop(pShop)}
+                          className="py-2 px-3 rounded-xl border border-slate-200 hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-bold text-xs transition cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openDeleteShopModal(pShop)}
+                          title="Permanently delete this shop"
+                          className="py-2 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 font-bold text-xs transition cursor-pointer flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1086,7 +1143,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
                     <th className="py-2.5 px-3">Approval Status</th>
                     <th className="py-2.5 px-3">Plan</th>
                     <th className="py-2.5 px-3">Store Status</th>
-                    <th className="py-2.5 px-3">GPS Location</th>
+                    <th className="py-2.5 px-3">Google Maps</th>
                     <th className="py-2.5 px-3">Hardware</th>
                     <th className="py-2.5 px-3 text-right">Master Controls</th>
                   </tr>
@@ -1097,15 +1154,34 @@ export function MasterAdmin({ user }: { user: User | null }) {
                     const isOpen = shop.isOpen !== false;
                     const isApproved = shop.status === 'approved' || (!shop.status && shop.id);
                     const isPending = shop.status === 'pending';
-                    const isRejected = shop.status === 'rejected';
+                    const shopMapHref =
+                      (shop.mapLink || '').trim() ||
+                      (shop.location
+                        ? `https://www.google.com/maps?q=${shop.location.lat},${shop.location.lng}`
+                        : '');
 
                     return (
                       <tr key={shop.id} className="hover:bg-slate-50/50">
                         <td className="py-3 px-3">
-                          <p className="font-bold text-slate-900 text-sm">{shop.name || 'Unnamed Shop'}</p>
+                          <div className="flex items-center gap-2">
+                            <p className="font-bold text-slate-900 text-sm">{shop.name || 'Unnamed Shop'}</p>
+                            {shop.adminVerificationRequest && (
+                              <span
+                                title={`Details requested: ${shop.adminVerificationRequest.title}`}
+                                className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200"
+                              >
+                                Info Requested
+                              </span>
+                            )}
+                          </div>
                           <p className="text-slate-500 text-[11px] truncate max-w-xs">{shop.address || 'No address set'}</p>
-                          <div className="flex items-center gap-1.5 mt-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                             <span className="font-mono text-[10px] text-slate-400">ID: {shop.id.slice(0, 10)}</span>
+                            {shop.city && (
+                              <span className="text-[10px] font-semibold text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded">
+                                {shop.city}
+                              </span>
+                            )}
                             {shop.district && (
                               <span className="text-[10px] font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.2 rounded">
                                 {shop.district}
@@ -1153,24 +1229,25 @@ export function MasterAdmin({ user }: { user: User | null }) {
                           </button>
                         </td>
                         <td className="py-3 px-3">
-                          {shop.location ? (
+                          {shopMapHref ? (
                             <a
-                              href={`https://www.google.com/maps?q=${shop.location.lat},${shop.location.lng}`}
+                              href={shopMapHref}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
+                              className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
                             >
                               <MapPin className="w-3 h-3" />
-                              <span>{shop.location.lat.toFixed(3)}°N</span>
+                              <span>Open Map</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
                             </a>
                           ) : (
-                            <span className="text-[10px] text-slate-400">Not pinned</span>
+                            <span className="text-[10px] font-semibold text-rose-500">Missing Link</span>
                           )}
                         </td>
                         <td className="py-3 px-3 text-slate-600">
                           {shop.printers?.length ? `${shop.printers.length} printer(s)` : 'None mapped'}
                         </td>
-                        <td className="py-3 px-3 text-right space-x-2 whitespace-nowrap">
+                        <td className="py-3 px-3 text-right space-x-1.5 whitespace-nowrap">
                           {isPending && (
                             <button
                               onClick={() => handleApproveShop(shop)}
@@ -1179,6 +1256,24 @@ export function MasterAdmin({ user }: { user: User | null }) {
                               Approve
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setInspectingShop(shop)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[10px] font-bold cursor-pointer transition shadow-xs"
+                            title="View and edit all shop details"
+                          >
+                            <Edit className="w-3 h-3" />
+                            <span>View / Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRequestingDetailsShop(shop)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded-lg text-[10px] font-bold cursor-pointer transition"
+                            title="Request corrected details or Google Maps link (pops up on shop dashboard)"
+                          >
+                            <MessageSquareWarning className="w-3 h-3" />
+                            <span>Request Info</span>
+                          </button>
                           {(() => {
                             const remainingMs = getTestDemoRemainingMs(shop, demoNow);
                             const demoActive = remainingMs > 0;
@@ -1222,16 +1317,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             }}
                             className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer transition shadow-xs"
                           >
-                            Change Plan
+                            Plan
                           </button>
                           <button
                             type="button"
                             onClick={() => openDeleteShopModal(shop)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 rounded-lg text-[10px] font-bold cursor-pointer transition"
+                            className="inline-flex items-center gap-1 px-2 py-1 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 rounded-lg text-[10px] font-bold cursor-pointer transition"
                             title="Delete shop permanently (requires admin password)"
                           >
                             <Trash2 className="w-3 h-3" />
-                            <span>Delete</span>
                           </button>
                           <Link
                             to={`/shop/${shop.id}`}
@@ -1383,20 +1477,27 @@ export function MasterAdmin({ user }: { user: User | null }) {
                           </td>
                           <td className="py-3.5 px-3">
                             {upi ? (
-                              <div className="inline-flex items-center gap-1.5 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg">
-                                <span className="font-mono font-bold text-slate-800 text-[11px]">{upi}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopyUpi(upi)}
-                                  className="text-slate-400 hover:text-indigo-600 cursor-pointer"
-                                  title="Copy UPI ID"
-                                >
-                                  {copiedUpiId === upi ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                  ) : (
-                                    <Copy className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
+                              <div className="space-y-0.5">
+                                <div className="inline-flex items-center gap-1.5 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg">
+                                  <span className="font-mono font-bold text-slate-800 text-[11px]">{upi}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyUpi(upi)}
+                                    className="text-slate-400 hover:text-indigo-600 cursor-pointer"
+                                    title="Copy UPI ID"
+                                  >
+                                    {copiedUpiId === upi ? (
+                                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </div>
+                                {row.shop.upiName && (
+                                  <p className="text-[11px] font-semibold text-slate-600 pl-0.5">
+                                    {row.shop.upiName}
+                                  </p>
+                                )}
                               </div>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full">
@@ -1506,7 +1607,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
                           <div className="font-mono text-[10px] text-slate-400">{batch.id}</div>
                         </td>
                         <td className="py-3 px-3 font-bold text-slate-900">{batch.shopName}</td>
-                        <td className="py-3 px-3 font-mono text-[11px] text-slate-700">{batch.upiId}</td>
+                        <td className="py-3 px-3">
+                          <div className="font-mono text-[11px] text-slate-700">{batch.upiId}</div>
+                          {batch.upiName && (
+                            <div className="text-[10px] font-semibold text-slate-500">{batch.upiName}</div>
+                          )}
+                        </td>
                         <td className="py-3 px-3 text-center font-bold text-slate-700">{batch.orderCount}</td>
                         <td className="py-3 px-3 text-right tabular-nums text-slate-600">
                           ₹{Number(batch.customerCollected || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -2279,6 +2385,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
                     )}
                   </div>
                 </div>
+                {settlingTarget.shop.upiName && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-medium">UPI Registered Name</span>
+                    <span className="font-bold text-slate-900">{settlingTarget.shop.upiName}</span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500 font-medium">Total Customer Collected</span>
                   <span className="font-bold text-slate-800 tabular-nums">
@@ -2423,6 +2535,31 @@ export function MasterAdmin({ user }: { user: User | null }) {
           </div>
         </div>
       )}
+      {/* FULL SHOP DETAILS VIEW & EDIT MODAL */}
+      <AdminShopDetailsModal
+        shop={inspectingShop}
+        onClose={() => setInspectingShop(null)}
+        onSaved={(updatedShop) => {
+          setShops((prev) => prev.map((s) => (s.id === updatedShop.id ? updatedShop : s)));
+        }}
+        onOpenRequestDetails={(shop) => setRequestingDetailsShop(shop)}
+      />
+
+      {/* ADMIN REQUEST DETAILS / MAP LINK ISSUE MODAL */}
+      <AdminRequestDetailsModal
+        shop={requestingDetailsShop}
+        adminEmail={user?.email}
+        onClose={() => setRequestingDetailsShop(null)}
+        onUpdated={(shopId, request) => {
+          setShops((prev) =>
+            prev.map((s) =>
+              s.id === shopId
+                ? { ...s, adminVerificationRequest: request, adminRequestDismissedId: '' }
+                : s
+            )
+          );
+        }}
+      />
     </div>
   );
 }

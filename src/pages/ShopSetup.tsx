@@ -4,7 +4,12 @@ import toast from 'react-hot-toast';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType, signInWithGoogle } from '../firebase';
-import { Shop } from '../types';
+import {
+  Shop,
+  KERALA_DISTRICTS,
+  isValidGoogleMapsLink,
+  parseCoordsFromMapLink,
+} from '../types';
 import {
   Store,
   Save,
@@ -17,6 +22,10 @@ import {
   CreditCard,
   ShieldCheck,
   X,
+  MapPin,
+  ExternalLink,
+  FileText,
+  Check,
 } from 'lucide-react';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { isFakeMockPrinter } from '../components/WindowsPrinterManager';
@@ -35,18 +44,6 @@ const DEFAULT_PRICING = {
   colorPage16Plus: 8,
 };
 
-function parseCoordsFromMapLink(link: string): { lat: number; lng: number } | null {
-  const match =
-    link.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) ||
-    link.match(/[?&](?:q|ll)=(-?\d+\.\d+),(-?\d+\.\d+)/) ||
-    link.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
-  if (!match) return null;
-  const lat = parseFloat(match[1]);
-  const lng = parseFloat(match[2]);
-  if (isNaN(lat) || isNaN(lng)) return null;
-  return { lat, lng };
-}
-
 export function ShopSetup({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
@@ -57,6 +54,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
+  const [city, setCity] = useState('');
   const [district, setDistrict] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [mapLink, setMapLink] = useState('');
@@ -84,6 +82,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [pricing, setPricing] = useState(DEFAULT_PRICING);
   const [pricingInputs, setPricingInputs] = useState<Record<string, string>>({});
   const [upiId, setUpiId] = useState<string>('');
+  const [upiName, setUpiName] = useState<string>('');
+  const [termsAccepted, setTermsAccepted] = useState<boolean>(false);
+  const [showTermsModal, setShowTermsModal] = useState<boolean>(false);
   const [showBridgeModal, setShowBridgeModal] = useState<boolean>(false);
 
   const logoInputRef = useRef<HTMLInputElement>(null);
@@ -133,6 +134,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           setName(data.name || '');
           setPhone(data.phone || '');
           setAddress(data.address || '');
+          setCity(data.city || '');
           setDistrict(data.district || '');
           setPinCode(data.pinCode || '');
           setServices(data.services || ['Black & White Printing', 'Color Printing']);
@@ -146,6 +148,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
             (data.mapLink || '').trim() === 'https://www.google.com/maps?q=9.9312,76.2673';
           setMapLink(isLegacyDemoLink ? '' : data.mapLink || '');
           if (data.upiId) setUpiId(data.upiId);
+          if (data.upiName) setUpiName(data.upiName);
+          if (data.termsAccepted) setTermsAccepted(true);
           if (data.pricing) {
             setPricing({
               ...DEFAULT_PRICING,
@@ -315,10 +319,12 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     const cleanName = name.trim();
     const cleanPhone = phone.trim();
     const cleanAddress = address.trim();
+    const cleanCity = city.trim();
     const cleanDistrict = district.trim();
     const cleanPinCode = pinCode.trim();
     const cleanMapLink = mapLink.trim();
     const cleanUpi = upiId.trim();
+    const cleanUpiName = upiName.trim();
 
     if (!cleanName) {
       toast.error('Please enter your print shop name.');
@@ -332,12 +338,32 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       toast.error('Please enter your full shop address.');
       return;
     }
-    if (!cleanDistrict || !cleanPinCode) {
-      toast.error('Please enter your District / City and PIN Code.');
+    if (!cleanCity) {
+      toast.error('Please enter your City / Town name.');
+      return;
+    }
+    if (!cleanDistrict) {
+      toast.error('Please select your District from the list.');
+      return;
+    }
+    if (!cleanPinCode) {
+      toast.error('Please enter your 6-digit PIN Code.');
+      return;
+    }
+    if (!cleanMapLink || !isValidGoogleMapsLink(cleanMapLink)) {
+      toast.error('Please paste a valid Google Maps link for your shop (required for verification).');
       return;
     }
     if (!cleanUpi || !cleanUpi.includes('@')) {
       toast.error('Please enter your valid UPI ID (e.g. yourshop@okaxis) for weekly Sunday settlements.');
+      return;
+    }
+    if (!cleanUpiName || cleanUpiName.length < 2) {
+      toast.error('Please enter the UPI registered account holder name.');
+      return;
+    }
+    if (!termsAccepted) {
+      toast.error('Please review and tick the Terms & Conditions consent box to complete registration.');
       return;
     }
 
@@ -351,6 +377,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       phone: cleanPhone,
       email: user.email || '',
       address: cleanAddress,
+      city: cleanCity,
       district: cleanDistrict,
       pinCode: cleanPinCode,
       mapLink: cleanMapLink,
@@ -364,7 +391,10 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       workingDays,
       razorpayEnabled: true,
       upiId: cleanUpi,
+      upiName: cleanUpiName,
       upiEnabled: true,
+      termsAccepted: true,
+      termsAcceptedAt: Date.now(),
       pricing,
       ownerId: user.uid,
       updatedAt: Date.now(),
@@ -514,19 +544,37 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      District / City <span className="text-rose-500">*</span>
+                      City / Town <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="text"
                       required
-                      placeholder="Enter district or city"
-                      value={district}
-                      onChange={(e) => setDistrict(e.target.value)}
+                      placeholder="e.g. Aluva, Kakkanad"
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
                       className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
                     />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      District <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      required
+                      value={district}
+                      onChange={(e) => setDistrict(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs cursor-pointer"
+                    >
+                      <option value="">Select District</option>
+                      {KERALA_DISTRICTS.map((dist) => (
+                        <option key={dist} value={dist}>
+                          {dist}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
@@ -537,7 +585,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                       required
                       inputMode="numeric"
                       maxLength={10}
-                      placeholder="Enter 6-digit PIN"
+                      placeholder="6-digit PIN"
                       value={pinCode}
                       onChange={(e) => setPinCode(e.target.value)}
                       className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
@@ -593,16 +641,34 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Google Maps Link <span className="font-normal text-slate-400">(Optional)</span>
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Google Maps Shop Link <span className="text-rose-500">*</span>
+                    </label>
+                    {mapLink.trim() && isValidGoogleMapsLink(mapLink) && (
+                      <a
+                        href={mapLink.trim()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
+                      >
+                        <MapPin className="w-3 h-3" />
+                        <span>Verify Link</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
                   <input
                     type="url"
-                    placeholder="Paste your shop's Google Maps share link (optional)"
+                    required
+                    placeholder="https://maps.app.goo.gl/... or https://www.google.com/maps/..."
                     value={mapLink}
                     onChange={(e) => setMapLink(e.target.value)}
                     className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-xs font-semibold text-slate-800 transition shadow-2xs"
                   />
+                  <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
+                    <strong>Required for shop verification.</strong> Open Google Maps, select your print shop location, tap <strong>Share → Copy link</strong>, and paste it above.
+                  </p>
                 </div>
               </div>
 
@@ -968,20 +1034,35 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                     No Razorpay setup or API keys required. Customers pay online and your earnings are settled directly to your UPI ID every Sunday.
                   </p>
                 </div>
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-bold text-indigo-950">
-                    Your Shop Payout UPI ID <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={upiId}
-                    onChange={(e) => setUpiId(e.target.value)}
-                    placeholder="e.g. yourshop@okaxis or 9876543210@ybl"
-                    className="w-full bg-white border border-indigo-200/80 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs transition"
-                  />
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-bold text-indigo-950">
+                      Your Shop Payout UPI ID <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={upiId}
+                      onChange={(e) => setUpiId(e.target.value)}
+                      placeholder="e.g. yourshop@okaxis or 9876543210@ybl"
+                      className="w-full bg-white border border-indigo-200/80 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs transition"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-bold text-indigo-950">
+                      UPI Registered Name (Account Holder Name) <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={upiName}
+                      onChange={(e) => setUpiName(e.target.value)}
+                      placeholder="Name displayed on GPay / PhonePe / Bank UPI"
+                      className="w-full bg-white border border-indigo-200/80 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs transition"
+                    />
+                  </div>
                   <p className="text-[11px] text-slate-600">
-                    Track settlements or update your UPI ID anytime in Dashboard &rarr; Settlements.
+                    Track settlements or update your UPI details anytime in Dashboard &rarr; Settlements.
                   </p>
                 </div>
               </div>
@@ -1010,10 +1091,59 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
             </div>
           </div>
 
+          {/* SECTION 5: TERMS & CONDITIONS CONSENT */}
+          <div className="space-y-3 pt-1">
+            <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider">
+                    Partner Agreement &amp; Consent
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowTermsModal(true)}
+                  className="text-xs font-bold text-indigo-600 hover:text-indigo-800 underline underline-offset-2 cursor-pointer"
+                >
+                  Read Terms &amp; Conditions
+                </button>
+              </div>
+
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={termsAccepted}
+                  onChange={(e) => setTermsAccepted(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                />
+                <span className="text-xs text-slate-600 leading-relaxed">
+                  I confirm that all business, location, and UPI payout details submitted above are accurate, and I have read and agree to the{' '}
+                  <button
+                    type="button"
+                    onClick={() => setShowTermsModal(true)}
+                    className="font-bold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+                  >
+                    EaziPrints Partner Terms &amp; Conditions
+                  </button>{' '}
+                  and{' '}
+                  <Link
+                    to="/privacy"
+                    target="_blank"
+                    className="font-bold text-indigo-600 hover:text-indigo-800 underline"
+                  >
+                    Privacy Policy
+                  </Link>
+                  .
+                </span>
+              </label>
+            </div>
+          </div>
+
           <button
             type="submit"
-            disabled={saving || uploadingMedia !== null}
-            className="w-full flex items-center justify-center gap-2.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white py-3.5 rounded-2xl font-black text-sm tracking-tight transition shadow-lg shadow-indigo-600/25 cursor-pointer disabled:opacity-70"
+            disabled={saving || uploadingMedia !== null || !termsAccepted}
+            className="w-full flex items-center justify-center gap-2.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white py-3.5 rounded-2xl font-black text-sm tracking-tight transition shadow-lg shadow-indigo-600/25 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {saving ? <Loader2 className="w-5 h-5 animate-spin" /> : <Save className="w-5 h-5" />}
             {saving
@@ -1022,10 +1152,126 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 : 'Creating Shop Account...'
               : isExistingShop
               ? 'Save Shop Changes'
-              : 'Create Shop Account'}
+              : 'Agree & Complete Shop Registration'}
           </button>
         </form>
       </div>
+
+      {/* PARTNER TERMS & CONDITIONS MODAL */}
+      {showTermsModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          onClick={() => setShowTermsModal(false)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-2xl w-full max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-white/10 flex items-center justify-center">
+                  <FileText className="w-4 h-4 text-white" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold tracking-tight">EaziPrints Partner Terms &amp; Conditions</h3>
+                  <p className="text-[11px] text-slate-300">Please review these terms before activating your partner account</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTermsModal(false)}
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                aria-label="Close terms"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-xs text-slate-600 leading-relaxed">
+              <p>
+                Welcome to EaziPrints. By registering a print shop partner account on EaziPrints, you agree to be bound by the terms and operational standards outlined below. These terms govern your participation as a verified print counter on the EaziPrints platform.
+              </p>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">1. Partner Eligibility &amp; Store Verification</h4>
+                <p>
+                  Partners must operate a legitimate printing storefront and be at least 18 years of age. During registration, you must provide accurate business information including your shop name, contact phone number, complete street address, city, district, PIN code, and a working Google Maps location link. EaziPrints reviews submitted storefront details prior to activation and may request updated verification information through your Shop Dashboard whenever location or contact records require clarification.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">2. Counter QR Code, Listings &amp; Pricing</h4>
+                <p>
+                  Upon registration, EaziPrints provides a dedicated counter QR standee and online storefront link for your shop. You retain full control over your per-page Black &amp; White and Color printing rates, supported paper sizes, working days, and store open/paused status. You are responsible for keeping your listed hours and pricing accurate so walk-in customers receive consistent service.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">3. Printing Standards &amp; Order Fulfillment</h4>
+                <p>
+                  Partners agree to maintain functional printing hardware, adequate ink/toner and paper stock, and a stable connection for the EaziPrints Printer Connector when using automatic printing. Orders must be printed accurately according to customer preferences including color mode, page range, orientation, duplex settings, and copy count. In the event of paper jams, low-ink streaks, or equipment faults, partners agree to provide prompt reprints or cooperate with EaziPrints support to resolve customer issues fairly.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">4. Customer Payments, Processing &amp; Weekly Settlements</h4>
+                <p>
+                  Customer online print payments are securely processed through EaziPrints's integrated payment gateway so partners do not need to register or maintain separate merchant accounts. To maintain fast, reliable digital checkout and cover third-party payment gateway charges and processing costs, EaziPrints collects a small handling amount directly from the customer at checkout while preserving the partner's full configured print rates. Verified partner earnings from completed paid orders are reconciled and transferred every Sunday to the partner's registered UPI ID and account holder name on file. Partners are responsible for ensuring their UPI ID and registered UPI account name remain valid and up to date in Dashboard &rarr; Settlements.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">5. Customer Document Privacy &amp; Data Security</h4>
+                <p>
+                  Customer files uploaded for printing are strictly confidential and may only be accessed for fulfilling the specific print order. Partners must never copy, retain, redistribute, photograph, or misuse customer documents. EaziPrints automatically clears completed order files after fulfillment in accordance with our Privacy Policy, and partners must similarly ensure local temporary copies are not retained improperly.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">6. Acceptable Use &amp; Legal Compliance</h4>
+                <p>
+                  Partners agree not to misuse the platform for fraudulent transactions, misleading store listings, or unauthorized commercial distribution. Partners remain solely responsible for complying with local trade licenses, tax regulations, and applicable Indian laws governing printing businesses.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">7. Subscription Plans, Modifications &amp; Account Standing</h4>
+                <p>
+                  New partner accounts begin with our free starter allowance and may upgrade to paid monthly or annual unlimited plans at any time. EaziPrints reserves the right to pause, restrict, or terminate accounts that violate these terms, provide unverifiable storefront details, or repeatedly fail to fulfill paid customer orders.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 text-xs">8. Limitation of Liability &amp; Governing Law</h4>
+                <p>
+                  EaziPrints provides its software and print routing infrastructure on an "as available" basis and is not liable for indirect losses arising from third-party internet outages, hardware malfunctions, or banking delays outside its reasonable control. These terms are governed by the laws of India, with jurisdiction in the competent courts of Kerala, India.
+                </p>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowTermsModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold transition cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTermsAccepted(true);
+                  setShowTermsModal(false);
+                }}
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>I Agree &amp; Accept</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <PrintBridgeModal
         isOpen={showBridgeModal}
