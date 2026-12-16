@@ -1,10 +1,10 @@
 // Self-contained local + Firestore Cloud-Synced printer connector scripts (Windows, macOS/Linux, Docker)
-// v4.5.3: Full Win 7 SP1/8/8.1/10/11 compatibility (.NET <4.6 Unix time, WMI/Drawing printer fallbacks, AV hidden-launch retry, proxy bypass, socket ReuseAddress)
+// v4.5.4: Fixes Windows CMD silent close/crash caused by cmd.exe 8,191-char -EncodedCommand limit; clean multi-section .cmd bootstrap
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const LOCAL_AGENT_PORT = 17777;
 export const LOCAL_AGENT_URL = `http://127.0.0.1:${LOCAL_AGENT_PORT}`;
-export const AGENT_VERSION = '4.5.3';
+export const AGENT_VERSION = '4.5.4';
 
 export interface ConnectorConfig {
   shopId: string;
@@ -1132,31 +1132,27 @@ export async function buildWindowsOneLinePowerShell(config: ConnectorConfig): Pr
 export async function buildWindowsCmdInstaller(config: ConnectorConfig): Promise<string> {
   const agentPs1 = buildWindowsAgentPs1(config).replace(/\r?\n/g, '\r\n');
   const bootstrapPs = [
+    "$ErrorActionPreference='Continue'",
     "$t=[IO.File]::ReadAllText($env:EP_SELF)",
-    "$m='#__EAZIPRINTS_PS1_START__'",
-    "$c=$t.Substring($t.LastIndexOf($m)+$m.Length).TrimStart()",
+    "$m='#__EAZI_'+'PS1_START__'",
+    "$idx=$t.LastIndexOf($m)",
+    "if($idx -lt 0){throw 'Agent payload marker not found inside installer.'}",
+    "$c=$t.Substring($idx+$m.Length).TrimStart()",
     "$ab=if($env:LOCALAPPDATA){$env:LOCALAPPDATA}elseif($env:APPDATA){$env:APPDATA}else{$env:TEMP}",
     "$d=Join-Path $ab 'EaziPrints'",
     "New-Item -ItemType Directory -Path $d -Force|Out-Null",
     "$f=Join-Path $d 'eaziprints-agent.ps1'",
     "Set-Content -LiteralPath $f -Value $c -Encoding ASCII -Force",
     buildWindowsInstallAndStartFooter(),
-  ].join(';');
+  ].join('\r\n');
 
-  const b64Boot = (() => {
-    const bytes = new Uint8Array(bootstrapPs.length * 2);
-    for (let i = 0; i < bootstrapPs.length; i++) {
-      const code = bootstrapPs.charCodeAt(i);
-      bytes[i * 2] = code & 0xff;
-      bytes[i * 2 + 1] = code >> 8;
-    }
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  })();
+  // Short (<320 chars) ASCII command well below Windows cmd.exe's 8,191-char limit
+  const psCommand =
+    "try{$t=[IO.File]::ReadAllText($env:EP_SELF);$a='#__EAZI_'+'BOOT_START__';$b='#__EAZI_'+'PS1_START__';$i=$t.IndexOf($a);$j=$t.IndexOf($b);if($i -lt 0 -or $j -le $i){throw 'Installer script block missing'};$code=$t.Substring($i+$a.Length,$j-$i-$a.Length);&([scriptblock]::Create($code))}catch{Write-Host ('[ERROR] '+$_.Exception.Message) -ForegroundColor Red}";
 
   return [
     '@echo off',
+    'setlocal EnableExtensions',
     'title EaziPrints Printer Connector',
     'color 0B',
     'set "EP_SELF=%~f0"',
@@ -1168,13 +1164,15 @@ export async function buildWindowsCmdInstaller(config: ConnectorConfig): Promise
     'echo.',
     'echo Installing printer connector + Auto-Print engine...',
     'echo.',
-    `"%PS_BIN%" -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64Boot}`,
+    `"%PS_BIN%" -NoProfile -ExecutionPolicy Bypass -Command "${psCommand}"`,
     'if errorlevel 9009 echo [ERROR] Windows PowerShell was not found on this PC.',
     'echo.',
     'echo Done! Return to your EaziPrints browser tab.',
     'pause',
     'exit /b',
-    '#__EAZIPRINTS_PS1_START__',
+    '#__EAZI_BOOT_START__',
+    bootstrapPs,
+    '#__EAZI_PS1_START__',
     agentPs1,
   ].join('\r\n');
 }
