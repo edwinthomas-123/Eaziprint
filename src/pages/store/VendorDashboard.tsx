@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
-import { collection, query, where, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, orderBy, limit, documentId } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { StoreHeader } from '../../components/store/StoreHeader';
 import { StoreOrder, StoreProduct, StoreSupplier, StoreOrderStatus } from '../../types/store';
@@ -84,111 +84,149 @@ export function VendorDashboard({ user }: { user: User | null }) {
 
   // Real-time listener for store_orders for this supplier
   useEffect(() => {
+    if (!selectedSupplierId || !user?.uid) return;
     isInitialStoreLoadRef.current = true;
+    const handleStoreSnap = (snapshot: any) => {
+      const liveOrders: StoreOrder[] = [];
+      snapshot.forEach((docSnap: any) => {
+        liveOrders.push({ id: docSnap.id, ...docSnap.data() } as StoreOrder);
+      });
+      liveOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setOrders(liveOrders);
+
+      // Check for new orders
+      if (isInitialStoreLoadRef.current) {
+        liveOrders.forEach(o => knownStoreOrderIdsRef.current.add(o.id));
+        isInitialStoreLoadRef.current = false;
+      } else {
+        liveOrders.forEach((o) => {
+          if (!knownStoreOrderIdsRef.current.has(o.id)) {
+            knownStoreOrderIdsRef.current.add(o.id);
+            setRecentAlertCount(prev => prev + 1);
+
+            if (soundEnabled) playOrderAlertSound();
+            showOrderNotification({
+              title: 'New Wholesale Order Received',
+              body: `Order #${o.orderNumber} for ₹${o.totalAmount.toLocaleString('en-IN')} from ${o.deliveryAddress?.shopName || 'Partner Shop'}.`,
+              orderNumber: o.orderNumber,
+              amount: o.totalAmount,
+              url: `/store/order/${o.id}`
+            });
+          }
+        });
+      }
+    };
+
+    let activeUnsub: (() => void) | null = null;
     const qStoreOrders = query(
       collection(db, 'store_orders'),
-      where('supplierId', '==', selectedSupplierId)
+      where('supplierId', '==', selectedSupplierId),
+      orderBy('createdAt', 'desc'),
+      limit(50)
     );
 
-    const unsubscribe = onSnapshot(
+    activeUnsub = onSnapshot(
       qStoreOrders,
-      (snapshot) => {
-        const liveOrders: StoreOrder[] = [];
-        snapshot.forEach((docSnap) => {
-          liveOrders.push({ id: docSnap.id, ...docSnap.data() } as StoreOrder);
-        });
-        liveOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        setOrders(liveOrders);
-
-        // Check for new orders
-        if (isInitialStoreLoadRef.current) {
-          liveOrders.forEach(o => knownStoreOrderIdsRef.current.add(o.id));
-          isInitialStoreLoadRef.current = false;
-        } else {
-          liveOrders.forEach((o) => {
-            if (!knownStoreOrderIdsRef.current.has(o.id)) {
-              knownStoreOrderIdsRef.current.add(o.id);
-              setRecentAlertCount(prev => prev + 1);
-
-              if (soundEnabled) playOrderAlertSound();
-              showOrderNotification({
-                title: 'New Wholesale Order Received',
-                body: `Order #${o.orderNumber} for ₹${o.totalAmount.toLocaleString('en-IN')} from ${o.deliveryAddress?.shopName || 'Partner Shop'}.`,
-                orderNumber: o.orderNumber,
-                amount: o.totalAmount,
-                url: `/store/order/${o.id}`
-              });
-            }
-          });
-        }
-      },
+      handleStoreSnap,
       (err) => {
+        if (err?.code === 'failed-precondition' || /requires an index/i.test(String(err?.message || ''))) {
+          const qFallback = query(
+            collection(db, 'store_orders'),
+            where('supplierId', '==', selectedSupplierId),
+            limit(50)
+          );
+          activeUnsub = onSnapshot(qFallback, handleStoreSnap, (fErr) => {
+            console.warn('Real-time store_orders listener note:', fErr?.message || fErr);
+          });
+          return;
+        }
         console.warn('Real-time store_orders listener note:', err?.message || err);
       }
     );
 
-    return () => unsubscribe();
-  }, [selectedSupplierId, soundEnabled]);
+    return () => {
+      if (activeUnsub) activeUnsub();
+    };
+  }, [selectedSupplierId, soundEnabled, user?.uid]);
 
-  // Real-time listener for print orders (if partner also runs a print shop)
+  // Real-time listener for print orders (strictly gated on authenticated shop UID + bounded)
   useEffect(() => {
+    if (!user?.uid) return;
     isInitialPrintLoadRef.current = true;
-    const qPrintOrders = user?.uid 
-      ? query(collection(db, 'orders'), where('shopId', '==', user.uid))
-      : query(collection(db, 'orders'));
+    const handlePrintSnap = (snapshot: any) => {
+      const livePrintOrders: PrintOrder[] = [];
+      snapshot.forEach((docSnap: any) => {
+        livePrintOrders.push({ id: docSnap.id, ...docSnap.data() } as PrintOrder);
+      });
+      livePrintOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-    const unsubscribe = onSnapshot(
-      qPrintOrders,
-      (snapshot) => {
-        const livePrintOrders: PrintOrder[] = [];
-        snapshot.forEach((docSnap) => {
-          livePrintOrders.push({ id: docSnap.id, ...docSnap.data() } as PrintOrder);
-        });
-
-        if (isInitialPrintLoadRef.current) {
-          livePrintOrders.forEach(po => po.id && knownPrintOrderIdsRef.current.add(po.id));
-          isInitialPrintLoadRef.current = false;
-        } else {
-          livePrintOrders.forEach((po) => {
-            if (po.id && !knownPrintOrderIdsRef.current.has(po.id)) {
-              knownPrintOrderIdsRef.current.add(po.id);
-              const isPaid = po.paymentStatus === 'PAID' || po.status === 'Payment Complete' || po.status === 'Waiting';
-              if (isPaid) {
-                setRecentAlertCount(prev => prev + 1);
-                if (soundEnabled) playOrderAlertSound();
-                const orderAmount = po.price ?? po.amount ?? 0;
-                showOrderNotification({
-                  title: 'New Print Order Received',
-                  body: `Order #${po.token || po.id.slice(0, 6)} • ₹${orderAmount} (${po.settings?.color || 'B&W'}, ${po.settings?.copies || 1} copies).`,
-                  orderNumber: po.token || po.id.slice(0, 6),
-                  amount: orderAmount
-                });
-              }
+      if (isInitialPrintLoadRef.current) {
+        livePrintOrders.forEach(po => po.id && knownPrintOrderIdsRef.current.add(po.id));
+        isInitialPrintLoadRef.current = false;
+      } else {
+        livePrintOrders.forEach((po) => {
+          if (po.id && !knownPrintOrderIdsRef.current.has(po.id)) {
+            knownPrintOrderIdsRef.current.add(po.id);
+            const isPaid = po.paymentStatus === 'PAID' || po.status === 'Payment Complete' || po.status === 'Waiting';
+            if (isPaid) {
+              setRecentAlertCount(prev => prev + 1);
+              if (soundEnabled) playOrderAlertSound();
+              const orderAmount = po.price ?? po.amount ?? 0;
+              showOrderNotification({
+                title: 'New Print Order Received',
+                body: `Order #${po.token || po.id.slice(0, 6)} • ₹${orderAmount} (${po.settings?.color || 'B&W'}, ${po.settings?.copies || 1} copies).`,
+                orderNumber: po.token || po.id.slice(0, 6),
+                amount: orderAmount
+              });
             }
-          });
-        }
-      },
+          }
+        });
+      }
+    };
+
+    let activeUnsub: (() => void) | null = null;
+    const qPrintOrders = query(
+      collection(db, 'orders'),
+      where('shopId', '==', user.uid),
+      orderBy('createdAt', 'desc'),
+      limit(25)
+    );
+
+    activeUnsub = onSnapshot(
+      qPrintOrders,
+      handlePrintSnap,
       (err) => {
+        if (err?.code === 'failed-precondition' || /requires an index/i.test(String(err?.message || ''))) {
+          const qFallback = query(
+            collection(db, 'orders'),
+            where('shopId', '==', user.uid),
+            limit(25)
+          );
+          activeUnsub = onSnapshot(qFallback, handlePrintSnap, (fErr) => {
+            console.warn('Real-time print orders listener note:', fErr?.message || fErr);
+          });
+          return;
+        }
         console.warn('Real-time print orders listener note:', err?.message || err);
       }
     );
 
-    return () => unsubscribe();
+    return () => {
+      if (activeUnsub) activeUnsub();
+    };
   }, [user?.uid, soundEnabled]);
 
   const loadSupplierData = async () => {
     setLoading(true);
     try {
-      const [supList, allProds, supOrders] = await Promise.all([
+      const [supList, allProds] = await Promise.all([
         storeService.getSuppliers(),
-        storeService.getProducts({ supplierId: selectedSupplierId }),
-        storeService.getSupplierOrders(selectedSupplierId)
+        storeService.getProducts({ supplierId: selectedSupplierId })
       ]);
       if (supList.length > 0) {
         setSuppliers(supList);
       }
       setProducts(allProds);
-      setOrders(supOrders);
     } catch (err) {
       console.error('Failed to load vendor data:', err);
     } finally {

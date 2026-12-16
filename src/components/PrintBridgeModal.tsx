@@ -55,7 +55,7 @@ export function PrintBridgeModal({
                 {shopName ? `${shopName} — Printer Setup` : 'Windows Printer Setup'}
               </h3>
               <p className="text-[11px] text-slate-400 truncate">
-                Windows 10 / 11 · Connect once, prints automatically every day
+                Windows 7 / 8 / 10 / 11 · Connect once, prints automatically every day
               </p>
             </div>
           </div>

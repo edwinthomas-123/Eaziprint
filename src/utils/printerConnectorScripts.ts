@@ -1,11 +1,10 @@
 // Self-contained local + Firestore Cloud-Synced printer connector scripts (Windows, macOS/Linux, Docker)
-// v4.5.1: Native Win32 DEVMODE color forcing + multi-file spool hardening + 1:1 WYSIWYG + PaperSize + persistent on-disk anti-duplicate lock
-
+// v4.5.3: Full Win 7 SP1/8/8.1/10/11 compatibility (.NET <4.6 Unix time, WMI/Drawing printer fallbacks, AV hidden-launch retry, proxy bypass, socket ReuseAddress)
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const LOCAL_AGENT_PORT = 17777;
 export const LOCAL_AGENT_URL = `http://127.0.0.1:${LOCAL_AGENT_PORT}`;
-export const AGENT_VERSION = '4.5.1';
+export const AGENT_VERSION = '4.5.3';
 
 export interface ConnectorConfig {
   shopId: string;
@@ -83,8 +82,9 @@ export function buildWindowsAgentPs1(config: ConnectorConfig): string {
   const { baseUrl, docUrl, apiKey } = getFirestoreUrls(shopId);
 
   return `# EaziPrints Local + Cloud Sync Printer Agent v${AGENT_VERSION} (Pure ASCII, Zero-Admin, Native C# Silent Print)
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Add-Type -AssemblyName System.Drawing
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {} }
+try { [Net.WebRequest]::DefaultWebProxy = $null } catch {}
+try { Add-Type -AssemblyName System.Drawing } catch {}
 $ErrorActionPreference = "SilentlyContinue"
 $Port = ${LOCAL_AGENT_PORT}
 $ShopId = "${shopId}"
@@ -93,22 +93,29 @@ $AllowedOrigin = "${origin}"
 $FsBaseUrl = "${baseUrl}"
 $FsDocUrl = "${docUrl}"
 $FsApiKey = "${apiKey}"
-$InstallDir = Join-Path $env:LOCALAPPDATA "EaziPrints"
-if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
+$AppBaseDir = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:APPDATA) { $env:APPDATA } else { $env:TEMP }
+$InstallDir = Join-Path $AppBaseDir "EaziPrints"
+if (-not (Test-Path -LiteralPath $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
+$TempDir = if ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) { $env:TEMP } else { $InstallDir }
 $LogFile = Join-Path $InstallDir "agent.log"
 $PidFile = Join-Path $InstallDir "agent.pid"
-try { Set-Content -Path $PidFile -Value ([string]$PID) -Encoding ASCII -Force } catch {}
+try { Set-Content -LiteralPath $PidFile -Value ([string]$PID) -Encoding ASCII -Force } catch {}
+
+$script:UnixEpoch = New-Object DateTime(1970,1,1,0,0,0,[DateTimeKind]::Utc)
+function Get-UnixMs { return [int64][Math]::Floor(([DateTime]::UtcNow - $script:UnixEpoch).TotalMilliseconds) }
+function Get-UnixSec { return [int64][Math]::Floor(([DateTime]::UtcNow - $script:UnixEpoch).TotalSeconds) }
 
 function Write-AgentLog($Msg) {
     try {
         $line = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + " " + [string]$Msg
-        Add-Content -Path $LogFile -Value $line -Encoding ASCII
-        if ((Get-Item $LogFile).Length -gt 200000) {
-            $tail = Get-Content -Path $LogFile -Tail 120
-            Set-Content -Path $LogFile -Value $tail -Encoding ASCII
+        Add-Content -LiteralPath $LogFile -Value $line -Encoding ASCII
+        if ((Get-Item -LiteralPath $LogFile).Length -gt 200000) {
+            $tail = Get-Content -LiteralPath $LogFile | Select-Object -Last 120
+            Set-Content -LiteralPath $LogFile -Value $tail -Encoding ASCII
         }
     } catch {}
 }
+Write-AgentLog "Booting EaziPrints Printer Agent v${AGENT_VERSION} (PID $PID)"
 
 $NativePrinterCode = @"
 using System;
@@ -304,12 +311,21 @@ public class EaziNativePrinter {
 "@
 
 $script:NativeCompilerErr = ""
-try {
-    Add-Type -TypeDefinition $NativePrinterCode -ReferencedAssemblies "System.Drawing" -ErrorAction Stop
-    Write-AgentLog "v${AGENT_VERSION} started (Native C# print engine compiled OK)"
-} catch {
-    $script:NativeCompilerErr = [string]$_.Exception.Message
-    Write-AgentLog ("Native C# compiler note: " + $script:NativeCompilerErr)
+$script:NativeCompilerReady = $false
+function Ensure-NativePrinter {
+    if ($script:NativeCompilerReady) { return $true }
+    try {
+        if (-not ("EaziNativePrinter" -as [type])) {
+            Add-Type -TypeDefinition $NativePrinterCode -ReferencedAssemblies "System.Drawing" -ErrorAction Stop
+        }
+        $script:NativeCompilerReady = $true
+        Write-AgentLog "v${AGENT_VERSION} Native C# print engine ready"
+        return $true
+    } catch {
+        $script:NativeCompilerErr = [string]$_.Exception.Message
+        Write-AgentLog ("Native C# compiler note: " + $script:NativeCompilerErr)
+        return $false
+    }
 }
 
 function Get-RealPrinters {
@@ -322,6 +338,30 @@ function Get-RealPrinters {
     if (-not $raw -or $raw.Count -eq 0) {
         try {
             $raw = @(Get-Printer | Select-Object Name, DriverName, PortName, PrinterStatus, WorkOffline)
+        } catch {}
+    }
+    if (-not $raw -or $raw.Count -eq 0) {
+        try {
+            $raw = @(Get-WmiObject -Class Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, PrinterState, DetectedErrorState, ExtendedDetectedErrorState, WorkOffline, Default)
+        } catch {}
+    }
+    if (-not $raw -or $raw.Count -eq 0) {
+        try {
+            $defName = ""
+            try { $defName = (New-Object System.Drawing.Printing.PrinterSettings).PrinterName } catch {}
+            $raw = @([System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object {
+                [PSCustomObject]@{
+                    Name = [string]$_
+                    DriverName = ""
+                    PortName = "Local"
+                    PrinterStatus = "3"
+                    PrinterState = 0
+                    DetectedErrorState = 0
+                    ExtendedDetectedErrorState = 0
+                    WorkOffline = $false
+                    Default = ([string]$_ -eq $defName)
+                }
+            })
         } catch {}
     }
     foreach ($p in $raw) {
@@ -432,7 +472,7 @@ function Print-TestSheet($TargetName) {
 }
 
 function Print-ImagePages($PageFiles, $PrinterName, $Copies, $Duplex, $Landscape, $IsColor, $FitToPage, $PaperSize) {
-    $arr = @($PageFiles | Where-Object { $_ -and (Test-Path $_) })
+    $arr = @($PageFiles | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
     if ($arr.Count -eq 0) { return @{ ok = $false; error = "No page files to print"; printer = $PrinterName } }
     $target = Resolve-PrinterName $PrinterName
     $c = 1
@@ -441,24 +481,28 @@ function Print-ImagePages($PageFiles, $PrinterName, $Copies, $Duplex, $Landscape
     $modeTag = ($(if ($IsColor) { "Color" } else { "B&W" }) + " | " + $pSize + " | " + $(if ($Landscape) { "Landscape" } else { "Portrait" }) + " | " + $(if ($Duplex) { "Duplex" } else { "Simplex" }))
 
     # Primary: Compiled native C# .NET PrintDocument (silent, Win32 DEVMODE color forcing + 1:1 WYSIWYG + PaperSize)
-    try {
-        [string[]]$strArr = @($arr | ForEach-Object { [string]$_ })
-        $res = [EaziNativePrinter]::PrintImages($strArr, [string]$target, [int]$c, [bool]$Duplex, [bool]$Landscape, [bool]$IsColor, [bool]$FitToPage, [string]$pSize)
-        if ($res -eq "OK") {
-            Write-AgentLog ("Native C# printed " + $arr.Count + " page(s) x" + $c + " [" + $modeTag + "] on " + $target)
-            return @{ ok = $true; error = ""; printer = $target }
+    if (Ensure-NativePrinter) {
+        try {
+            [string[]]$strArr = @($arr | ForEach-Object { [string]$_ })
+            $res = [EaziNativePrinter]::PrintImages($strArr, [string]$target, [int]$c, [bool]$Duplex, [bool]$Landscape, [bool]$IsColor, [bool]$FitToPage, [string]$pSize)
+            if ($res -eq "OK") {
+                Write-AgentLog ("Native C# printed " + $arr.Count + " page(s) x" + $c + " [" + $modeTag + "] on " + $target)
+                return @{ ok = $true; error = ""; printer = $target }
+            }
+            Write-AgentLog ("Native C# print error: " + $res)
+            $nativeErr = [string]$res
+        } catch {
+            $nativeErr = [string]$_.Exception.Message
+            Write-AgentLog ("Native C# invocation error: " + $nativeErr)
         }
-        Write-AgentLog ("Native C# print error: " + $res)
-        $nativeErr = [string]$res
-    } catch {
-        $nativeErr = [string]$_.Exception.Message
-        Write-AgentLog ("Native C# invocation error: " + $nativeErr)
+    } else {
+        $nativeErr = $script:NativeCompilerErr
     }
 
     # Secondary fallback: Windows built-in mspaint /pt (zero external dependencies)
     try {
         $mspaint = Join-Path $env:SystemRoot "System32\\mspaint.exe"
-        if (Test-Path $mspaint) {
+        if (Test-Path -LiteralPath $mspaint) {
             for ($ci = 0; $ci -lt $c; $ci++) {
                 foreach ($pf in $arr) {
                     if ($target) {
@@ -484,7 +528,7 @@ function Print-PdfFile($FilePath, $PrinterName, $Copies) {
         "$env:LOCALAPPDATA\\SumatraPDF\\SumatraPDF.exe",
         "$env:ProgramFiles\\SumatraPDF\\SumatraPDF.exe",
         "\${env:ProgramFiles(x86)}\\SumatraPDF\\SumatraPDF.exe"
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $c = if ($Copies -and [int]$Copies -gt 1) { [Math]::Min(50, [int]$Copies) } else { 1 }
     if ($sumatra) {
         for ($i = 0; $i -lt $c; $i++) {
@@ -514,7 +558,7 @@ $script:LastOrderErr = ""
 function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrderId, $DoneOrderMsg, $OrderErrMsg) {
     if (-not $FsDocUrl -or -not $FsApiKey) { $script:LastCloudErr = "Missing cloud config"; return $false }
     try {
-        $nowMs = [string]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        $nowMs = [string](Get-UnixMs)
         $prnJson = "[]"
         if ($PrintersList -and $PrintersList.Count -gt 0) {
             $tmp = @($PrintersList) | ConvertTo-Json -Depth 4 -Compress
@@ -550,7 +594,7 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
         $url = "$FsDocUrl" + "?" + $maskQs + "&key=" + $FsApiKey
         $body = (@{ fields = $fields } | ConvertTo-Json -Depth 6 -Compress)
         $utf8Bytes = [Text.Encoding]::UTF8.GetBytes($body)
-        Invoke-RestMethod -Uri $url -Method Patch -Body $utf8Bytes -ContentType "application/json; charset=utf-8" -TimeoutSec 10 -UseBasicParsing | Out-Null
+        Invoke-RestMethod -Uri $url -Method Patch -Body $utf8Bytes -ContentType "application/json; charset=utf-8" -TimeoutSec 5 -UseBasicParsing | Out-Null
         $script:LastCloudErr = ""
         return $true
     } catch {
@@ -592,7 +636,7 @@ function Mark-OrderPrintedInFirestore($OrderId, $PrinterName) {
     $cleanId = ([string]$OrderId -replace "[^a-zA-Z0-9_-]","")
     if (-not $cleanId) { return }
     try {
-        $nowMs = [string]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        $nowMs = [string](Get-UnixMs)
         $fields = @{
             status = @{ stringValue = "Printing Started" }
             autoPrinted = @{ booleanValue = $true }
@@ -613,8 +657,8 @@ $script:HandledOrderIds = New-Object 'System.Collections.Generic.HashSet[string]
 $script:PrintedKeyList = New-Object 'System.Collections.Generic.List[string]'
 
 try {
-    if (Test-Path $script:PrintedStateFile) {
-        $loadedKeys = @(Get-Content -Path $script:PrintedStateFile -Raw | ConvertFrom-Json)
+    if (Test-Path -LiteralPath $script:PrintedStateFile) {
+        $loadedKeys = @(([IO.File]::ReadAllText($script:PrintedStateFile)) | ConvertFrom-Json)
         foreach ($lk in $loadedKeys) {
             if ($lk) {
                 $s = [string]$lk
@@ -641,7 +685,7 @@ function Add-PrintedKey($Key) {
         }
         try {
             $jsonOut = ConvertTo-Json -InputObject @($script:PrintedKeyList.ToArray()) -Compress
-            Set-Content -Path $script:PrintedStateFile -Value $jsonOut -Encoding ASCII -Force
+            Set-Content -LiteralPath $script:PrintedStateFile -Value $jsonOut -Encoding ASCII -Force
         } catch {}
     }
 }
@@ -660,7 +704,7 @@ function Process-CloudOrderJob($oj) {
         Write-AgentLog ("Skipped duplicate cloud job " + $jobId + " (" + $ordGroupKey + " already printed)")
         return $false
     }
-    $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$oj.requestedAt
+    $ageMs = (Get-UnixMs) - [int64]$oj.requestedAt
     if ($ageMs -gt 600000) {
         Add-PrintedKey $jobId
         return $false
@@ -713,7 +757,7 @@ function Process-CloudOrderJob($oj) {
             $cDoc = Invoke-RestMethod -Uri $cUrl -Method Get -TimeoutSec 15 -UseBasicParsing
             $b64 = $cDoc.fields.data.stringValue
             if ($b64) {
-                $imgFile = Join-Path $env:TEMP ("ep_" + $cleanChunk + "_" + $idx + ".jpg")
+                $imgFile = Join-Path $TempDir ("ep_" + $cleanChunk + "_" + $idx + ".jpg")
                 [IO.File]::WriteAllBytes($imgFile, [Convert]::FromBase64String($b64))
                 $savedFiles += $imgFile
                 $downloadedChunkUrls += $cUrl
@@ -739,7 +783,7 @@ function Process-CloudOrderJob($oj) {
     $paperSize = if ($oj.paperSize) { [string]$oj.paperSize } else { "A4" }
 
     $res = Print-ImagePages $savedFiles $target $copies $duplex $landscape $isColor $fitPage $paperSize
-    foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
+    foreach ($sf in $savedFiles) { Remove-Item -LiteralPath $sf -Force -ErrorAction SilentlyContinue }
 
     $prn = Get-RealPrinters
     if ($res.ok) {
@@ -775,7 +819,7 @@ function Poll-CloudJobs {
             $tj = $tjRaw | ConvertFrom-Json
             if ($tj -and $tj.id -and $tj.id -ne $script:HandledTestId) {
                 $okTok = (-not $AgentToken) -or ($tj.token -eq $AgentToken)
-                $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$tj.requestedAt
+                $ageMs = (Get-UnixMs) - [int64]$tj.requestedAt
                 if ($okTok -and $ageMs -lt 120000) {
                     $script:HandledTestId = [string]$tj.id
                     $printedTo = Print-TestSheet $tj.printerName
@@ -815,7 +859,7 @@ function Poll-CloudJobs {
 
 function Send-Http($Stream, $Code, $Status, $Body, $ReqOrigin) {
     $allowOrig = $AllowedOrigin
-    if ($ReqOrigin -and ($ReqOrigin -eq $AllowedOrigin -or $ReqOrigin -match "^https://[a-zA-Z0-9.-]+(:\\d+)?$" -or $ReqOrigin -match "^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?$")) {
+    if ($ReqOrigin -and ($ReqOrigin -eq $AllowedOrigin -or $ReqOrigin -match "^https://[a-zA-Z0-9.-]+(:\\d+)?$" -or $ReqOrigin -match "^http://(localhost|127\\.0\\.0\\.1|192\\.168\\.\\d+\\.\\d+|10\\.\\d+\\.\\d+\\.\\d+)(:\\d+)?$")) {
         $allowOrig = $ReqOrigin
     }
     $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
@@ -826,6 +870,8 @@ function Send-Http($Stream, $Code, $Status, $Body, $ReqOrigin) {
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\`r\`n" +
            "Access-Control-Allow-Headers: Content-Type, X-EaziPrints-Token\`r\`n" +
            "Access-Control-Allow-Private-Network: true\`r\`n" +
+           "Access-Control-Max-Age: 86400\`r\`n" +
+           "Vary: Origin\`r\`n" +
            "Connection: close\`r\`n\`r\`n"
     $hBytes = [Text.Encoding]::ASCII.GetBytes($hdr)
     $Stream.Write($hBytes, 0, $hBytes.Length)
@@ -833,45 +879,61 @@ function Send-Http($Stream, $Code, $Status, $Body, $ReqOrigin) {
     $Stream.Flush()
 }
 
-# Push immediate initial cloud heartbeat so web dashboard sees v${AGENT_VERSION} within 1 second!
-$initPrn = Get-RealPrinters
-$cloudOk = Sync-CloudHeartbeat $initPrn "" "" "" "" ""
-
+# Bind local port 17777 IMMEDIATELY before slow WMI/C#/cloud steps so installer & browser see live status right away!
 $listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
+try { $listener.ExclusiveAddressUse = $false } catch {}
+try { $listener.Server.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true) } catch {}
 $started = $false
-for ($try = 0; $try -lt 8; $try++) {
+$bindErr = ""
+for ($try = 0; $try -lt 10; $try++) {
     try {
         $listener.Start()
         $started = $true
+        Write-AgentLog "Listening on 127.0.0.1:$Port"
         break
     } catch {
-        Start-Sleep -Milliseconds 400
+        $bindErr = [string]$_.Exception.Message
+        Start-Sleep -Milliseconds 350
     }
 }
 if (-not $started) {
-    Write-AgentLog "Port $Port busy - running in Cloud-Sync-Only mode"
+    Write-AgentLog ("Port $Port bind failed ($bindErr) - running in Cloud-Sync-Only mode")
 }
 
-$lastHb = [DateTime]::UtcNow
+$cloudOk = $false
+$script:InitWarmupDone = $false
+$script:CachedPrinters = @()
+$lastHb = [DateTime]::MinValue
 $lastPoll = [DateTime]::UtcNow
 
 try {
     while ($true) {
+        # Perform initial printer scan, cloud sync, and C# engine warmup AFTER listener is bound & idle
+        if (-not $script:InitWarmupDone -and (-not $started -or -not $listener.Pending())) {
+            $script:InitWarmupDone = $true
+            $script:CachedPrinters = Get-RealPrinters
+            $cloudOk = Sync-CloudHeartbeat $script:CachedPrinters "" "" "" "" ""
+            $lastHb = [DateTime]::UtcNow
+            Ensure-NativePrinter | Out-Null
+        }
+
         $nowUtc = [DateTime]::UtcNow
-        if (($nowUtc - $lastHb).TotalSeconds -ge 15) {
+        if ($script:InitWarmupDone -and ($nowUtc - $lastHb).TotalSeconds -ge 15) {
             $lastHb = $nowUtc
             $curPrn = Get-RealPrinters
-            Sync-CloudHeartbeat $curPrn "" "" "" "" "" | Out-Null
+            $script:CachedPrinters = $curPrn
+            $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
         }
-        if (($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
+        if ($script:InitWarmupDone -and ($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
             $lastPoll = $nowUtc
             Poll-CloudJobs
         }
 
-        if (-not $started -or -not $listener.Pending()) { Start-Sleep -Milliseconds 60; continue }
+        if (-not $started -or -not $listener.Pending()) { Start-Sleep -Milliseconds 50; continue }
         $client = $listener.AcceptTcpClient()
         try {
-            $client.ReceiveTimeout = 10000
+            $client.ReceiveTimeout = 2500
+            $client.SendTimeout = 5000
             $stream = $client.GetStream()
             $ms = New-Object IO.MemoryStream
             $buf = New-Object byte[] 16384
@@ -916,8 +978,8 @@ try {
             } elseif ($path -eq "/health") {
                 Send-Http $stream 200 "OK" '{"ok":true,"version":"${AGENT_VERSION}"}' $reqOrigin
             } elseif ($path -eq "/status" -or $path -eq "/printers") {
-                $prn = Get-RealPrinters
-                if (-not $cloudOk) { $cloudOk = Sync-CloudHeartbeat $prn "" "" "" "" "" }
+                $prn = if ($script:InitWarmupDone) { Get-RealPrinters } else { $script:CachedPrinters }
+                $script:CachedPrinters = $prn
                 $respObj = @{
                     ok = $true
                     online = $true
@@ -965,7 +1027,7 @@ try {
                         $idx = 0
                         foreach ($pB64 in @($data.pages)) {
                             if (-not $pB64) { continue }
-                            $imgFile = Join-Path $env:TEMP ("ep_loc_" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "_" + $idx + ".jpg")
+                            $imgFile = Join-Path $TempDir ("ep_loc_" + (Get-UnixMs) + "_" + $idx + ".jpg")
                             [IO.File]::WriteAllBytes($imgFile, [Convert]::FromBase64String([string]$pB64))
                             $savedFiles += $imgFile
                             $idx++
@@ -973,7 +1035,7 @@ try {
                         $copies = if ($data.copies -and [int]$data.copies -gt 1) { [Math]::Min(50, [int]$data.copies) } else { 1 }
                         $paperSize = if ($data.paperSize) { [string]$data.paperSize } else { "A4" }
                         $res = Print-ImagePages $savedFiles $target $copies ([bool]$data.duplex) ([string]$data.orientation -eq "Landscape") ([string]$data.color -eq "Color") ($data.fitToPage -ne $false) $paperSize
-                        foreach ($sf in $savedFiles) { Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue }
+                        foreach ($sf in $savedFiles) { Remove-Item -LiteralPath $sf -Force -ErrorAction SilentlyContinue }
                         if ($res.ok -and $data.orderId) { Mark-OrderPrintedInFirestore $data.orderId $res.printer }
                         $okJson = (@{ ok = [bool]$res.ok; printerName = $res.printer; error = $res.error; pages = $savedFiles.Count } | ConvertTo-Json -Compress)
                         Send-Http $stream 200 "OK" $okJson $reqOrigin
@@ -985,10 +1047,10 @@ try {
                 } else {
                     $data = $bodyText | ConvertFrom-Json
                     $tok = ([string]$data.token -replace "[^a-zA-Z0-9_-]","")
-                    if (-not $tok) { $tok = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+                    if (-not $tok) { $tok = (Get-UnixSec) }
                     $copies = if ($data.copies -and [int]$data.copies -gt 1) { [Math]::Min(50, [int]$data.copies) } else { 1 }
                     $pdfBytes = [Convert]::FromBase64String([string]$data.pdfBase64)
-                    $pdfFile = Join-Path $env:TEMP "EaziPrints_$tok.pdf"
+                    $pdfFile = Join-Path $TempDir "EaziPrints_$tok.pdf"
                     [IO.File]::WriteAllBytes($pdfFile, $pdfBytes)
                     $target = Print-PdfFile $pdfFile $data.printerName $copies
                     $okJson = (@{ ok = $true; printerName = $target; copies = $copies } | ConvertTo-Json -Compress)
@@ -1031,16 +1093,27 @@ async function gzipToBase64(text: string): Promise<{ b64: string; compressed: bo
 
 function buildWindowsInstallAndStartFooter(): string {
   return [
-    "$runCmd='powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"'+$f+'\"'",
-    "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'EaziPrintsPrinterAgent' -Value $runCmd -Force",
-    // Reliably stop ANY previous agent process (by PID file, TCP port 17777 owner, and CommandLine) before starting v4.4.0!
-    "$pf=Join-Path $d 'agent.pid';if(Test-Path $pf){try{$op=[int](Get-Content $pf -Raw).Trim();if($op -gt 0 -and $op -ne $PID){Stop-Process -Id $op -Force -EA SilentlyContinue}}catch{}}",
-    "try{Get-NetTCPConnection -LocalPort " + LOCAL_AGENT_PORT + " -EA SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique|ForEach-Object{if($_ -gt 0 -and $_ -ne $PID){Stop-Process -Id $_ -Force -EA SilentlyContinue}}}catch{}",
+    "try{[Net.WebRequest]::DefaultWebProxy=$null}catch{}",
+    "try{Unblock-File -LiteralPath $f -EA SilentlyContinue}catch{}",
+    "if($PSVersionTable.PSVersion.Major -lt 3){Write-Host '[ERROR] Windows PowerShell 3.0+ is required (Windows 7 users: install Microsoft Windows Management Framework 5.1, or use Windows 8/10/11).' -ForegroundColor Red;return}",
+    "if($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage'){Write-Host '[ERROR] Windows AppLocker / S Mode blocked PowerShell scripts on this PC.' -ForegroundColor Red;return}",
+    "$psExe=Join-Path $PSHOME 'powershell.exe';if(-not(Test-Path -LiteralPath $psExe)){$psExe=Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'}",
+    "$runCmd='\"'+$psExe+'\" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"'+$f+'\"'",
+    "try{Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'EaziPrintsPrinterAgent' -Value $runCmd -Force -EA SilentlyContinue}catch{}",
+    // Reliably stop ANY previous agent process across Windows 7/8/10/11 (PID file, NetTCPConnection / netstat, CimInstance / WmiObject, taskkill fallback)
+    "$pf=Join-Path $d 'agent.pid';if(Test-Path -LiteralPath $pf){try{$op=[int]([IO.File]::ReadAllText($pf)).Trim();if($op -gt 0 -and $op -ne $PID){Stop-Process -Id $op -Force -EA SilentlyContinue;try{& taskkill.exe /F /PID $op 2>$null|Out-Null}catch{}}}catch{}}",
+    "try{Get-NetTCPConnection -LocalPort " + LOCAL_AGENT_PORT + " -EA SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique|ForEach-Object{if($_ -gt 0 -and $_ -ne $PID){Stop-Process -Id $_ -Force -EA SilentlyContinue;try{& taskkill.exe /F /PID $_ 2>$null|Out-Null}catch{}}}}catch{try{netstat -ano -p tcp 2>$null|Select-String ':" + LOCAL_AGENT_PORT + "\\s+.*LISTENING'|ForEach-Object{$pts=($_ -split '\\s+');$op=[int]$pts[-1];if($op -gt 0 -and $op -ne $PID){Stop-Process -Id $op -Force -EA SilentlyContinue;try{& taskkill.exe /F /PID $op 2>$null|Out-Null}catch{}}}}catch{}}",
     "try{Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\"|Where-Object{$_.ProcessId -ne $PID -and $_.CommandLine -like '*eaziprints-agent.ps1*'}|ForEach-Object{Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue}}catch{}",
-    "for($w=0;$w -lt 10;$w++){$busy=Get-NetTCPConnection -LocalPort " + LOCAL_AGENT_PORT + " -State Listen -EA SilentlyContinue;if(-not $busy){break};Start-Sleep -Milliseconds 300}",
-    "Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$f)",
-    "$r=$null;for($i=0;$i -lt 24;$i++){Start-Sleep -Milliseconds 500;try{$r=Invoke-RestMethod 'http://127.0.0.1:" + LOCAL_AGENT_PORT + "/status' -TimeoutSec 3 -UseBasicParsing;if($r.version -eq '" + AGENT_VERSION + "'){break}}catch{}}",
-    "if($r -and $r.ok){if($r.cloudSynced){Write-Host \"[CONNECTED] Local + Cloud Sync v$($r.version) LIVE!\" -ForegroundColor Green}else{Write-Host \"[LOCAL OK] v$($r.version) - retrying cloud sync... ($($r.cloudError))\" -ForegroundColor Yellow};Write-Host \"[PRINTERS] Found $($r.printers.Count) physical printer(s):\" -ForegroundColor Cyan;$r.printers|ForEach-Object{Write-Host \"   -> $($_.name) [$($_.connectionType) | $($_.status)]\" -ForegroundColor White}}else{Write-Host '[ERROR] Agent did not answer on port " + LOCAL_AGENT_PORT + ".' -ForegroundColor Red;$errs=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$null,[ref]$errs);if($errs){$errs|ForEach-Object{Write-Host $_.Message -ForegroundColor Red}}}",
+    "try{Get-WmiObject Win32_Process -Filter \"Name='powershell.exe'\"|Where-Object{$_.ProcessId -ne $PID -and $_.CommandLine -like '*eaziprints-agent.ps1*'}|ForEach-Object{Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue}}catch{}",
+    "for($w=0;$w -lt 10;$w++){$busy=$false;try{$busy=[bool](Get-NetTCPConnection -LocalPort " + LOCAL_AGENT_PORT + " -State Listen -EA SilentlyContinue)}catch{try{$busy=[bool](netstat -ano -p tcp 2>$null|Select-String ':" + LOCAL_AGENT_PORT + "\\s+.*LISTENING')}catch{}};if(-not $busy){break};Start-Sleep -Milliseconds 300}",
+    // CRITICAL: Wrap $f in double quotes so Windows usernames with spaces (e.g. 'C:\\Users\\Bindu Thomas\\...') never split -File!
+    "$quotedFile='\"'+$f+'\"'",
+    "$startErr='';try{Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$quotedFile) -ErrorAction Stop}catch{$startErr=$_.Exception.Message}",
+    "$h=$null;for($i=0;$i -lt 20;$i++){Start-Sleep -Milliseconds 500;try{$h=Invoke-RestMethod 'http://127.0.0.1:" + LOCAL_AGENT_PORT + "/health' -TimeoutSec 2 -UseBasicParsing;if($h -and $h.version -eq '" + AGENT_VERSION + "'){break}}catch{}}",
+    // Fallback if antivirus (Quick Heal / NPAV / McAfee) silently blocked -WindowStyle Hidden: retry in Minimized mode!
+    "if(-not $h -or $h.version -ne '" + AGENT_VERSION + "'){Write-Host 'Retrying background start (minimized mode)...' -ForegroundColor Yellow;try{Start-Process -FilePath $psExe -WindowStyle Minimized -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$quotedFile) -ErrorAction Stop}catch{if(-not $startErr){$startErr=$_.Exception.Message}};for($i=0;$i -lt 16;$i++){Start-Sleep -Milliseconds 500;try{$h=Invoke-RestMethod 'http://127.0.0.1:" + LOCAL_AGENT_PORT + "/health' -TimeoutSec 2 -UseBasicParsing;if($h -and $h.version -eq '" + AGENT_VERSION + "'){break}}catch{}}}",
+    "$r=$null;if($h -and $h.ok){for($j=0;$j -lt 12;$j++){try{$r=Invoke-RestMethod 'http://127.0.0.1:" + LOCAL_AGENT_PORT + "/status' -TimeoutSec 8 -UseBasicParsing;if($r -and $r.ok -and $r.cloudSynced){break}}catch{};Start-Sleep -Milliseconds 500}}",
+    "if($r -and $r.ok){if($r.cloudSynced){Write-Host \"[CONNECTED] Local + Cloud Sync v$($r.version) LIVE!\" -ForegroundColor Green}else{Write-Host \"[LOCAL OK] v$($r.version) - retrying cloud sync... ($($r.cloudError))\" -ForegroundColor Yellow};Write-Host \"[PRINTERS] Found $($r.printers.Count) physical printer(s):\" -ForegroundColor Cyan;$r.printers|ForEach-Object{Write-Host \"   -> $($_.name) [$($_.connectionType) | $($_.status)]\" -ForegroundColor White}}elseif($h -and $h.ok){Write-Host \"[CONNECTED] Printer Agent v$($h.version) is running on port " + LOCAL_AGENT_PORT + "!\" -ForegroundColor Green}else{Write-Host '[ERROR] Agent did not answer on port " + LOCAL_AGENT_PORT + ".' -ForegroundColor Red;if($startErr){Write-Host ('Start error: ' + $startErr) -ForegroundColor Red};try{$errs=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$null,[ref]$errs);if($errs){$errs|ForEach-Object{Write-Host $_.Message -ForegroundColor Red}}}catch{};$lf=Join-Path $d 'agent.log';if(Test-Path -LiteralPath $lf){Get-Content -LiteralPath $lf|Select-Object -Last 8|ForEach-Object{Write-Host ('  log> ' + $_) -ForegroundColor DarkYellow}}}",
   ].join(';');
 }
 
@@ -1053,19 +1126,20 @@ export async function buildWindowsOneLinePowerShell(config: ConnectorConfig): Pr
     ? `$b=[Convert]::FromBase64String('${b64}');$s=New-Object IO.StreamReader(New-Object IO.Compression.GzipStream((New-Object IO.MemoryStream(,$b)),[IO.Compression.CompressionMode]::Decompress));$c=$s.ReadToEnd()`
     : `$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))`;
 
-  return `$d=Join-Path $env:LOCALAPPDATA 'EaziPrints';New-Item -ItemType Directory -Path $d -Force|Out-Null;${decodeExpr};$f=Join-Path $d 'eaziprints-agent.ps1';Set-Content -Path $f -Value $c -Encoding ASCII;${buildWindowsInstallAndStartFooter()}`;
+  return `$ab=if($env:LOCALAPPDATA){$env:LOCALAPPDATA}elseif($env:APPDATA){$env:APPDATA}else{$env:TEMP};$d=Join-Path $ab 'EaziPrints';New-Item -ItemType Directory -Path $d -Force|Out-Null;${decodeExpr};$f=Join-Path $d 'eaziprints-agent.ps1';Set-Content -LiteralPath $f -Value $c -Encoding ASCII -Force;${buildWindowsInstallAndStartFooter()}`;
 }
 
 export async function buildWindowsCmdInstaller(config: ConnectorConfig): Promise<string> {
   const agentPs1 = buildWindowsAgentPs1(config).replace(/\r?\n/g, '\r\n');
   const bootstrapPs = [
-    "$t=Get-Content -Raw -LiteralPath $env:EP_SELF",
+    "$t=[IO.File]::ReadAllText($env:EP_SELF)",
     "$m='#__EAZIPRINTS_PS1_START__'",
     "$c=$t.Substring($t.LastIndexOf($m)+$m.Length).TrimStart()",
-    "$d=Join-Path $env:LOCALAPPDATA 'EaziPrints'",
+    "$ab=if($env:LOCALAPPDATA){$env:LOCALAPPDATA}elseif($env:APPDATA){$env:APPDATA}else{$env:TEMP}",
+    "$d=Join-Path $ab 'EaziPrints'",
     "New-Item -ItemType Directory -Path $d -Force|Out-Null",
     "$f=Join-Path $d 'eaziprints-agent.ps1'",
-    "Set-Content -Path $f -Value $c -Encoding ASCII",
+    "Set-Content -LiteralPath $f -Value $c -Encoding ASCII -Force",
     buildWindowsInstallAndStartFooter(),
   ].join(';');
 
@@ -1086,13 +1160,16 @@ export async function buildWindowsCmdInstaller(config: ConnectorConfig): Promise
     'title EaziPrints Printer Connector',
     'color 0B',
     'set "EP_SELF=%~f0"',
+    'set "PS_BIN=powershell.exe"',
+    'if exist "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" set "PS_BIN=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
     'echo ====================================================================',
     `echo            EAZIPRINTS PRINTER CONNECTOR v${AGENT_VERSION}`,
     'echo ====================================================================',
     'echo.',
     'echo Installing printer connector + Auto-Print engine...',
     'echo.',
-    `powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64Boot}`,
+    `"%PS_BIN%" -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64Boot}`,
+    'if errorlevel 9009 echo [ERROR] Windows PowerShell was not found on this PC.',
     'echo.',
     'echo Done! Return to your EaziPrints browser tab.',
     'pause',

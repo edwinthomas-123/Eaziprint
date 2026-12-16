@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { adminService, GlobalPlatformStats, PlatformAnnouncement } from '../services/adminService';
 import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord } from '../types';
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
@@ -41,6 +42,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [adminEmails, setAdminEmails] = useState<string[]>([]);
   const [announcement, setAnnouncement] = useState<PlatformAnnouncement | null>(null);
   const [loading, setLoading] = useState(true);
+  const [shopsCursor, setShopsCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreShops, setHasMoreShops] = useState(false);
+  const [loadingMoreShops, setLoadingMoreShops] = useState(false);
+  const [ordersCursor, setOrdersCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreOrders, setHasMoreOrders] = useState(false);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const [auditCursor, setAuditCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreAudit, setHasMoreAudit] = useState(false);
+  const [loadingMoreAudit, setLoadingMoreAudit] = useState(false);
 
   // Filters
   const [shopSearch, setShopSearch] = useState('');
@@ -127,19 +137,26 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const loadDashboard = async () => {
     setLoading(true);
     try {
-      const [st, sh, ord, logs, admins, ann] = await Promise.all([
-        adminService.getGlobalStats(),
-        adminService.getAllShops(),
-        adminService.getAllPrintOrders(0),
-        adminService.getPaymentAuditLogs(50),
+      const [shopsPage, ordersPage, auditPage, admins, ann] = await Promise.all([
+        adminService.getShopsPage(100),
+        adminService.getPrintOrdersPage(100),
+        adminService.getPaymentAuditLogsPage(50),
         adminService.getAdminEmails(),
         adminService.getAnnouncement()
       ]);
 
-      setStats(st);
-      setShops(sh);
-      setPrintOrders(ord);
-      setAuditLogs(logs);
+      setShops(shopsPage.items);
+      setShopsCursor(shopsPage.lastDoc);
+      setHasMoreShops(shopsPage.hasMore);
+
+      setPrintOrders(ordersPage.items);
+      setOrdersCursor(ordersPage.lastDoc);
+      setHasMoreOrders(ordersPage.hasMore);
+
+      setAuditLogs(auditPage.items);
+      setAuditCursor(auditPage.lastDoc);
+      setHasMoreAudit(auditPage.hasMore);
+
       setAdminEmails(admins);
       if (ann) {
         setAnnouncement(ann);
@@ -147,12 +164,67 @@ export function MasterAdmin({ user }: { user: User | null }) {
         setBroadcastActive(ann.active || false);
         setBroadcastType(ann.type || 'info');
       }
+
+      // Compute stats reusing already-fetched shops & orders (zero duplicate full scans)
+      const st = await adminService.getGlobalStats({
+        shops: shopsPage.items,
+        orders: ordersPage.items,
+      });
+      setStats(st);
     } catch (e) {
       console.error('Failed to load master admin dashboard:', e);
     } finally {
       setLoading(false);
     }
     loadMailStatus();
+  };
+
+  const handleLoadMoreShops = async () => {
+    if (!shopsCursor || loadingMoreShops) return;
+    setLoadingMoreShops(true);
+    try {
+      const page = await adminService.getShopsPage(100, shopsCursor);
+      setShops((prev) => {
+        const seen = new Set(prev.map((s) => s.id));
+        return [...prev, ...page.items.filter((s) => !seen.has(s.id))];
+      });
+      setShopsCursor(page.lastDoc);
+      setHasMoreShops(page.hasMore);
+    } finally {
+      setLoadingMoreShops(false);
+    }
+  };
+
+  const handleLoadMoreOrders = async () => {
+    if (!ordersCursor || loadingMoreOrders) return;
+    setLoadingMoreOrders(true);
+    try {
+      const page = await adminService.getPrintOrdersPage(100, ordersCursor);
+      setPrintOrders((prev) => {
+        const seen = new Set(prev.map((o) => o.id));
+        return [...prev, ...page.items.filter((o) => !seen.has(o.id))];
+      });
+      setOrdersCursor(page.lastDoc);
+      setHasMoreOrders(page.hasMore);
+    } finally {
+      setLoadingMoreOrders(false);
+    }
+  };
+
+  const handleLoadMoreAuditLogs = async () => {
+    if (!auditCursor || loadingMoreAudit) return;
+    setLoadingMoreAudit(true);
+    try {
+      const page = await adminService.getPaymentAuditLogsPage(50, auditCursor);
+      setAuditLogs((prev) => {
+        const seen = new Set(prev.map((l) => l.id));
+        return [...prev, ...page.items.filter((l) => !seen.has(l.id))];
+      });
+      setAuditCursor(page.lastDoc);
+      setHasMoreAudit(page.hasMore);
+    } finally {
+      setLoadingMoreAudit(false);
+    }
   };
 
   const getAdminHeaders = async () => {
@@ -1381,6 +1453,19 @@ export function MasterAdmin({ user }: { user: User | null }) {
                 </tbody>
               </table>
             </div>
+            {hasMoreShops && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={handleLoadMoreShops}
+                  disabled={loadingMoreShops}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 transition cursor-pointer disabled:opacity-60"
+                >
+                  {loadingMoreShops && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{loadingMoreShops ? 'Loading shops...' : 'Load More Shops'}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1782,6 +1867,19 @@ export function MasterAdmin({ user }: { user: User | null }) {
               </tbody>
             </table>
           </div>
+          {hasMoreOrders && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={handleLoadMoreOrders}
+                disabled={loadingMoreOrders}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 transition cursor-pointer disabled:opacity-60"
+              >
+                {loadingMoreOrders && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{loadingMoreOrders ? 'Loading orders...' : 'Load More Print Orders'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1967,6 +2065,19 @@ export function MasterAdmin({ user }: { user: User | null }) {
               </tbody>
             </table>
           </div>
+          {hasMoreAudit && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={handleLoadMoreAuditLogs}
+                disabled={loadingMoreAudit}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 transition cursor-pointer disabled:opacity-60"
+              >
+                {loadingMoreAudit && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{loadingMoreAudit ? 'Loading logs...' : 'Load More Audit Logs'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

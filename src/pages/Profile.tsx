@@ -1,6 +1,6 @@
 import { User } from 'firebase/auth';
 import { useEffect, useState, useRef } from 'react';
-import { collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, onSnapshot, getDocFromCache, getDocsFromCache } from 'firebase/firestore';
+import { collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch, onSnapshot, orderBy, limit, startAfter, documentId, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { db, logOut, handleFirestoreError, OperationType } from '../firebase';
 import { PrintOrder, Shop, UserProfile } from '../types';
 import { Link } from 'react-router-dom';
@@ -18,6 +18,12 @@ export function Profile({ user }: { user: User | null }) {
   const [activeTab, setActiveTab] = useState<'orders' | 'files'>('orders');
   const [editingBalance, setEditingBalance] = useState(false);
   const [customBalanceInput, setCustomBalanceInput] = useState('');
+  const [liveOrders, setLiveOrders] = useState<PrintOrder[]>([]);
+  const [olderOrders, setOlderOrders] = useState<PrintOrder[]>([]);
+  const [lastOrderCursor, setLastOrderCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreOrders, setHasMoreOrders] = useState(false);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const loadedShopIdsRef = useRef<Set<string>>(new Set());
 
   const handleSaveCustomBalance = async () => {
     if (!user || !profile) return;
@@ -45,10 +51,52 @@ export function Profile({ user }: { user: User | null }) {
     }
   }, []);
 
+  // Merge live top-25 orders with paginated older orders (deduplicated)
+  useEffect(() => {
+    const merged = new Map<string, PrintOrder>();
+    liveOrders.forEach((o) => {
+      if (o.id) merged.set(o.id, o);
+    });
+    olderOrders.forEach((o) => {
+      if (o.id && !merged.has(o.id)) merged.set(o.id, o);
+    });
+    const combined = Array.from(merged.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    setOrders(combined);
+
+    // Fetch ONLY the shops referenced by these orders (no full-collection shops read!)
+    const missingShopIds = Array.from(
+      new Set(combined.map((o) => o.shopId).filter((id): id is string => Boolean(id) && !loadedShopIdsRef.current.has(id)))
+    );
+    if (missingShopIds.length > 0) {
+      missingShopIds.forEach((id) => loadedShopIdsRef.current.add(id));
+      Promise.all(
+        missingShopIds.map(async (id) => {
+          try {
+            const snap = await getDoc(doc(db, 'shops', id));
+            return snap.exists() ? ({ id: snap.id, ...snap.data() } as Shop) : null;
+          } catch {
+            return null;
+          }
+        })
+      ).then((fetched) => {
+        const nextEntries: Record<string, Shop> = {};
+        fetched.forEach((s) => {
+          if (s?.id) nextEntries[s.id] = s;
+        });
+        if (Object.keys(nextEntries).length > 0) {
+          setShops((prev) => ({ ...prev, ...nextEntries }));
+        }
+      });
+    }
+  }, [liveOrders, olderOrders]);
+
   useEffect(() => {
     if (!user) return;
-    
-    async function loadWalletAndShops() {
+    setOlderOrders([]);
+    setLastOrderCursor(null);
+    setHasMoreOrders(false);
+
+    async function loadUserProfile() {
       try {
         setLoading(true);
         const userRef = doc(db, 'users', user!.uid);
@@ -62,72 +110,117 @@ export function Profile({ user }: { user: User | null }) {
           const offlineProfile: UserProfile = { uid: user!.uid, email: user!.email || '', walletBalance: 0, displayName: user!.displayName || user!.email?.split('@')[0] || 'User' };
           setProfile(offlineProfile);
         } else if (!userSnap.exists()) {
-           const newProfile: UserProfile = { uid: user!.uid, email: user!.email || '', walletBalance: 0 };
-           try {
-             await setDoc(userRef, newProfile);
-           } catch (setErr) {
-             console.warn("Could not write new profile:", setErr);
-           }
-           setProfile(newProfile);
+          const newProfile: UserProfile = { uid: user!.uid, email: user!.email || '', walletBalance: 0 };
+          try {
+            await setDoc(userRef, newProfile);
+          } catch (setErr) {
+            console.warn("Could not write new profile:", setErr);
+          }
+          setProfile(newProfile);
         } else {
-           setProfile(userSnap.data() as UserProfile);
+          setProfile(userSnap.data() as UserProfile);
         }
-        
-        const qShops = query(collection(db, 'shops'));
-        let shopsSnap;
-        try {
-          shopsSnap = await getDocs(qShops);
-        } catch (getDocsErr: any) {
-          if (getDocsErr.message?.toLowerCase().includes('offline') || getDocsErr.code === 'unavailable') {
-            try {
-              shopsSnap = await getDocsFromCache(qShops);
-            } catch (cacheErr) {
-              console.warn("Failed to get shops from cache:", cacheErr);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `users/${user!.uid}`);
+      }
+    }
+
+    loadUserProfile();
+
+    const PAGE_SIZE = 25;
+    const handleOrdersSnap = (snap: any, indexedMode: boolean) => {
+      const loaded: PrintOrder[] = [];
+      snap.forEach((d: any) => loaded.push({ id: d.id, ...d.data() } as PrintOrder));
+      loaded.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setLiveOrders(loaded);
+      if (indexedMode) {
+        setLastOrderCursor((prev) => prev || (snap.docs.length === PAGE_SIZE ? snap.docs[snap.docs.length - 1] : null));
+        if (!olderOrders.length) {
+          setHasMoreOrders(snap.docs.length === PAGE_SIZE);
+        }
+      } else {
+        setHasMoreOrders(false);
+      }
+      setLoading(false);
+
+      // Notifications for changes
+      snap.docChanges().forEach((change: any) => {
+        if (change.type === 'modified') {
+          const data = change.doc.data();
+          const oldStatus = prevOrders.current[change.doc.id];
+          if (oldStatus && oldStatus !== data.status) {
+            toast.success(`Order status: ${data.status}`);
+            if (Notification.permission === 'granted') {
+              new Notification('EaziPrints Order Update', { body: `Your order is now: ${data.status}` });
             }
           }
         }
-
-        const shopMap: Record<string, Shop> = {};
-        if (shopsSnap) {
-          shopsSnap.forEach(d => { shopMap[d.id] = { id: d.id, ...d.data() } as Shop; });
-        }
-        setShops(shopMap);
-      } catch(err) {
-        handleFirestoreError(err, OperationType.GET, 'users/shops');
-      }
-    }
-    
-    loadWalletAndShops();
-
-    const qOrders = query(collection(db, 'orders'), where('customerId', '==', user.uid));
-    const unsubscribe = onSnapshot(qOrders, (snap) => {
-      const loaded: PrintOrder[] = [];
-      snap.forEach(d => loaded.push({ id: d.id, ...d.data() } as PrintOrder));
-      loaded.sort((a, b) => b.createdAt - a.createdAt);
-      setOrders(loaded);
-      setLoading(false);
-      
-      // Notifications for changes
-      snap.docChanges().forEach(change => {
-         if (change.type === 'modified') {
-            const data = change.doc.data();
-            const oldStatus = prevOrders.current[change.doc.id];
-            if (oldStatus && oldStatus !== data.status) {
-               toast.success(`Order status: ${data.status}`);
-               if (Notification.permission === 'granted') {
-                 new Notification('EaziPrints Order Update', { body: `Your order is now: ${data.status}` });
-               }
-            }
-         }
-         prevOrders.current[change.doc.id] = change.doc.data().status;
+        prevOrders.current[change.doc.id] = change.doc.data().status;
       });
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'orders');
-      setLoading(false);
-    });
-    
-    return () => unsubscribe();
+    };
+
+    let activeUnsub: (() => void) | null = null;
+    const qOrders = query(
+      collection(db, 'orders'),
+      where('customerId', '==', user.uid),
+      orderBy('createdAt', 'desc'),
+      limit(PAGE_SIZE)
+    );
+    activeUnsub = onSnapshot(
+      qOrders,
+      (snap) => handleOrdersSnap(snap, true),
+      (error) => {
+        if (error?.code === 'failed-precondition' || /requires an index/i.test(String(error?.message || ''))) {
+          const qFallback = query(
+            collection(db, 'orders'),
+            where('customerId', '==', user.uid),
+            limit(PAGE_SIZE)
+          );
+          activeUnsub = onSnapshot(
+            qFallback,
+            (snap) => handleOrdersSnap(snap, false),
+            (fallbackErr) => {
+              handleFirestoreError(fallbackErr, OperationType.LIST, 'orders');
+              setLoading(false);
+            }
+          );
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, 'orders');
+        setLoading(false);
+      }
+    );
+
+    return () => {
+      if (activeUnsub) activeUnsub();
+    };
   }, [user]);
+
+  const handleLoadMoreOrders = async () => {
+    if (!user || !lastOrderCursor || loadingMoreOrders) return;
+    setLoadingMoreOrders(true);
+    try {
+      const PAGE_SIZE = 25;
+      const nextQuery = query(
+        collection(db, 'orders'),
+        where('customerId', '==', user.uid),
+        orderBy('createdAt', 'desc'),
+        startAfter(lastOrderCursor),
+        limit(PAGE_SIZE + 1)
+      );
+      const snap = await getDocs(nextQuery);
+      const hasMore = snap.docs.length > PAGE_SIZE;
+      const docs = hasMore ? snap.docs.slice(0, PAGE_SIZE) : snap.docs;
+      const nextOrders = docs.map((d) => ({ id: d.id, ...d.data() } as PrintOrder));
+      setOlderOrders((prev) => [...prev, ...nextOrders]);
+      setLastOrderCursor(docs.length > 0 ? docs[docs.length - 1] : null);
+      setHasMoreOrders(hasMore);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'orders');
+    } finally {
+      setLoadingMoreOrders(false);
+    }
+  };
 
   const handleCancelOrder = async (order: PrintOrder) => {
     if (!user || !profile || !order.id) return;
@@ -136,15 +229,15 @@ export function Profile({ user }: { user: User | null }) {
     
     setCancellingId(order.id);
     try {
-      // Refund to wallet
-      const newBalance = profile.walletBalance + order.price;
-      await setDoc(doc(db, 'users', user.uid), { walletBalance: newBalance }, { merge: true });
+      const newBalance = (profile.walletBalance || 0) + (order.price || 0);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'users', user.uid), { walletBalance: newBalance }, { merge: true });
+      batch.update(doc(db, 'orders', order.id), { status: 'Cancelled', updatedAt: Date.now() });
+      await batch.commit();
+
       setProfile({ ...profile, walletBalance: newBalance });
-      
-      // Update order status
-      await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled' });
-      
-      setOrders(orders.map(o => o.id === order.id ? { ...o, status: 'Cancelled' } : o));
+      setLiveOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'Cancelled' } : o));
+      setOlderOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'Cancelled' } : o));
       toast.success("Order cancelled. Amount refunded to wallet.");
     } catch (e) {
       console.error(e);
@@ -491,6 +584,19 @@ export function Profile({ user }: { user: User | null }) {
                 </div>
               );
             })}
+            {hasMoreOrders && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={handleLoadMoreOrders}
+                  disabled={loadingMoreOrders}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 shadow-xs transition cursor-pointer disabled:opacity-60"
+                >
+                  {loadingMoreOrders && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{loadingMoreOrders ? 'Loading...' : 'Load Older Orders'}</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

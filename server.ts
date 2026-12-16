@@ -468,6 +468,63 @@ async function deleteFirestoreDoc(collectionName: string, docId: string, authTok
   }
 }
 
+async function commitFirestoreBatch(
+  ops: Array<{ collectionName: string; docId: string; fields: Record<string, any> }>,
+  authToken?: string
+): Promise<boolean> {
+  if (!ops.length) return true;
+  try {
+    const projectId = config.projectId;
+    const dbId = config.firestoreDatabaseId || '(default)';
+    const apiKey = config.apiKey;
+    if (!projectId || !apiKey) return false;
+
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:commit?key=${apiKey}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+
+    const CHUNK_SIZE = 450;
+    for (let start = 0; start < ops.length; start += CHUNK_SIZE) {
+      const slice = ops.slice(start, start + CHUNK_SIZE);
+      const writes = slice.map((op) => {
+        const encodedFields: any = {};
+        const fieldPaths: string[] = [];
+        for (const [key, value] of Object.entries(op.fields)) {
+          if (value !== undefined) {
+            encodedFields[key] = encodeFirestoreValue(value);
+            fieldPaths.push(key);
+          }
+        }
+        return {
+          update: {
+            name: `projects/${projectId}/databases/${dbId}/documents/${op.collectionName}/${op.docId}`,
+            fields: encodedFields,
+          },
+          updateMask: { fieldPaths },
+        };
+      });
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ writes }),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn(`[Firestore REST commit error] (${res.status}):`, errText.slice(0, 300));
+        return false;
+      }
+    }
+    return true;
+  } catch (err: any) {
+    console.warn('[Firestore REST commit exception]:', err?.message || err);
+    return false;
+  }
+}
+
 function hashAdminDeletePassword(password: string): { salt: string; hash: string } {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -484,7 +541,7 @@ function verifyAdminDeletePasswordHash(password: string, salt: string, expectedH
   }
 }
 
-async function queryFirestoreOrders(shopId: string, minCreatedAt?: number): Promise<any[]> {
+async function queryFirestoreOrders(shopId: string, minCreatedAt?: number, limitCount: number = 300, authToken?: string): Promise<any[]> {
   try {
     const projectId = config.projectId;
     const dbId = config.firestoreDatabaseId || '(default)';
@@ -492,6 +549,11 @@ async function queryFirestoreOrders(shopId: string, minCreatedAt?: number): Prom
     if (!projectId || !apiKey) return [];
 
     const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+
     const filters: any[] = [
       {
         fieldFilter: {
@@ -512,23 +574,45 @@ async function queryFirestoreOrders(shopId: string, minCreatedAt?: number): Prom
       });
     }
 
-    const where = filters.length === 1 ? filters[0] : {
+    const whereClause = filters.length === 1 ? filters[0] : {
       compositeFilter: {
         op: 'AND',
         filters
       }
     };
 
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         structuredQuery: {
           from: [{ collectionId: 'orders' }],
-          where
+          where: whereClause,
+          orderBy: [
+            {
+              field: { fieldPath: 'createdAt' },
+              direction: minCreatedAt ? 'ASCENDING' : 'DESCENDING',
+            }
+          ],
+          limit: limitCount,
         }
       })
     });
+
+    // Fallback to single-field equality query if composite index is not yet deployed in Firebase
+    if (res.status === 400) {
+      res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'orders' }],
+            where: filters[0],
+            limit: limitCount,
+          }
+        })
+      });
+    }
 
     if (!res.ok) {
       return [];
@@ -536,15 +620,18 @@ async function queryFirestoreOrders(shopId: string, minCreatedAt?: number): Prom
 
     const results = await res.json();
     if (!Array.isArray(results)) return [];
-    return results
+    const docs = results
       .filter((r: any) => r.document)
       .map((r: any) => decodeFirestoreDoc(r.document));
+    return minCreatedAt
+      ? docs.filter((d: any) => Number(d.createdAt || 0) >= minCreatedAt)
+      : docs;
   } catch (err: any) {
     return [];
   }
 }
 
-async function runFirestoreQuery(collectionName: string, fieldPath: string, stringValue: string): Promise<any[]> {
+async function runFirestoreQuery(collectionName: string, fieldPath: string, stringValue: string, limitCount: number = 100): Promise<any[]> {
   try {
     const projectId = config.projectId;
     const dbId = config.firestoreDatabaseId || '(default)';
@@ -564,7 +651,8 @@ async function runFirestoreQuery(collectionName: string, fieldPath: string, stri
               op: 'EQUAL',
               value: { stringValue }
             }
-          }
+          },
+          limit: limitCount,
         }
       })
     });
@@ -580,7 +668,7 @@ async function runFirestoreQuery(collectionName: string, fieldPath: string, stri
   }
 }
 
-async function queryFirestorePendingOrders(shopId: string): Promise<any[]> {
+async function queryFirestorePendingOrders(shopId: string, limitCount: number = 50): Promise<any[]> {
   try {
     const projectId = config.projectId;
     const dbId = config.firestoreDatabaseId || '(default)';
@@ -614,7 +702,14 @@ async function queryFirestorePendingOrders(shopId: string): Promise<any[]> {
                 }
               ]
             }
-          }
+          },
+          orderBy: [
+            {
+              field: { fieldPath: 'createdAt' },
+              direction: 'DESCENDING',
+            }
+          ],
+          limit: limitCount,
         }
       })
     });
@@ -850,7 +945,7 @@ async function getShopPaymentCredentials(shopId: string, preloadedShop?: any) {
   };
 }
 
-async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100): Promise<any[]> {
+async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100, authToken?: string): Promise<any[]> {
   try {
     const projectId = config.projectId;
     const dbId = config.firestoreDatabaseId || '(default)';
@@ -858,8 +953,13 @@ async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100
     if (!projectId || !apiKey) return [];
 
     const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents:runQuery?key=${apiKey}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
     const structuredQuery: any = {
       from: [{ collectionId: 'payment_audit_logs' }],
+      orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
       limit: limitCount
     };
 
@@ -875,7 +975,7 @@ async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ structuredQuery })
     });
 
@@ -884,8 +984,7 @@ async function queryFirestoreAuditLogs(shopId?: string, limitCount: number = 100
     if (!Array.isArray(results)) return [];
     return results
       .filter((r: any) => r.document)
-      .map((r: any) => decodeFirestoreDoc(r.document))
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      .map((r: any) => decodeFirestoreDoc(r.document));
   } catch (err: any) {
     return [];
   }
@@ -1265,10 +1364,12 @@ export function createApiApp(): express.Express {
 
     // 2. Enforce strictly against Firestore orders for this shop (keep newest 5, purge older)
     try {
-      const orders = await queryFirestoreOrders(shopId);
+      const orders = await queryFirestoreOrders(shopId, undefined, 100);
       if (orders.length > MAX_RETAINED_ORDERS_PER_SHOP) {
         orders.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
         const olderOrders = orders.slice(MAX_RETAINED_ORDERS_PER_SHOP);
+        const batchOps: Array<{ collectionName: string; docId: string; fields: Record<string, any> }> = [];
+        const purgeTime = Date.now();
 
         for (const ord of olderOrders) {
           deletedFiles += deleteOrderFilesFromDisk(ord.files, ord.id);
@@ -1291,13 +1392,21 @@ export function createApiApp(): express.Express {
                   previewPages: [],
                 }))
               : [];
-            await updateFirestoreDoc('orders', ord.id, {
-              files: cleanedFiles,
-              filesPurged: true,
-              filesPurgedAt: Date.now(),
+            batchOps.push({
+              collectionName: 'orders',
+              docId: ord.id,
+              fields: {
+                files: cleanedFiles,
+                filesPurged: true,
+                filesPurgedAt: purgeTime,
+              },
             });
             purgedOrders += 1;
           }
+        }
+
+        if (batchOps.length > 0) {
+          await commitFirestoreBatch(batchOps);
         }
       }
     } catch (err: any) {
@@ -4109,7 +4218,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.json({ success: true, checked: 0, reconciledOrderIds: [] });
       }
       const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
-      const recentOrders = await queryFirestoreOrders(shopId, twoHoursAgo);
+      const recentOrders = await queryFirestoreOrders(shopId, twoHoursAgo, 300, (req as any).authToken);
       const candidates = recentOrders
         .filter(
           (ord: any) =>
@@ -4151,7 +4260,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.get('/api/shops/:shopId/payment-audit-logs', authenticateShopOwner, async (req, res) => {
     try {
       const { shopId } = req.params;
-      const logs = await queryFirestoreAuditLogs(shopId, 50);
+      const logs = await queryFirestoreAuditLogs(shopId, 50, (req as any).authToken);
       res.json({ success: true, logs });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -4856,7 +4965,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         updatedAt: now
       };
 
-      // Atomically decrement stock in memory & Firestore
+      // Atomically decrement product stock and persist store order in a single batch commit
+      const checkoutBatchOps: Array<{ collectionName: string; docId: string; fields: Record<string, any> }> = [];
       for (const item of validatedItems) {
         const prod = storeProductsCache.get(item.productId);
         if (prod) {
@@ -4865,23 +4975,27 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           prod.salesCount = (prod.salesCount || 0) + item.quantity;
           storeProductsCache.set(item.productId, prod);
 
-          try {
-            await updateFirestoreDoc('store_products', item.productId, {
+          checkoutBatchOps.push({
+            collectionName: 'store_products',
+            docId: item.productId,
+            fields: {
               stock: nextStock,
               salesCount: prod.salesCount,
-              updatedAt: now
-            });
-          } catch (e) {
-            console.warn('Failed to update product stock in Firestore:', e);
-          }
+              updatedAt: now,
+            },
+          });
         }
       }
+      checkoutBatchOps.push({
+        collectionName: 'store_orders',
+        docId: orderId,
+        fields: newStoreOrder,
+      });
 
-      // Persist order in Firestore
-      try {
-        await updateFirestoreDoc('store_orders', orderId, newStoreOrder, authToken);
-      } catch (e) {
-        console.warn('Could not persist store order to Firestore REST, caching locally:', e);
+      const batchOk = await commitFirestoreBatch(checkoutBatchOps, authToken);
+      if (!batchOk) {
+        // Fallback so authenticated customer order creation still succeeds if product stock update requires admin
+        await updateFirestoreDoc('store_orders', orderId, newStoreOrder, authToken).catch(() => {});
       }
       storeOrdersCache.set(orderId, newStoreOrder);
 
@@ -5001,6 +5115,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         notes: notes || ''
       };
 
+      const statusBatchOps: Array<{ collectionName: string; docId: string; fields: Record<string, any> }> = [];
       if (orderStatus) {
         const prevStatus = order.orderStatus;
         updates.orderStatus = orderStatus;
@@ -5008,7 +5123,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         updates[`statusTimestamps.${timestampKey}`] = now;
         auditEntry.action = `ORDER_STATUS_CHANGED: ${prevStatus} -> ${orderStatus}`;
 
-        // Restore stock if order is cancelled
+        // Restore stock atomically if order is cancelled
         if (orderStatus === 'CANCELLED' && prevStatus !== 'CANCELLED') {
           if (Array.isArray(order.items)) {
             for (const item of order.items) {
@@ -5016,11 +5131,11 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               if (prod) {
                 prod.stock = (prod.stock || 0) + item.quantity;
                 storeProductsCache.set(item.productId, prod);
-                try {
-                  await updateFirestoreDoc('store_products', item.productId, { stock: prod.stock });
-                } catch (e) {
-                  // ignore
-                }
+                statusBatchOps.push({
+                  collectionName: 'store_products',
+                  docId: item.productId,
+                  fields: { stock: prod.stock, updatedAt: now },
+                });
               }
             }
           }
@@ -5050,11 +5165,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const mergedOrder = { ...order, ...updates };
       storeOrdersCache.set(orderId, mergedOrder);
 
-      try {
-        await updateFirestoreDoc('store_orders', orderId, updates);
-      } catch (e) {
-        console.warn('Failed to update store order in Firestore:', e);
-      }
+      statusBatchOps.push({
+        collectionName: 'store_orders',
+        docId: orderId,
+        fields: updates,
+      });
+
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      await commitFirestoreBatch(statusBatchOps, bearerToken);
 
       res.json({ success: true, order: mergedOrder });
     } catch (e: any) {
@@ -5066,31 +5185,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.post('/api/store/seed-demo', async (req, res) => {
     try {
       const { DEMO_STORE_PRODUCTS, DEFAULT_STORE_CATEGORIES, DEFAULT_STORE_SUPPLIERS } = await import('./src/data/storeSeedData.js');
-      
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      const seedOps: Array<{ collectionName: string; docId: string; fields: Record<string, any> }> = [];
+
       for (const cat of DEFAULT_STORE_CATEGORIES) {
-        try {
-          await updateFirestoreDoc('store_categories', cat.id, cat);
-        } catch (e) {
-          // ignore
-        }
+        seedOps.push({ collectionName: 'store_categories', docId: cat.id, fields: cat });
       }
-
       for (const sup of DEFAULT_STORE_SUPPLIERS) {
-        try {
-          await updateFirestoreDoc('store_suppliers', sup.id, sup);
-        } catch (e) {
-          // ignore
-        }
+        seedOps.push({ collectionName: 'store_suppliers', docId: sup.id, fields: sup });
       }
-
       for (const prod of DEMO_STORE_PRODUCTS) {
         storeProductsCache.set(prod.id, prod);
-        try {
-          await updateFirestoreDoc('store_products', prod.id, prod);
-        } catch (e) {
-          // ignore
-        }
+        seedOps.push({ collectionName: 'store_products', docId: prod.id, fields: prod });
       }
+
+      await commitFirestoreBatch(seedOps, bearerToken);
 
       res.json({ success: true, count: DEMO_STORE_PRODUCTS.length });
     } catch (e: any) {

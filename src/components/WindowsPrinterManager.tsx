@@ -786,7 +786,7 @@ export function WindowsPrinterManager({
                 </div>
               </div>
               <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg whitespace-nowrap">
-                Windows 10 / 11
+                Windows 7 / 8 / 10 / 11
               </span>
             </div>
 

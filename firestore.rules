@@ -2,13 +2,40 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =====================================================
+    // GLOBAL PRIMITIVES & IDENTITY HELPERS
+    // =====================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 200;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+
     function isSuperAdmin() {
-      return isAuthenticated() && (
+      return isVerifiedUser() && (
         request.auth.token.email.lower() == 'edwinmoothedan2006@gmail.com' ||
         exists(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower()))
       );
@@ -22,194 +49,468 @@ service cloud.firestore {
       return isOwner(shopId) || (
         isAuthenticated() &&
         resource != null &&
-        resource.data.ownerId == request.auth.uid
+        existing().ownerId == request.auth.uid
       );
     }
 
+    // =====================================================
+    // VALIDATION BLUEPRINTS
+    // =====================================================
     function hasValidPaidPlanProof() {
       return (
-        !('plan' in request.resource.data) ||
-        request.resource.data.plan == 'free' ||
+        !('plan' in incoming()) ||
+        incoming().plan == 'free' ||
         (
-          'subscription' in request.resource.data &&
-          request.resource.data.subscription is map &&
-          request.resource.data.subscription.serverProof is string &&
-          request.resource.data.subscription.serverProof.size() == 64 &&
-          request.resource.data.subscription.razorpayPaymentId is string &&
-          request.resource.data.subscription.razorpayPaymentId.size() > 5
+          'subscription' in incoming() &&
+          incoming().subscription is map &&
+          incoming().subscription.serverProof is string &&
+          incoming().subscription.serverProof.size() == 64 &&
+          incoming().subscription.razorpayPaymentId is string &&
+          incoming().subscription.razorpayPaymentId.size() > 5 &&
+          incoming().subscription.razorpayPaymentId.size() <= 80
         )
       );
     }
 
-    // Shops collection:
-    // Publicly readable for customer discovery & QR kiosk.
-    // Strictly locked against unauthorized edits, UPI hijacking, or unpaid plan tampering.
-    match /shops/{shopId} {
-      allow read: if true;
+    function isValidUserPayload(data, userId) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'walletBalance', 'photoURL', 'updatedAt', 'createdAt']) &&
+        (!('uid' in data) || (data.uid is string && data.uid == userId && data.uid.size() <= 128)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 160)) &&
+        (!('walletBalance' in data) || (data.walletBalance is number && data.walletBalance >= 0 && data.walletBalance <= 100000)) &&
+        (!('photoURL' in data) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 1000)) &&
+        (!('createdAt' in data) || data.createdAt is number) &&
+        (!('updatedAt' in data) || data.updatedAt is number);
+    }
 
-      allow create: if isSuperAdmin() || (
-        isOwner(shopId) &&
-        (!('ownerId' in request.resource.data) || request.resource.data.ownerId == request.auth.uid) &&
-        (!('plan' in request.resource.data) || request.resource.data.plan == 'free') &&
-        !('testDemoUntil' in request.resource.data) &&
-        !('approvedBy' in request.resource.data) &&
-        !('approvedAt' in request.resource.data) &&
-        !('settlementHistory' in request.resource.data) &&
-        !('businessPlusPrice' in request.resource.data)
-      );
-
-      allow update: if isSuperAdmin() || (
-        isShopOwnerDoc(shopId) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'status',
-          'approvedAt',
-          'approvedBy',
-          'rejectionReason',
-          'testDemoUntil',
-          'settlementHistory',
-          'businessPlusPrice'
+    function isValidShopPayload(data) {
+      return data.keys().hasOnly([
+          'id', 'name', 'ownerId', 'phone', 'email', 'address', 'city', 'district', 'pinCode',
+          'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
+          'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
+          'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt', 'pricing',
+          'plan', 'subscription', 'businessPlusPrice', 'status', 'approvedAt', 'approvedBy',
+          'rejectionReason', 'isOpen', 'rating', 'testDemoUntil', 'settlementHistory',
+          'adminVerificationRequest', 'adminRequestDismissedId', 'autoPrintEnabled',
+          'bridgeOnline', 'lastBridgePing', 'createdAt', 'updatedAt'
         ]) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 160)) &&
+        (!('ownerId' in data) || (data.ownerId is string && isValidId(data.ownerId))) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 500)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('district' in data) || (data.district is string && data.district.size() <= 120)) &&
+        (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 12)) &&
+        (!('mapLink' in data) || (data.mapLink is string && data.mapLink.size() <= 1000)) &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('upiName' in data) || (data.upiName is string && data.upiName.size() <= 160)) &&
+        (!('razorpayKeyId' in data) || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 80)) &&
+        (!('isOpen' in data) || data.isOpen is bool) &&
+        (!('razorpayEnabled' in data) || data.razorpayEnabled is bool) &&
+        (!('services' in data) || (data.services is list && data.services.size() <= 20)) &&
+        (!('paperSizes' in data) || (data.paperSizes is list && data.paperSizes.size() <= 10)) &&
+        (!('printers' in data) || (data.printers is list && data.printers.size() <= 25)) &&
+        (!('workingDays' in data) || (data.workingDays is list && data.workingDays.size() <= 7)) &&
+        (!('plan' in data) || (data.plan is string && data.plan in ['free', 'starter', 'business', 'business_annual', 'business_plus'])) &&
+        (!('status' in data) || (data.status is string && data.status in ['pending', 'approved', 'rejected']));
+    }
+
+    function isValidOrderPayload(data) {
+      return data.keys().hasAll(['shopId', 'status', 'price', 'token', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'shopId', 'customerId', 'status', 'paymentStatus', 'paymentMode',
+          'settlementStatus', 'settledAt', 'settlementBatchId', 'settlementReference', 'settledBy',
+          'price', 'estimatedPrice', 'shopNetAmount', 'platformFeeAmount', 'amountPaid',
+          'token', 'files', 'settings', 'createdAt', 'updatedAt', 'paidAt',
+          'paymentMethod', 'razorpayOrderId', 'razorpayPaymentId', 'razorpayMerchantId',
+          'paymentInitiatedAt', 'paymentProof', 'testModeNoPayment',
+          'refundStatus', 'refundedAt',
+          'stagedPageDocIds', 'stagedPrintGroups', 'stagedCopiesForDriver',
+          'printJobDispatched', 'printJobId', 'printJobQueuedAt',
+          'autoPrinted', 'printedAt', 'printedOnPrinter', 'autoPrintError',
+          'filesPurged', 'filesPurgedAt', 'printedFiles'
+        ]) &&
+        isValidId(data.shopId) &&
+        (!('customerId' in data) || (data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128)) &&
+        data.status is string &&
+        data.status in ['Uploaded', 'Waiting', 'Payment Complete', 'Printing Started', 'Printing Completed', 'Ready for Pickup', 'Completed', 'Cancelled'] &&
+        data.price is number && data.price >= 0 && data.price <= 500000 &&
+        data.token is string && data.token.size() >= 1 && data.token.size() <= 24 &&
+        data.createdAt is number &&
+        (!('files' in data) || (data.files is list && data.files.size() <= 50)) &&
+        (!('stagedPageDocIds' in data) || (data.stagedPageDocIds is list && data.stagedPageDocIds.size() <= 60)) &&
+        (!('stagedPrintGroups' in data) || (data.stagedPrintGroups is list && data.stagedPrintGroups.size() <= 20));
+    }
+
+    function isValidStoreOrderPayload(data) {
+      return data.keys().hasAll(['orderNumber', 'subtotal', 'totalAmount', 'orderStatus', 'paymentMethod', 'paymentStatus', 'createdAt']) &&
+        data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 64 &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 1000000 &&
+        data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1000000 &&
+        data.orderStatus is string && data.orderStatus.size() <= 40 &&
+        data.paymentMethod is string && data.paymentMethod.size() <= 40 &&
+        data.paymentStatus is string && data.paymentStatus.size() <= 40 &&
+        data.createdAt is number &&
+        (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128)) &&
+        (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 128)) &&
+        (!('items' in data) || (data.items is list && data.items.size() <= 50));
+    }
+
+    function isValidDeviceSessionPayload(data, docId) {
+      return (
+        // 1. Desktop login pairing codes: EZ-XXXX
         (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['plan', 'subscription']) ||
-          hasValidPaidPlanProof()
+          docId.matches('^EZ-[0-9]{4}$') &&
+          data.keys().hasOnly(['code', 'status', 'uid', 'email', 'displayName', 'photoURL', 'oauthIdToken', 'idToken', 'firebaseIdToken', 'accessToken', 'createdAt', 'approvedAt', 'updatedAt']) &&
+          (!('code' in data) || (data.code is string && data.code == docId)) &&
+          (!('status' in data) || (data.status is string && data.status in ['pending', 'approved'])) &&
+          (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+          (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+          (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 160)) &&
+          (!('photoURL' in data) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 1000)) &&
+          (!('oauthIdToken' in data) || data.oauthIdToken == null || (data.oauthIdToken is string && data.oauthIdToken.size() <= 8192)) &&
+          (!('idToken' in data) || data.idToken == null || (data.idToken is string && data.idToken.size() <= 8192)) &&
+          (!('firebaseIdToken' in data) || data.firebaseIdToken == null || (data.firebaseIdToken is string && data.firebaseIdToken.size() <= 8192)) &&
+          (!('accessToken' in data) || data.accessToken == null || (data.accessToken is string && data.accessToken.size() <= 4096))
+        ) ||
+        // 2. Shop printer relay document: relay_<shopId>
+        (
+          docId.matches('^relay_[a-zA-Z0-9_\\-]+$') &&
+          data.keys().hasOnly([
+            'shopId', 'online', 'printerName', 'printers', 'printersJson', 'printerStatuses', 'activePrinter',
+            'agentVersion', 'version', 'heartbeatAt', 'lastPing',
+            'orderJobJson', 'orderQueueJson', 'testJobJson',
+            'lastTestDoneId', 'lastTestMessage', 'lastOrderDoneId', 'lastOrderMessage', 'lastOrderError',
+            'completedJobs', 'lastError', 'updatedAt', 'createdAt', 'platform', 'osVersion', 'hostName'
+          ]) &&
+          (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 128)) &&
+          (!('online' in data) || data.online is bool) &&
+          (!('printerName' in data) || (data.printerName is string && data.printerName.size() <= 200)) &&
+          (!('agentVersion' in data) || (data.agentVersion is string && data.agentVersion.size() <= 32)) &&
+          (!('version' in data) || (data.version is string && data.version.size() <= 32)) &&
+          (!('printersJson' in data) || (data.printersJson is string && data.printersJson.size() <= 200000)) &&
+          (!('testJobJson' in data) || (data.testJobJson is string && data.testJobJson.size() <= 20000)) &&
+          (!('orderJobJson' in data) || (data.orderJobJson is string && data.orderJobJson.size() <= 250000)) &&
+          (!('orderQueueJson' in data) || (data.orderQueueJson is string && data.orderQueueJson.size() <= 600000)) &&
+          (!('printers' in data) || (data.printers is list && data.printers.size() <= 30))
+        ) ||
+        // 3. Staged/dispatched 300-DPI printable page chunk: pjob_*
+        (
+          docId.matches('^pjob_[a-zA-Z0-9_\\-]+$') &&
+          data.keys().hasAll(['data', 'shopId', 'createdAt']) &&
+          data.keys().hasOnly(['data', 'orderId', 'shopId', 'groupIndex', 'staged', 'createdAt']) &&
+          data.data is string && data.data.size() >= 1 && data.data.size() <= 1040000 &&
+          data.shopId is string && data.shopId.size() <= 128 &&
+          (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 128)) &&
+          data.createdAt is number
+        )
+      );
+    }
+
+    // =====================================================
+    // SHOPS COLLECTION
+    // =====================================================
+    match /shops/{shopId} {
+      allow list: if true;
+      allow get: if isValidId(shopId);
+
+      allow create: if isValidId(shopId) && isValidShopPayload(incoming()) && (
+        isSuperAdmin() || (
+          isOwner(shopId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == request.auth.uid) &&
+          (!('plan' in incoming()) || incoming().plan == 'free') &&
+          (!('status' in incoming()) || incoming().status == 'pending') &&
+          !('testDemoUntil' in incoming()) &&
+          !('approvedBy' in incoming()) &&
+          !('approvedAt' in incoming()) &&
+          !('settlementHistory' in incoming()) &&
+          !('businessPlusPrice' in incoming())
         )
       );
 
-      allow delete: if isSuperAdmin();
+      allow update: if isValidId(shopId) && isValidShopPayload(incoming()) && (
+        isSuperAdmin() || (
+          isShopOwnerDoc(shopId) &&
+          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          !incoming().diff(existing()).affectedKeys().hasAny([
+            'status',
+            'approvedAt',
+            'approvedBy',
+            'rejectionReason',
+            'testDemoUntil',
+            'settlementHistory',
+            'businessPlusPrice'
+          ]) &&
+          (
+            !incoming().diff(existing()).affectedKeys().hasAny(['plan', 'subscription']) ||
+            hasValidPaidPlanProof()
+          )
+        )
+      );
+
+      allow delete: if isValidId(shopId) && isSuperAdmin();
     }
 
-    // Orders collection:
-    // Readable by order token / shop dashboard.
-    // Blocks forged PAID/free-demo creation and blocks unauthorized settlement tampering.
+    // =====================================================
+    // ORDERS COLLECTION
+    // Strictly scoped list queries; role-tiered updates with schema & proof guards
+    // =====================================================
     match /orders/{orderId} {
-      allow read: if true;
+      allow list: if isSuperAdmin() || (
+        isAuthenticated() && (
+          existing().customerId == request.auth.uid ||
+          existing().shopId == request.auth.uid
+        )
+      );
 
-      allow create: if isSuperAdmin() || (
-        request.resource.data.shopId is string &&
-        request.resource.data.settlementStatus != 'SETTLED' &&
-        (
+      allow get: if isValidId(orderId);
+
+      allow create: if isValidId(orderId) && isValidOrderPayload(incoming()) && (
+        isSuperAdmin() || (
+          (!isAuthenticated() || !('customerId' in incoming()) || incoming().customerId == request.auth.uid || incoming().customerId.matches('^guest_[a-zA-Z0-9_\\-]+$')) &&
+          (!('settlementStatus' in incoming()) || incoming().settlementStatus != 'SETTLED') &&
           (
-            request.resource.data.paymentStatus == 'PAYMENT_PENDING' &&
-            request.resource.data.status == 'Waiting' &&
-            (!('testModeNoPayment' in request.resource.data) || request.resource.data.testModeNoPayment == false)
-          ) ||
-          (
-            request.resource.data.testModeNoPayment == true &&
-            request.resource.data.paymentProof is string &&
-            request.resource.data.paymentProof.size() == 64
+            (
+              incoming().paymentStatus == 'PAYMENT_PENDING' &&
+              incoming().status == 'Waiting' &&
+              (!('testModeNoPayment' in incoming()) || incoming().testModeNoPayment == false)
+            ) ||
+            (
+              incoming().testModeNoPayment == true &&
+              incoming().paymentProof is string &&
+              incoming().paymentProof.size() == 64
+            )
           )
         )
       );
 
-      allow update: if isSuperAdmin() || (
-        // Never allow non-admin to mark settlements as SETTLED
-        (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['settlementStatus', 'settledAt', 'settlementBatchId', 'settledBy']) ||
-          request.resource.data.settlementStatus != 'SETTLED'
-        ) &&
-        // Transitioning paymentStatus to PAID strictly requires a 64-char server paymentProof
-        (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paymentStatus']) ||
-          request.resource.data.paymentStatus != 'PAID' ||
+      allow update: if isValidId(orderId) && isValidOrderPayload(incoming()) && (
+        isSuperAdmin() || (
+          incoming().shopId == existing().shopId &&
+          incoming().createdAt == existing().createdAt &&
+          (!('customerId' in existing()) || incoming().customerId == existing().customerId) &&
+          // Never allow non-admin to mark settlements as SETTLED
           (
-            request.resource.data.paymentProof is string &&
-            request.resource.data.paymentProof.size() == 64
+            !incoming().diff(existing()).affectedKeys().hasAny(['settlementStatus', 'settledAt', 'settlementBatchId', 'settlementReference', 'settledBy']) ||
+            incoming().settlementStatus != 'SETTLED'
+          ) &&
+          // Transitioning paymentStatus to PAID strictly requires a 64-char server paymentProof
+          (
+            !incoming().diff(existing()).affectedKeys().hasAny(['paymentStatus']) ||
+            incoming().paymentStatus != 'PAID' ||
+            (incoming().paymentProof is string && incoming().paymentProof.size() == 64)
+          ) &&
+          // Never allow enabling testModeNoPayment after creation
+          (
+            !incoming().diff(existing()).affectedKeys().hasAny(['testModeNoPayment']) ||
+            incoming().testModeNoPayment == false
+          ) &&
+          (
+            // Tier 1: Shop Owner managing fulfillment & printing status
+            (
+              isAuthenticated() &&
+              existing().shopId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'printJobDispatched', 'printJobId', 'printJobQueuedAt',
+                'autoPrinted', 'printedAt', 'printedOnPrinter', 'autoPrintError',
+                'printedFiles', 'updatedAt'
+              ])
+            ) ||
+            // Tier 2: Signed-in Customer cancelling unpaid/waiting order, clearing own file links, or attaching dispatch state
+            (
+              isAuthenticated() &&
+              existing().customerId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'files', 'stagedPageDocIds', 'stagedPrintGroups', 'stagedCopiesForDriver',
+                'printJobDispatched', 'printJobId', 'printJobQueuedAt',
+                'autoPrinted', 'printedAt', 'printedOnPrinter', 'updatedAt'
+              ]) &&
+              (
+                !incoming().diff(existing()).affectedKeys().hasAny(['status']) ||
+                incoming().status == 'Cancelled' ||
+                (incoming().status == 'Printing Started' && existing().paymentStatus == 'PAID')
+              )
+            ) ||
+            // Tier 3: Server payment/webhook/retention & local printer agent transitions (exact unguessable orderId)
+            (
+              !isAuthenticated() &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'paymentStatus', 'paidAt', 'paymentMethod',
+                'razorpayPaymentId', 'razorpayOrderId', 'razorpayMerchantId',
+                'paymentInitiatedAt', 'amountPaid', 'settlementStatus', 'paymentProof',
+                'refundStatus', 'refundedAt',
+                'price', 'shopNetAmount', 'platformFeeAmount',
+                'stagedPageDocIds', 'stagedPrintGroups', 'stagedCopiesForDriver',
+                'printJobDispatched', 'printJobId', 'printJobQueuedAt',
+                'autoPrinted', 'printedAt', 'printedOnPrinter', 'autoPrintError',
+                'printedFiles', 'files', 'filesPurged', 'filesPurgedAt', 'updatedAt'
+              ])
+            )
           )
-        ) &&
-        // Never allow enabling testModeNoPayment after creation without proof
-        (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['testModeNoPayment']) ||
-          request.resource.data.testModeNoPayment == false
         )
       );
 
-      allow delete: if isSuperAdmin();
+      allow delete: if isValidId(orderId) && isSuperAdmin();
     }
 
-    // Users collection:
-    // Users can only access and update their own profile; admins can inspect.
+    // =====================================================
+    // USERS COLLECTION
+    // Strict owner-only profile access (never listable by non-admins)
+    // =====================================================
     match /users/{userId} {
-      allow read, write: if isSuperAdmin() || isOwner(userId);
+      allow get: if isValidId(userId) && (isSuperAdmin() || isOwner(userId));
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId) && isValidUserPayload(incoming(), userId) && (
+        isSuperAdmin() || isOwner(userId)
+      );
+      allow update: if isValidId(userId) && isValidUserPayload(incoming(), userId) && (
+        isSuperAdmin() || (
+          isOwner(userId) &&
+          (!('uid' in existing()) || incoming().uid == existing().uid)
+        )
+      );
+      allow delete: if isValidId(userId) && isSuperAdmin();
     }
 
-    // Admin Roles collection:
-    // Strictly restricted to platform super admin.
+    // =====================================================
+    // ADMIN ROLES & SECURITY (Strictly Super Admin Only)
+    // =====================================================
     match /admin_roles/{email} {
-      allow read, write: if isSuperAdmin();
+      allow get: if isValidEmailId(email) && isSuperAdmin();
+      allow list, create, update, delete: if isSuperAdmin();
     }
 
-    // Admin Security Credentials (salted scrypt hashes only, never plaintext):
-    // Strictly restricted to platform super admin.
     match /admin_security/{docId} {
-      allow read, write: if isSuperAdmin();
+      allow get, create, update, delete: if isValidId(docId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
     }
 
-    // Platform Settings (announcements readable publicly; security PIN strictly super-admin only)
+    // =====================================================
+    // PLATFORM SETTINGS
+    // =====================================================
     match /platform_settings/announcement {
-      allow read: if true;
-      allow write: if isSuperAdmin();
+      allow get: if true;
+      allow list, create, update, delete: if isSuperAdmin();
     }
 
     match /platform_settings/{docId} {
-      allow read, write: if isSuperAdmin();
+      allow get, create, update, delete: if isValidId(docId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
     }
 
-    // B2B Store Catalog (Categories, Suppliers, Products):
-    // Publicly readable for all partners; only super admins can manage inventory.
+    // =====================================================
+    // B2B & PUBLIC STORE CATALOG
+    // =====================================================
     match /store_categories/{categoryId} {
-      allow read: if true;
-      allow write: if isSuperAdmin();
+      allow list: if true;
+      allow get: if isValidId(categoryId);
+      allow create, update, delete: if isValidId(categoryId) && isSuperAdmin();
     }
 
     match /store_suppliers/{supplierId} {
-      allow read: if true;
-      allow write: if isSuperAdmin();
+      allow list: if true;
+      allow get: if isValidId(supplierId);
+      allow create, update, delete: if isValidId(supplierId) && isSuperAdmin();
     }
 
     match /store_products/{productId} {
-      allow read: if true;
-      allow write: if isSuperAdmin();
+      allow list: if true;
+      allow get: if isValidId(productId);
+      allow create, update, delete: if isValidId(productId) && isSuperAdmin();
     }
 
-    // B2B & Public Store Orders:
-    // Authenticated partners/customers can view their own orders; verified online store checkouts can be created.
+    // =====================================================
+    // STORE ORDERS (Customer & Partner Supplies)
+    // =====================================================
     match /store_orders/{orderId} {
-      allow read: if isSuperAdmin() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
-      allow create: if isSuperAdmin() || isAuthenticated() || (
-        request.resource.data.orderType == 'PUBLIC_STORE' &&
-        request.resource.data.paymentStatus == 'PAID' &&
-        request.resource.data.transactionId is string &&
-        request.resource.data.transactionId.size() > 5
+      allow list: if isSuperAdmin() || (
+        isAuthenticated() && (
+          existing().customerId == request.auth.uid ||
+          existing().shopId == request.auth.uid
+        )
       );
-      allow update, delete: if isSuperAdmin();
+      allow get: if isValidId(orderId) && (
+        isSuperAdmin() ||
+        (isAuthenticated() && (existing().customerId == request.auth.uid || existing().shopId == request.auth.uid)) ||
+        (existing().orderType == 'PUBLIC_STORE' && existing().customerId is string && existing().customerId.matches('^guest_[a-zA-Z0-9_\\-]+$'))
+      );
+      allow create: if isValidId(orderId) && isValidStoreOrderPayload(incoming()) && (
+        isSuperAdmin() ||
+        (isAuthenticated() && incoming().customerId == request.auth.uid) ||
+        (
+          incoming().orderType == 'PUBLIC_STORE' &&
+          incoming().paymentStatus == 'PAID' &&
+          incoming().transactionId is string &&
+          incoming().transactionId.size() > 5 &&
+          incoming().transactionId.size() <= 120
+        )
+      );
+      allow update, delete: if isValidId(orderId) && isSuperAdmin();
     }
 
-    // Server-Side Audit Trails & Payment Logs:
-    // Strictly locked to platform administrators.
+    // =====================================================
+    // AUDIT TRAILS & PRIVATE SHOP SETTINGS
+    // =====================================================
     match /payment_audit_logs/{logId} {
-      allow read, write: if isSuperAdmin();
+      allow get, create, update, delete: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
     }
 
     match /processed_webhooks/{eventId} {
-      allow read, write: if isSuperAdmin();
+      allow get, create, update, delete: if isValidId(eventId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
     }
 
     match /shop_private_settings/{shopId} {
-      allow read: if isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid);
-      allow create: if isSuperAdmin() || (isOwner(shopId) && request.resource.data.ownerId == request.auth.uid);
-      allow update, delete: if isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid);
+      allow get: if isValidId(shopId) && (isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(shopId) && (isSuperAdmin() || (isOwner(shopId) && incoming().ownerId == request.auth.uid));
+      allow update, delete: if isValidId(shopId) && (isSuperAdmin() || isOwner(shopId) || (isAuthenticated() && resource != null && existing().ownerId == request.auth.uid));
     }
 
-    // Cross-Device Desktop Authentication Sessions:
-    // Enables pairing code creation and instant approval sync across devices
-    match /device_sessions/{code} {
-      allow read, create: if true;
-      allow update, delete: if true;
+    // =====================================================
+    // DEVICE SESSIONS (Desktop Pairing, Shop Relay & Print Chunks)
+    // Never publicly listable; strict schema & size validation
+    // =====================================================
+    match /device_sessions/{docId} {
+      allow list: if isSuperAdmin();
+      allow get: if isValidId(docId);
+
+      allow create: if isValidId(docId) && isValidDeviceSessionPayload(incoming(), docId) && (
+        isSuperAdmin() ||
+        (docId.matches('^EZ-[0-9]{4}$') && incoming().status == 'pending') ||
+        docId.matches('^relay_[a-zA-Z0-9_\\-]+$') ||
+        docId.matches('^pjob_[a-zA-Z0-9_\\-]+$')
+      );
+
+      allow update: if isValidId(docId) && isValidDeviceSessionPayload(incoming(), docId) && (
+        isSuperAdmin() ||
+        (
+          docId.matches('^EZ-[0-9]{4}$') &&
+          (
+            (incoming().status == 'approved' && isVerifiedUser() && incoming().uid == request.auth.uid) ||
+            incoming().status == 'pending'
+          )
+        ) ||
+        docId.matches('^relay_[a-zA-Z0-9_\\-]+$') ||
+        docId.matches('^pjob_[a-zA-Z0-9_\\-]+$')
+      );
+
+      allow delete: if isValidId(docId) && (
+        isSuperAdmin() ||
+        docId.matches('^EZ-[0-9]{4}$') ||
+        docId.matches('^pjob_[a-zA-Z0-9_\\-]+$')
+      );
     }
 
-    // Default deny for any unspecified path
-    match /{document=**} {
-      allow read, write: if false;
+    // =====================================================
+    // STARTUP CONNECTION CHECK
+    // =====================================================
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
     }
   }
 }

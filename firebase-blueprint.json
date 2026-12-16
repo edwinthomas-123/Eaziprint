@@ -2,57 +2,80 @@
   "entities": {
     "Shop": {
       "title": "Shop",
-      "description": "A print shop profile",
+      "description": "A registered print shop storefront and configuration",
       "type": "object",
       "properties": {
-        "name": { "type": "string" },
-        "ownerId": { "type": "string" },
-        "plan": { "type": "string" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "address": { "type": "string", "maxLength": 500 },
+        "city": { "type": "string", "maxLength": 120 },
+        "district": { "type": "string", "maxLength": 120 },
+        "pinCode": { "type": "string", "maxLength": 12 },
+        "mapLink": { "type": "string", "maxLength": 1000 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "upiName": { "type": "string", "maxLength": 160 },
+        "plan": { "type": "string", "enum": ["free", "starter", "business", "business_annual", "business_plus"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "isOpen": { "type": "boolean" },
         "razorpayEnabled": { "type": "boolean" },
-        "razorpayKeyId": { "type": "string" }
+        "razorpayKeyId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       }
     },
     "User": {
       "title": "User",
-      "description": "A user profile",
+      "description": "Authenticated user profile and customer wallet state",
       "type": "object",
       "properties": {
-        "email": { "type": "string" }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "walletBalance": { "type": "number" },
+        "photoURL": { "type": "string", "maxLength": 1000 }
       }
     },
     "Order": {
       "title": "Order",
-      "description": "A print order placed by a customer",
+      "description": "Customer print order with pricing, payment verification proof, and print lifecycle state",
       "type": "object",
       "properties": {
-        "shopId": { "type": "string" },
-        "customerId": { "type": "string" },
-        "status": { "type": "string" },
-        "paymentStatus": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["Uploaded", "Waiting", "Payment Complete", "Printing Started", "Printing Completed", "Ready for Pickup", "Completed", "Cancelled"]
+        },
+        "paymentStatus": { "type": "string", "maxLength": 40 },
+        "settlementStatus": { "type": "string", "maxLength": 40 },
         "price": { "type": "number" },
-        "token": { "type": "string" },
-        "razorpayOrderId": { "type": "string" },
-        "razorpayPaymentId": { "type": "string" },
-        "createdAt": { "type": "number" }
+        "token": { "type": "string", "maxLength": 24 },
+        "razorpayOrderId": { "type": "string", "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
+        "paymentProof": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       },
       "required": ["shopId", "status", "price", "token", "createdAt"]
     },
     "PaymentAuditLog": {
       "title": "PaymentAuditLog",
-      "description": "Cryptographic audit trail of all customer and subscription payments",
+      "description": "Server-side audit trail of customer, subscription, and admin shop actions",
       "type": "object",
       "properties": {
-        "orderId": { "type": "string" },
-        "shopId": { "type": "string" },
-        "customerId": { "type": "string" },
-        "razorpayOrderId": { "type": "string" },
-        "razorpayPaymentId": { "type": "string" },
-        "razorpayMerchantId": { "type": "string" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "razorpayOrderId": { "type": "string", "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 128 },
+        "razorpayMerchantId": { "type": "string", "maxLength": 128 },
         "amount": { "type": "number" },
-        "currency": { "type": "string" },
-        "paymentStatus": { "type": "string" },
-        "source": { "type": "string" },
+        "currency": { "type": "string", "maxLength": 12 },
+        "paymentStatus": { "type": "string", "maxLength": 40 },
+        "source": { "type": "string", "maxLength": 60 },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" }
       },
@@ -63,40 +86,41 @@
       "description": "Idempotency record for Razorpay webhook events",
       "type": "object",
       "properties": {
-        "eventId": { "type": "string" },
-        "event": { "type": "string" },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "event": { "type": "string", "maxLength": 80 },
         "processedAt": { "type": "number" }
       },
       "required": ["eventId", "event", "processedAt"]
     },
     "ShopPrivateSettings": {
       "title": "ShopPrivateSettings",
-      "description": "Server-side isolated credentials for print shops",
+      "description": "Server-side and owner-only private payment credentials for a print shop",
       "type": "object",
       "properties": {
-        "shopId": { "type": "string" },
-        "razorpayKeySecret": { "type": "string" },
-        "razorpayWebhookSecret": { "type": "string" },
-        "razorpayAccountId": { "type": "string" }
+        "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "razorpayKeySecret": { "type": "string", "maxLength": 200 },
+        "razorpayWebhookSecret": { "type": "string", "maxLength": 200 },
+        "razorpayAccountId": { "type": "string", "maxLength": 120 }
       },
       "required": ["shopId"]
     },
     "StoreProduct": {
       "title": "StoreProduct",
-      "description": "B2B Print Shop supply product available in PrintHub Store",
+      "description": "Store item available in Public Store or B2B Partner Store",
       "type": "object",
       "properties": {
-        "sku": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "categoryId": { "type": "string" },
-        "categoryName": { "type": "string" },
+        "sku": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "categoryId": { "type": "string", "maxLength": 80 },
+        "categoryName": { "type": "string", "maxLength": 120 },
         "price": { "type": "number" },
-        "unit": { "type": "string" },
+        "unit": { "type": "string", "maxLength": 40 },
         "moq": { "type": "number" },
         "stock": { "type": "number" },
-        "supplierId": { "type": "string" },
-        "supplierName": { "type": "string" },
+        "supplierId": { "type": "string", "maxLength": 80 },
+        "supplierName": { "type": "string", "maxLength": 160 },
         "active": { "type": "boolean" },
         "salesCount": { "type": "number" },
         "deliveryCharge": { "type": "number" },
@@ -106,12 +130,12 @@
     },
     "StoreCategory": {
       "title": "StoreCategory",
-      "description": "Print Shop supply product category",
+      "description": "Store product category",
       "type": "object",
       "properties": {
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "icon": { "type": "string" },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "icon": { "type": "string", "maxLength": 80 },
         "order": { "type": "number" },
         "active": { "type": "boolean" }
       },
@@ -119,16 +143,16 @@
     },
     "StoreSupplier": {
       "title": "StoreSupplier",
-      "description": "Wholesale supplier or manufacturer of print supplies",
+      "description": "Wholesale supplier or fulfilment partner",
       "type": "object",
       "properties": {
-        "businessName": { "type": "string" },
-        "contactPerson": { "type": "string" },
-        "phone": { "type": "string" },
-        "email": { "type": "string" },
-        "city": { "type": "string" },
-        "state": { "type": "string" },
-        "status": { "type": "string" },
+        "businessName": { "type": "string", "maxLength": 160 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "city": { "type": "string", "maxLength": 120 },
+        "state": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "maxLength": 40 },
         "commissionMarginPercent": { "type": "number" },
         "createdAt": { "type": "number" }
       },
@@ -136,65 +160,145 @@
     },
     "StoreOrder": {
       "title": "StoreOrder",
-      "description": "B2B Print Shop supply order placed with Cash on Delivery",
+      "description": "Store order placed by customer or partner shop",
       "type": "object",
       "properties": {
-        "orderNumber": { "type": "string" },
-        "shopId": { "type": "string" },
-        "shopName": { "type": "string" },
-        "supplierId": { "type": "string" },
-        "supplierName": { "type": "string" },
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "orderType": { "type": "string", "enum": ["PUBLIC_STORE", "PARTNER_STORE"] },
         "subtotal": { "type": "number" },
         "deliveryCharges": { "type": "number" },
         "totalAmount": { "type": "number" },
-        "orderStatus": { "type": "string" },
-        "paymentMethod": { "type": "string" },
-        "paymentStatus": { "type": "string" },
+        "orderStatus": { "type": "string", "maxLength": 40 },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "paymentStatus": { "type": "string", "maxLength": 40 },
+        "transactionId": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "number" }
       },
-      "required": ["orderNumber", "shopId", "subtotal", "totalAmount", "orderStatus", "paymentMethod", "paymentStatus", "createdAt"]
+      "required": ["orderNumber", "subtotal", "totalAmount", "orderStatus", "paymentMethod", "paymentStatus", "createdAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Desktop login pairing code (EZ-*), printer relay queue (relay_*), or print page chunk (pjob_*)",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["pending", "approved"] },
+        "uid": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "online": { "type": "boolean" },
+        "data": { "type": "string", "maxLength": 1040000 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Super admin authorization allowlist entry keyed by email",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "active": { "type": "boolean" },
+        "grantedAt": { "type": "number" }
+      },
+      "required": ["email", "active"]
+    },
+    "AdminSecurity": {
+      "title": "AdminSecurity",
+      "description": "Hashed administrative vault/delete credentials",
+      "type": "object",
+      "properties": {
+        "salt": { "type": "string", "maxLength": 128 },
+        "hash": { "type": "string", "maxLength": 256 },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Global platform configuration and announcement banner",
+      "type": "object",
+      "properties": {
+        "active": { "type": "boolean" },
+        "message": { "type": "string", "maxLength": 1000 },
+        "type": { "type": "string", "enum": ["info", "warning", "success"] },
+        "pin": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "TestConnection": {
+      "title": "TestConnection",
+      "description": "Connectivity probe document for client SDK startup check",
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" }
+      }
     }
   },
   "firestore": {
-    "store_products/{productId}": {
-      "schema": "StoreProduct",
-      "description": "Print supply items available in the B2B store"
-    },
-    "store_categories/{categoryId}": {
-      "schema": "StoreCategory",
-      "description": "Categories for print supplies"
-    },
-    "store_suppliers/{supplierId}": {
-      "schema": "StoreSupplier",
-      "description": "Wholesale suppliers and vendors"
-    },
-    "store_orders/{orderId}": {
-      "schema": "StoreOrder",
-      "description": "B2B Cash on Delivery store orders"
-    },
     "shops/{shopId}": {
       "schema": "Shop",
-      "description": "Public print shop profiles"
+      "description": "Print shop profiles"
     },
     "users/{userId}": {
       "schema": "User",
-      "description": "User profiles"
+      "description": "Authenticated user profiles"
     },
     "orders/{orderId}": {
       "schema": "Order",
-      "description": "Print orders"
+      "description": "Customer print orders"
+    },
+    "store_products/{productId}": {
+      "schema": "StoreProduct",
+      "description": "Store product catalog"
+    },
+    "store_categories/{categoryId}": {
+      "schema": "StoreCategory",
+      "description": "Store categories"
+    },
+    "store_suppliers/{supplierId}": {
+      "schema": "StoreSupplier",
+      "description": "Store suppliers and vendors"
+    },
+    "store_orders/{orderId}": {
+      "schema": "StoreOrder",
+      "description": "Store orders for customers and partners"
     },
     "payment_audit_logs/{logId}": {
       "schema": "PaymentAuditLog",
-      "description": "Server-only immutable payment audit logs"
+      "description": "Restricted payment audit logs"
     },
     "processed_webhooks/{eventId}": {
       "schema": "ProcessedWebhook",
-      "description": "Server-only webhook idempotency records"
+      "description": "Webhook idempotency records"
     },
     "shop_private_settings/{shopId}": {
       "schema": "ShopPrivateSettings",
-      "description": "Server-only shop credentials and merchant mapping"
+      "description": "Owner/admin private shop gateway credentials"
+    },
+    "device_sessions/{docId}": {
+      "schema": "DeviceSession",
+      "description": "Desktop pairing codes, printer relay queues, and print page chunks"
+    },
+    "admin_roles/{email}": {
+      "schema": "AdminRole",
+      "description": "Super admin email allowlist"
+    },
+    "admin_security/{docId}": {
+      "schema": "AdminSecurity",
+      "description": "Admin security hashes"
+    },
+    "platform_settings/{docId}": {
+      "schema": "PlatformSettings",
+      "description": "Platform announcements and settings"
+    },
+    "test/{docId}": {
+      "schema": "TestConnection",
+      "description": "Startup connection probe"
     }
   }
 }

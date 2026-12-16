@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { StoreHeader } from '../../components/store/StoreHeader';
 import { lockAdminVault } from '../../components/admin/AdminProtectedGuard';
 
@@ -37,6 +38,9 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
   const [activeTab, setActiveTab] = useState<'overview' | 'products' | 'pricing' | 'orders' | 'categories' | 'suppliers' | 'delivery'>('overview');
 
   const [orders, setOrders] = useState<StoreOrder[]>([]);
+  const [ordersCursor, setOrdersCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreOrders, setHasMoreOrders] = useState(false);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
   const [products, setProducts] = useState<StoreProduct[]>([]);
   const [categories, setCategories] = useState<StoreCategory[]>([]);
   const [suppliers, setSuppliers] = useState<StoreSupplier[]>([]);
@@ -92,13 +96,15 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
   const loadAllData = async () => {
     setLoading(true);
     try {
-      const [ordList, prodList, catList, supList] = await Promise.all([
-        storeService.getAllOrders(),
+      const [ordPage, prodList, catList, supList] = await Promise.all([
+        storeService.getStoreOrdersPage(50),
         storeService.getProducts({ storeType: 'ALL' }),
         storeService.getCategories(),
         storeService.getSuppliers(),
       ]);
-      setOrders(ordList);
+      setOrders(ordPage.items);
+      setOrdersCursor(ordPage.lastDoc);
+      setHasMoreOrders(ordPage.hasMore);
       setProducts(prodList);
       setCategories(catList);
       setSuppliers(supList);
@@ -106,6 +112,22 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
       console.error('Failed to load admin store data:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMoreOrders = async () => {
+    if (!ordersCursor || loadingMoreOrders) return;
+    setLoadingMoreOrders(true);
+    try {
+      const page = await storeService.getStoreOrdersPage(50, ordersCursor);
+      setOrders((prev) => {
+        const seen = new Set(prev.map((o) => o.id));
+        return [...prev, ...page.items.filter((o) => !seen.has(o.id))];
+      });
+      setOrdersCursor(page.lastDoc);
+      setHasMoreOrders(page.hasMore);
+    } finally {
+      setLoadingMoreOrders(false);
     }
   };
 
@@ -1089,6 +1111,18 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
                 </tbody>
               </table>
             </div>
+            {hasMoreOrders && (
+              <div className="flex justify-center pt-3">
+                <button
+                  type="button"
+                  onClick={handleLoadMoreOrders}
+                  disabled={loadingMoreOrders}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 transition cursor-pointer disabled:opacity-60"
+                >
+                  <span>{loadingMoreOrders ? 'Loading orders...' : 'Load More Store Orders'}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -1,7 +1,7 @@
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
 import React, { useEffect, useState, useRef } from 'react';
-import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc, getDocs, orderBy, limit, startAfter, documentId, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, signInWithGoogle, logOut } from '../firebase';
 import {
   PrintOrder,
@@ -201,7 +201,12 @@ type OrderFilter = 'all' | 'waiting' | 'processing' | 'ready' | 'completed';
 export function ShopDashboard({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
   const navigate = useNavigate();
   const [shop, setShop] = useState<Shop | null>(null);
+  const [liveOrders, setLiveOrders] = useState<PrintOrder[]>([]);
+  const [olderOrders, setOlderOrders] = useState<PrintOrder[]>([]);
   const [orders, setOrders] = useState<PrintOrder[]>([]);
+  const [lastLiveOrderSnap, setLastLiveOrderSnap] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreOlderOrders, setHasMoreOlderOrders] = useState(false);
+  const [loadingOlderOrders, setLoadingOlderOrders] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pricing, setPricing] = useState(DEFAULT_PRICING);
   const [shopStatus, setShopStatus] = useState<'Open' | 'Closed'>('Closed');
@@ -682,15 +687,26 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       setLoading(false);
     });
 
-    // Subscribe to orders for this shop
-    const qOrders = query(collection(db, 'orders'), where('shopId', '==', user.uid));
-    const unsubscribeOrders = onSnapshot(qOrders, (snap) => {
+    // Reset paginated older orders when switching shop user
+    setOlderOrders([]);
+    setLastLiveOrderSnap(null);
+    setHasMoreOlderOrders(false);
+
+    // Subscribe to the latest 50 orders for this shop (older orders load on demand via cursor)
+    const LIVE_ORDER_LIMIT = 50;
+    const handleOrdersSnapshot = (snap: any, indexedMode: boolean) => {
       const loadedOrders: PrintOrder[] = [];
-      snap.forEach((docSnap) => {
+      snap.forEach((docSnap: any) => {
         loadedOrders.push({ id: docSnap.id, ...docSnap.data() } as PrintOrder);
       });
       loadedOrders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setOrders(loadedOrders);
+      setLiveOrders(loadedOrders);
+      if (indexedMode) {
+        setLastLiveOrderSnap((prev) => prev || (snap.docs.length === LIVE_ORDER_LIMIT ? snap.docs[snap.docs.length - 1] : null));
+        setHasMoreOlderOrders((prev) => prev || snap.docs.length === LIVE_ORDER_LIMIT);
+      } else {
+        setHasMoreOlderOrders(false);
+      }
 
       // LIVE AUTO-PRINT BACKUP TRIGGER:
       // Strictly print ONLY fresh (<10 min old) verified PAID orders that were NOT already dispatched/printed
@@ -726,15 +742,78 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           }
         });
       }
-    }, (err) => {
-      console.warn("Could not load orders from Firestore:", err?.message || err);
-    });
+    };
+
+    let activeOrdersUnsub: (() => void) | null = null;
+    const qOrders = query(
+      collection(db, 'orders'),
+      where('shopId', '==', user.uid),
+      orderBy('createdAt', 'desc'),
+      limit(LIVE_ORDER_LIMIT)
+    );
+    activeOrdersUnsub = onSnapshot(
+      qOrders,
+      (snap) => handleOrdersSnapshot(snap, true),
+      (err) => {
+        if (err?.code === 'failed-precondition' || /requires an index/i.test(String(err?.message || ''))) {
+          const qFallback = query(
+            collection(db, 'orders'),
+            where('shopId', '==', user.uid),
+            limit(LIVE_ORDER_LIMIT)
+          );
+          activeOrdersUnsub = onSnapshot(
+            qFallback,
+            (snap) => handleOrdersSnapshot(snap, false),
+            (fallbackErr) => {
+              console.warn("Could not load orders from Firestore:", fallbackErr?.message || fallbackErr);
+            }
+          );
+          return;
+        }
+        console.warn("Could not load orders from Firestore:", err?.message || err);
+      }
+    );
 
     return () => {
       unsubscribeShop();
-      unsubscribeOrders();
+      if (activeOrdersUnsub) activeOrdersUnsub();
     };
   }, [user, authLoading]);
+
+  // Merge live top-50 orders with any paginated older orders
+  useEffect(() => {
+    const map = new Map<string, PrintOrder>();
+    liveOrders.forEach((o) => { if (o.id) map.set(o.id, o); });
+    olderOrders.forEach((o) => { if (o.id && !map.has(o.id)) map.set(o.id, o); });
+    setOrders(Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+  }, [liveOrders, olderOrders]);
+
+  const handleLoadOlderOrders = async () => {
+    if (!user?.uid || !lastLiveOrderSnap || loadingOlderOrders) return;
+    setLoadingOlderOrders(true);
+    try {
+      const PAGE_SIZE = 50;
+      const snap = await getDocs(
+        query(
+          collection(db, 'orders'),
+          where('shopId', '==', user.uid),
+          orderBy('createdAt', 'desc'),
+          startAfter(lastLiveOrderSnap),
+          limit(PAGE_SIZE + 1)
+        )
+      );
+      const hasMore = snap.docs.length > PAGE_SIZE;
+      const docs = hasMore ? snap.docs.slice(0, PAGE_SIZE) : snap.docs;
+      const next = docs.map((d) => ({ id: d.id, ...d.data() } as PrintOrder));
+      setOlderOrders((prev) => [...prev, ...next]);
+      setLastLiveOrderSnap(docs.length > 0 ? docs[docs.length - 1] : null);
+      setHasMoreOlderOrders(hasMore);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'orders');
+    } finally {
+      setLoadingOlderOrders(false);
+    }
+  };
 
   // Background Razorpay reconciliation for recent PAYMENT_PENDING orders (recovers mobile UPI payments even if customer closed their browser)
   const lastReconcileAtRef = useRef<number>(0);
@@ -2375,6 +2454,20 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {hasMoreOlderOrders && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleLoadOlderOrders}
+                disabled={loadingOlderOrders}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 shadow-xs transition cursor-pointer disabled:opacity-60"
+              >
+                {loadingOlderOrders && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{loadingOlderOrders ? 'Loading older orders...' : 'Load Older Orders'}</span>
+              </button>
             </div>
           )}
 

@@ -4,7 +4,7 @@
 // Page Ranges, Single/Double-sided & Copies), splits mixed-need orders into separate driver jobs,
 // routes Color vs B&W to matching shop printers, and guarantees zero duplicate prints.
 
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import { PrintOrder, PrintSettings, StagedPrintGroup, PrinterColorMode, getPrinterColorMode } from '../types';
 import {
@@ -1068,22 +1068,22 @@ export async function dispatchOrderToConnectedPrinter(params: {
           if (!primaryPrinter) primaryPrinter = targetPrinter;
 
           const pageDocIds: string[] = new Array(g.pagesBase64.length);
-          const BATCH_SIZE = 6;
+          const BATCH_SIZE = 5;
           for (let start = 0; start < g.pagesBase64.length; start += BATCH_SIZE) {
             const slice = g.pagesBase64.slice(start, start + BATCH_SIZE);
-            await Promise.all(
-              slice.map(async (b64, offset) => {
-                const idx = start + offset;
-                const chunkId = `pjob_${jobId}_${idx}`;
-                pageDocIds[idx] = chunkId;
-                await setDoc(doc(db, 'device_sessions', chunkId), {
-                  data: b64,
-                  orderId,
-                  shopId,
-                  createdAt: nowMs,
-                });
-              })
-            );
+            const batch = writeBatch(db);
+            slice.forEach((b64, offset) => {
+              const idx = start + offset;
+              const chunkId = `pjob_${jobId}_${idx}`;
+              pageDocIds[idx] = chunkId;
+              batch.set(doc(db, 'device_sessions', chunkId), {
+                data: b64,
+                orderId,
+                shopId,
+                createdAt: nowMs,
+              });
+            });
+            await batch.commit();
           }
 
           newJobs.push({
@@ -1116,7 +1116,8 @@ export async function dispatchOrderToConnectedPrinter(params: {
           ...newJobs,
         ].slice(-20);
 
-        await setDoc(
+        const finalBatch = writeBatch(db);
+        finalBatch.set(
           doc(db, 'device_sessions', getRelayDocId(shopId)),
           {
             orderJobJson: JSON.stringify(newJobs[0]),
@@ -1124,13 +1125,30 @@ export async function dispatchOrderToConnectedPrinter(params: {
           },
           { merge: true }
         );
-
-        await updateDoc(doc(db, 'orders', orderId), {
+        finalBatch.update(doc(db, 'orders', orderId), {
           printJobDispatched: true,
           printJobId: baseJobId,
           printJobQueuedAt: Date.now(),
           updatedAt: Date.now(),
-        }).catch(() => {});
+        });
+        try {
+          await finalBatch.commit();
+        } catch {
+          await setDoc(
+            doc(db, 'device_sessions', getRelayDocId(shopId)),
+            {
+              orderJobJson: JSON.stringify(newJobs[0]),
+              orderQueueJson: JSON.stringify(updatedQueue),
+            },
+            { merge: true }
+          );
+          await updateDoc(doc(db, 'orders', orderId), {
+            printJobDispatched: true,
+            printJobId: baseJobId,
+            printJobQueuedAt: Date.now(),
+            updatedAt: Date.now(),
+          }).catch(() => {});
+        }
 
         const finalPrinter = primaryPrinter || relayInfo.printerName || 'Shop Printer';
         return {
@@ -1211,26 +1229,26 @@ export async function stageOrderPrintPages(params: {
       const g = renderedGroups[gi];
       const groupDocIds: string[] = new Array(g.pagesBase64.length);
 
-      // Write page chunks in parallel batches of 6 to avoid mobile network congestion
-      const BATCH_SIZE = 6;
+      // Write page chunks in atomic writeBatch groups of 5 to stay well under the 10 MiB batch limit
+      const BATCH_SIZE = 5;
       for (let start = 0; start < g.pagesBase64.length; start += BATCH_SIZE) {
         const slice = g.pagesBase64.slice(start, start + BATCH_SIZE);
-        await Promise.all(
-          slice.map(async (b64, offset) => {
-            const localIdx = start + offset;
-            const seqIdx = globalIdx + localIdx;
-            const chunkId = `pjob_stg_${cleanOrderId}_${seqIdx}`;
-            groupDocIds[localIdx] = chunkId;
-            await setDoc(doc(db, 'device_sessions', chunkId), {
-              data: b64,
-              orderId,
-              shopId,
-              groupIndex: gi,
-              staged: true,
-              createdAt: nowMs,
-            });
-          })
-        );
+        const batch = writeBatch(db);
+        slice.forEach((b64, offset) => {
+          const localIdx = start + offset;
+          const seqIdx = globalIdx + localIdx;
+          const chunkId = `pjob_stg_${cleanOrderId}_${seqIdx}`;
+          groupDocIds[localIdx] = chunkId;
+          batch.set(doc(db, 'device_sessions', chunkId), {
+            data: b64,
+            orderId,
+            shopId,
+            groupIndex: gi,
+            staged: true,
+            createdAt: nowMs,
+          });
+        });
+        await batch.commit();
       }
 
       globalIdx += g.pagesBase64.length;
@@ -1624,13 +1642,6 @@ export async function printPosterImageToPrinter(params: {
       const jobId = `qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const chunkId = `pjob_${jobId}_0`;
 
-      await setDoc(doc(db, 'device_sessions', chunkId), {
-        data: imageBase64Jpeg,
-        orderId: '',
-        shopId,
-        createdAt: Date.now(),
-      });
-
       const jobPayload = {
         id: jobId,
         orderId: '',
@@ -1650,7 +1661,14 @@ export async function printPosterImageToPrinter(params: {
 
       const updatedQueue = [...relayInfo.existingQueue, jobPayload].slice(-20);
 
-      await setDoc(
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'device_sessions', chunkId), {
+        data: imageBase64Jpeg,
+        orderId: '',
+        shopId,
+        createdAt: Date.now(),
+      });
+      batch.set(
         doc(db, 'device_sessions', getRelayDocId(shopId)),
         {
           orderJobJson: JSON.stringify(jobPayload),
@@ -1658,6 +1676,7 @@ export async function printPosterImageToPrinter(params: {
         },
         { merge: true }
       );
+      await batch.commit();
 
       const finalPrinter = targetPrinter || 'Shop Printer';
       return {

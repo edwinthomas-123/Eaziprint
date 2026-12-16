@@ -5,10 +5,15 @@ import {
   getDocs, 
   setDoc, 
   updateDoc, 
+  writeBatch,
   query, 
   where, 
   orderBy, 
-  limit 
+  limit,
+  startAfter,
+  documentId,
+  QueryDocumentSnapshot,
+  DocumentData
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { 
@@ -45,7 +50,7 @@ export const storeService = {
   // --- Categories ---
   async getCategories(targetStore?: 'PUBLIC_STORE' | 'PARTNER_STORE'): Promise<StoreCategory[]> {
     try {
-      const snap = await getDocs(collection(db, 'store_categories'));
+      const snap = await getDocs(query(collection(db, 'store_categories'), limit(100)));
       if (!snap.empty) {
         const categories = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreCategory));
         localCategoriesCache = categories.sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -81,7 +86,7 @@ export const storeService = {
   // --- Suppliers & Fulfilment Providers ---
   async getSuppliers(): Promise<StoreSupplier[]> {
     try {
-      const snap = await getDocs(collection(db, 'store_suppliers'));
+      const snap = await getDocs(query(collection(db, 'store_suppliers'), limit(100)));
       if (!snap.empty) {
         const suppliers = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreSupplier));
         localSuppliersCache = suppliers;
@@ -119,13 +124,24 @@ export const storeService = {
     district?: string;
     isPartner?: boolean;
     sortBy?: 'price-asc' | 'price-desc' | 'newest' | 'popularity';
+    limitCount?: number;
   }): Promise<StoreProduct[]> {
     let products: StoreProduct[] = [];
     try {
-      const snap = await getDocs(collection(db, 'store_products'));
+      const constraints: any[] = [];
+      if (filters?.supplierId) {
+        constraints.push(where('supplierId', '==', filters.supplierId));
+      } else if (filters?.storeType && filters.storeType !== 'ALL') {
+        constraints.push(where('active', '==', true));
+      }
+      constraints.push(limit(filters?.limitCount || 200));
+
+      const snap = await getDocs(query(collection(db, 'store_products'), ...constraints));
       if (!snap.empty) {
         products = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreProduct));
-        localProductsCache = products;
+        if (!filters?.supplierId && (!filters?.storeType || filters.storeType === 'ALL')) {
+          localProductsCache = products;
+        }
       } else {
         products = [...localProductsCache];
       }
@@ -310,28 +326,20 @@ export const storeService = {
       // fallback
     }
 
+    const batch = writeBatch(db);
     for (const cat of DEFAULT_STORE_CATEGORIES) {
-      try {
-        await setDoc(doc(db, 'store_categories', cat.id), cat, { merge: true });
-      } catch (e) {
-        // ignore
-      }
+      batch.set(doc(db, 'store_categories', cat.id), cat, { merge: true });
     }
-
     for (const sup of DEFAULT_STORE_SUPPLIERS) {
-      try {
-        await setDoc(doc(db, 'store_suppliers', sup.id), sup, { merge: true });
-      } catch (e) {
-        // ignore
-      }
+      batch.set(doc(db, 'store_suppliers', sup.id), sup, { merge: true });
     }
-
     for (const prod of DEMO_STORE_PRODUCTS) {
-      try {
-        await setDoc(doc(db, 'store_products', prod.id), prod, { merge: true });
-      } catch (e) {
-        // ignore
-      }
+      batch.set(doc(db, 'store_products', prod.id), prod, { merge: true });
+    }
+    try {
+      await batch.commit();
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, 'store_products');
     }
 
     return DEMO_STORE_PRODUCTS.length;
@@ -527,16 +535,49 @@ export const storeService = {
     });
   },
 
-  // Fetch orders for customer / shop
-  async getMyStoreOrders(userId: string, shopId?: string): Promise<StoreOrder[]> {
+  // Fetch bounded store orders strictly scoped to customer / shop via Firestore queries
+  async getMyStoreOrders(userId: string, shopId?: string, limitCount: number = 50): Promise<StoreOrder[]> {
+    if (!userId && !shopId) return [];
     try {
-      const snap = await getDocs(collection(db, 'store_orders'));
-      const all = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder));
-      return all.filter(o => 
-        (o.customerId && o.customerId === userId) || 
-        (shopId && o.shopId === shopId) ||
-        (o.shopId && o.shopId === userId)
-      ).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const fetchScoped = async (field: 'customerId' | 'shopId', val: string) => {
+        try {
+          return await getDocs(
+            query(
+              collection(db, 'store_orders'),
+              where(field, '==', val),
+              orderBy('createdAt', 'desc'),
+              limit(limitCount)
+            )
+          );
+        } catch (err: any) {
+          if (err?.code === 'failed-precondition' || /requires an index/i.test(String(err?.message || ''))) {
+            return await getDocs(query(collection(db, 'store_orders'), where(field, '==', val), limit(limitCount))).catch(() => null);
+          }
+          return null;
+        }
+      };
+
+      const queriesToRun: Array<Promise<any>> = [];
+      if (userId) {
+        queriesToRun.push(fetchScoped('customerId', userId));
+      }
+      const shopLookupId = shopId || userId;
+      if (shopLookupId) {
+        queriesToRun.push(fetchScoped('shopId', shopLookupId));
+      }
+
+      const snaps = await Promise.all(queriesToRun);
+      const map = new Map<string, StoreOrder>();
+      for (const snap of snaps) {
+        if (!snap) continue;
+        snap.docs.forEach((d: any) => {
+          map.set(d.id, { id: d.id, ...d.data() } as StoreOrder);
+        });
+      }
+
+      return Array.from(map.values())
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .slice(0, limitCount);
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'store_orders');
       return [];
@@ -548,12 +589,32 @@ export const storeService = {
     return this.getMyStoreOrders(shopId, shopId);
   },
 
-  async getSupplierOrders(supplierId: string): Promise<StoreOrder[]> {
+  async getSupplierOrders(supplierId: string, limitCount: number = 50): Promise<StoreOrder[]> {
+    if (!supplierId) return [];
     try {
-      const snap = await getDocs(collection(db, 'store_orders'));
-      const all = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder));
-      return all.filter(o => o.supplierId === supplierId).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    } catch (err) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'store_orders'),
+          where('supplierId', '==', supplierId),
+          orderBy('createdAt', 'desc'),
+          limit(limitCount)
+        )
+      );
+      return snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder));
+    } catch (err: any) {
+      if (err?.code === 'failed-precondition' || /requires an index/i.test(String(err?.message || ''))) {
+        try {
+          const fallbackSnap = await getDocs(
+            query(collection(db, 'store_orders'), where('supplierId', '==', supplierId), limit(limitCount))
+          );
+          return fallbackSnap.docs
+            .map(d => ({ id: d.id, ...d.data() } as StoreOrder))
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        } catch (fallbackErr) {
+          handleFirestoreError(fallbackErr, OperationType.LIST, 'store_orders');
+          return [];
+        }
+      }
       handleFirestoreError(err, OperationType.LIST, 'store_orders');
       return [];
     }
@@ -571,15 +632,31 @@ export const storeService = {
     return null;
   },
 
-  async getAllOrders(): Promise<StoreOrder[]> {
+  async getStoreOrdersPage(
+    pageSize: number = 50,
+    cursor?: QueryDocumentSnapshot<DocumentData> | null
+  ): Promise<{ items: StoreOrder[]; lastDoc: QueryDocumentSnapshot<DocumentData> | null; hasMore: boolean }> {
     try {
-      const snap = await getDocs(collection(db, 'store_orders'));
-      const orders = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder));
-      return orders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const q = cursor
+        ? query(collection(db, 'store_orders'), orderBy('createdAt', 'desc'), startAfter(cursor), limit(pageSize + 1))
+        : query(collection(db, 'store_orders'), orderBy('createdAt', 'desc'), limit(pageSize + 1));
+      const snap = await getDocs(q);
+      const hasMore = snap.docs.length > pageSize;
+      const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+      return {
+        items: docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder)),
+        lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+        hasMore,
+      };
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'store_orders');
-      return [];
+      return { items: [], lastDoc: null, hasMore: false };
     }
+  },
+
+  async getAllOrders(limitCount: number = 50): Promise<StoreOrder[]> {
+    const page = await this.getStoreOrdersPage(limitCount);
+    return page.items;
   },
 
   async updateOrderStatus(
@@ -589,9 +666,16 @@ export const storeService = {
     notes?: string
   ): Promise<void> {
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { auth } = await import('../firebase');
+        const token = await auth.currentUser?.getIdToken();
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+      } catch {}
+
       const res = await fetch('/api/store/order/status', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ orderId, orderStatus, performedBy, notes })
       });
       if (!res.ok) {

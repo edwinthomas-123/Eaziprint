@@ -3,12 +3,19 @@ import {
   doc, 
   getDoc, 
   getDocs, 
+  getCountFromServer,
   setDoc, 
   updateDoc, 
   deleteDoc, 
+  writeBatch,
   query, 
+  where,
   orderBy, 
-  limit 
+  limit,
+  startAfter,
+  documentId,
+  QueryDocumentSnapshot,
+  DocumentData
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Shop, PrintOrder, PaymentAuditLog, ShopSettlementRecord } from '../types';
@@ -19,6 +26,12 @@ import { getOrderSettlementBreakdown } from '../utils/pricingAdjustment';
 export const DEFAULT_ADMIN_EMAILS = [
   'edwinmoothedan2006@gmail.com'
 ];
+
+export interface PaginatedResult<T> {
+  items: T[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
 
 export interface PlatformAnnouncement {
   id: string;
@@ -66,15 +79,30 @@ export const adminService = {
     return false;
   },
 
-  // Fetch all registered print shops across India
-  async getAllShops(): Promise<Shop[]> {
+  // Cursor-paginated shops fetch
+  async getShopsPage(pageSize: number = 100, cursor?: QueryDocumentSnapshot<DocumentData> | null): Promise<PaginatedResult<Shop>> {
     try {
-      const snap = await getDocs(collection(db, 'shops'));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as Shop));
+      const q = cursor
+        ? query(collection(db, 'shops'), orderBy(documentId()), startAfter(cursor), limit(pageSize + 1))
+        : query(collection(db, 'shops'), orderBy(documentId()), limit(pageSize + 1));
+      const snap = await getDocs(q);
+      const hasMore = snap.docs.length > pageSize;
+      const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+      return {
+        items: docs.map(d => ({ id: d.id, ...d.data() } as Shop)),
+        lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+        hasMore,
+      };
     } catch (err) {
-      console.warn('Could not fetch shops via Firestore SDK, falling back to empty:', err);
-      return [];
+      console.warn('Could not fetch paginated shops:', err);
+      return { items: [], lastDoc: null, hasMore: false };
     }
+  },
+
+  // Bounded shops fetch (replaces unbounded full-collection reads)
+  async getAllShops(limitCount: number = 250): Promise<Shop[]> {
+    const page = await this.getShopsPage(limitCount);
+    return page.items;
   },
 
   // Update a shop's subscription plan, open/close status, or enterprise pricing
@@ -89,16 +117,16 @@ export const adminService = {
     }
   },
 
-  // Permanently delete a shop and related private/relay docs (Firestore rules enforce isSuperAdmin)
+  // Atomically delete a shop, its private/relay docs, and write the audit log in one writeBatch
   async deleteShopByAdmin(shopId: string, shopName?: string, adminEmail?: string): Promise<void> {
     try {
-      await deleteDoc(doc(db, 'shops', shopId));
-      await Promise.allSettled([
-        deleteDoc(doc(db, 'shop_private_settings', shopId)),
-        deleteDoc(doc(db, 'device_sessions', `relay_${shopId}`)),
-      ]);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'shops', shopId));
+      batch.delete(doc(db, 'shop_private_settings', shopId));
+      batch.delete(doc(db, 'device_sessions', `relay_${shopId}`));
+
       const auditId = `audit_del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      await setDoc(doc(db, 'payment_audit_logs', auditId), {
+      batch.set(doc(db, 'payment_audit_logs', auditId), {
         id: auditId,
         orderId: `SHOP_DELETED_${shopId}`,
         shopId,
@@ -109,24 +137,40 @@ export const adminService = {
         paymentStatus: 'DELETED',
         source: 'ADMIN_SHOP_DELETE',
         createdAt: Date.now(),
-      }).catch(() => {});
+      });
+
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `shops/${shopId}`);
       throw err;
     }
   },
 
-  // Fetch all global print orders across all print shops
-  async getAllPrintOrders(limitCount: number = 1000): Promise<PrintOrder[]> {
+  // Cursor-paginated print orders sorted newest-first on Firestore
+  async getPrintOrdersPage(pageSize: number = 100, cursor?: QueryDocumentSnapshot<DocumentData> | null): Promise<PaginatedResult<PrintOrder>> {
     try {
-      const snap = await getDocs(collection(db, 'orders'));
-      const orders = snap.docs.map(d => ({ id: d.id, ...d.data() } as PrintOrder));
-      const sorted = orders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      return limitCount > 0 ? sorted.slice(0, limitCount) : sorted;
+      const q = cursor
+        ? query(collection(db, 'orders'), orderBy('createdAt', 'desc'), startAfter(cursor), limit(pageSize + 1))
+        : query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(pageSize + 1));
+      const snap = await getDocs(q);
+      const hasMore = snap.docs.length > pageSize;
+      const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+      return {
+        items: docs.map(d => ({ id: d.id, ...d.data() } as PrintOrder)),
+        lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+        hasMore,
+      };
     } catch (err) {
-      console.warn('Could not list print orders:', err);
-      return [];
+      console.warn('Could not list paginated print orders:', err);
+      return { items: [], lastDoc: null, hasMore: false };
     }
+  },
+
+  // Bounded global print orders fetch (newest first via Firestore index)
+  async getAllPrintOrders(limitCount: number = 150): Promise<PrintOrder[]> {
+    const safeLimit = limitCount > 0 ? limitCount : 150;
+    const page = await this.getPrintOrdersPage(safeLimit);
+    return page.items;
   },
 
   // Force update a print order status (e.g. Cancelled, Completed, Ready for Pickup)
@@ -141,7 +185,7 @@ export const adminService = {
     }
   },
 
-  // Mark all pending paid orders for a shop as settled and append a Sunday payout batch record
+  // Mark all pending paid orders for a shop as settled atomically using writeBatch
   async markShopOrdersSettled(
     shop: Shop,
     pendingOrders: PrintOrder[],
@@ -176,38 +220,49 @@ export const adminService = {
     const batchId = `STL-${settledAt.toString(36).toUpperCase()}`;
     const cleanRef = (reference || '').trim();
 
+    const record: ShopSettlementRecord = {
+      id: batchId,
+      amount: totalShopNet,
+      customerCollected: totalCustomerCollected,
+      platformFee: totalPlatformFee,
+      orderCount: settleable.length,
+      upiId: shop.upiId || 'Not set',
+      ...(shop.upiName ? { upiName: shop.upiName } : {}),
+      settledAt,
+      settledBy: settledBy || 'master_admin',
+      ...(cleanRef ? { reference: cleanRef } : {}),
+    };
+
+    const updatedHistory = [record, ...(shop.settlementHistory || [])];
+
     try {
-      await Promise.all(
-        settleable.map((ord) => {
+      // Chunk into batches of <= 450 operations (leaving room for the shop update in the final atomic batch)
+      const CHUNK_SIZE = 450;
+      for (let start = 0; start < settleable.length; start += CHUNK_SIZE) {
+        const chunk = settleable.slice(start, start + CHUNK_SIZE);
+        const isLastChunk = start + CHUNK_SIZE >= settleable.length;
+        const batch = writeBatch(db);
+
+        chunk.forEach((ord) => {
           const docId = ord.id || ord.token;
-          return updateDoc(doc(db, 'orders', docId), {
+          batch.update(doc(db, 'orders', docId), {
             settlementStatus: 'SETTLED',
             settledAt,
             settlementBatchId: batchId,
             ...(cleanRef ? { settlementReference: cleanRef } : {}),
             updatedAt: settledAt,
           });
-        })
-      );
+        });
 
-      const record: ShopSettlementRecord = {
-        id: batchId,
-        amount: totalShopNet,
-        customerCollected: totalCustomerCollected,
-        platformFee: totalPlatformFee,
-        orderCount: settleable.length,
-        upiId: shop.upiId || 'Not set',
-        ...(shop.upiName ? { upiName: shop.upiName } : {}),
-        settledAt,
-        settledBy: settledBy || 'master_admin',
-        ...(cleanRef ? { reference: cleanRef } : {}),
-      };
+        if (isLastChunk) {
+          batch.update(doc(db, 'shops', shop.id), {
+            settlementHistory: updatedHistory,
+            updatedAt: settledAt,
+          });
+        }
 
-      const updatedHistory = [record, ...(shop.settlementHistory || [])];
-      await updateDoc(doc(db, 'shops', shop.id), {
-        settlementHistory: updatedHistory,
-        updatedAt: settledAt,
-      });
+        await batch.commit();
+      }
 
       return record;
     } catch (err) {
@@ -216,14 +271,34 @@ export const adminService = {
     }
   },
 
-  // Fetch global platform metrics
-  async getGlobalStats(): Promise<GlobalPlatformStats> {
-    const [shops, orders, storeOrders, products] = await Promise.all([
-      this.getAllShops(),
-      this.getAllPrintOrders(500),
-      this.getAllStoreOrders(),
-      this.getAllStoreProducts()
+  // Compute global platform metrics reusing already-fetched shops/orders and server counts
+  async getGlobalStats(preloaded?: {
+    shops?: Shop[];
+    orders?: PrintOrder[];
+  }): Promise<GlobalPlatformStats> {
+    const [
+      shops,
+      orders,
+      storeOrdersSnap,
+      shopsCountSnap,
+      openShopsCountSnap,
+      ordersCountSnap,
+      storeOrdersCountSnap,
+      productsCountSnap,
+    ] = await Promise.all([
+      preloaded?.shops ? Promise.resolve(preloaded.shops) : this.getAllShops(250),
+      preloaded?.orders ? Promise.resolve(preloaded.orders) : this.getAllPrintOrders(150),
+      getDocs(query(collection(db, 'store_orders'), orderBy('createdAt', 'desc'), limit(200))).catch(() => null),
+      getCountFromServer(collection(db, 'shops')).catch(() => null),
+      getCountFromServer(query(collection(db, 'shops'), where('isOpen', '==', true))).catch(() => null),
+      getCountFromServer(collection(db, 'orders')).catch(() => null),
+      getCountFromServer(collection(db, 'store_orders')).catch(() => null),
+      getCountFromServer(collection(db, 'store_products')).catch(() => null),
     ]);
+
+    const storeOrders = storeOrdersSnap
+      ? storeOrdersSnap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder))
+      : [];
 
     const planBreakdown = {
       free: 0,
@@ -251,46 +326,62 @@ export const adminService = {
       .reduce((sum, o) => sum + (o.totalAmount || 0), 0);
 
     return {
-      totalShops: shops.length,
-      openShops: shops.filter(s => s.isOpen !== false).length,
-      totalPrintOrders: orders.length,
+      totalShops: shopsCountSnap ? shopsCountSnap.data().count : shops.length,
+      openShops: openShopsCountSnap ? openShopsCountSnap.data().count : shops.filter(s => s.isOpen !== false).length,
+      totalPrintOrders: ordersCountSnap ? ordersCountSnap.data().count : orders.length,
       totalPrintRevenue,
-      totalStoreOrders: storeOrders.length,
+      totalStoreOrders: storeOrdersCountSnap ? storeOrdersCountSnap.data().count : storeOrders.length,
       totalStoreRevenue,
-      totalProducts: products.length,
+      totalProducts: productsCountSnap ? productsCountSnap.data().count : 0,
       planBreakdown
     };
   },
 
-  // Store orders
-  async getAllStoreOrders(): Promise<StoreOrder[]> {
+  // Bounded Store orders fetch
+  async getAllStoreOrders(limitCount: number = 100): Promise<StoreOrder[]> {
     try {
-      const snap = await getDocs(collection(db, 'store_orders'));
+      const snap = await getDocs(
+        query(collection(db, 'store_orders'), orderBy('createdAt', 'desc'), limit(limitCount))
+      );
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreOrder));
     } catch (e) {
       return [];
     }
   },
 
-  // Store products
-  async getAllStoreProducts(): Promise<StoreProduct[]> {
+  // Bounded Store products fetch
+  async getAllStoreProducts(limitCount: number = 150): Promise<StoreProduct[]> {
     try {
-      const snap = await getDocs(collection(db, 'store_products'));
+      const snap = await getDocs(query(collection(db, 'store_products'), limit(limitCount)));
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreProduct));
     } catch (e) {
       return [];
     }
   },
 
-  // Payment Audit Logs
-  async getPaymentAuditLogs(limitCount: number = 50): Promise<PaymentAuditLog[]> {
+  // Cursor-paginated Payment Audit Logs (sorted newest-first in Firestore)
+  async getPaymentAuditLogsPage(pageSize: number = 50, cursor?: QueryDocumentSnapshot<DocumentData> | null): Promise<PaginatedResult<PaymentAuditLog>> {
     try {
-      const snap = await getDocs(collection(db, 'payment_audit_logs'));
-      const logs = snap.docs.map(d => ({ id: d.id, ...d.data() } as PaymentAuditLog));
-      return logs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, limitCount);
+      const q = cursor
+        ? query(collection(db, 'payment_audit_logs'), orderBy('createdAt', 'desc'), startAfter(cursor), limit(pageSize + 1))
+        : query(collection(db, 'payment_audit_logs'), orderBy('createdAt', 'desc'), limit(pageSize + 1));
+      const snap = await getDocs(q);
+      const hasMore = snap.docs.length > pageSize;
+      const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+      return {
+        items: docs.map(d => ({ id: d.id, ...d.data() } as PaymentAuditLog)),
+        lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+        hasMore,
+      };
     } catch (e) {
-      return [];
+      return { items: [], lastDoc: null, hasMore: false };
     }
+  },
+
+  // Bounded Payment Audit Logs
+  async getPaymentAuditLogs(limitCount: number = 50): Promise<PaymentAuditLog[]> {
+    const page = await this.getPaymentAuditLogsPage(limitCount);
+    return page.items;
   },
 
   // Global Platform Announcement Banner
