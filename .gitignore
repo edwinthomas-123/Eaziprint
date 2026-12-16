@@ -7,6 +7,7 @@ coverage/
 .env*
 !.env.example
 mail-credentials.json
+mail-logs.json
 credentials.json
 *.pem
 *.key

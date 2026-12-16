@@ -12,10 +12,20 @@ import crypto from 'crypto';
 import {
   sendStoreOrderConfirmationEmail,
   sendPartnerSubscriptionConfirmationEmail,
+  sendShopVerificationEmail,
+  sendSettlementPayoutEmail,
+  sendPrintOrderPaidEmail,
+  sendSalesUpdateBroadcast,
+  generateSalesUpdateEmailHtml,
+  sendDirectBrandedEmail,
   sendTestEmail,
   getMailStatus,
   updateMailCredentials,
-  exchangeOAuthCode
+  exchangeOAuthCode,
+  testStalwartConnection,
+  provisionStalwartMailboxes,
+  fetchStalwartInbox,
+  MailboxKey,
 } from './serverMailService.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 
@@ -2507,6 +2517,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(500).json({ error: 'Could not update shop plan in database' });
       }
       const usage = await calculateShopPlanUsage(shopId, saved);
+
+      // Auto-send professional plan confirmation via sales@eaziprints.com
+      sendPartnerSubscriptionConfirmationEmail({
+        shop: saved,
+        planId: plan,
+        amount: plan === 'free' ? 0 : (businessPlusPrice || usage.businessPlusPrice || 0),
+        isAutopay: plan === 'business',
+        adminGranted: true,
+        periodEnd,
+      }).catch(() => {});
+
       res.json({ success: true, message: `Successfully updated to ${usage.planName} Plan!`, usage });
     } catch (err: any) {
       console.error('Plan upgrade error:', err);
@@ -2622,6 +2643,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             });
           }
           console.log(`[Razorpay Webhook] Autopay renewal processed for shop ${shopId} (${planId}).`);
+          getFirestoreDoc('shops', shopId)
+            .then((shopDoc) =>
+              sendPartnerSubscriptionConfirmationEmail({
+                shop: shopDoc || { id: shopId, name: 'Partner Print Shop' },
+                planId,
+                amount: Number(paymentEntity?.amount || 0) / 100,
+                isAutopay: true,
+                isRenewal: true,
+                transactionId: payRef,
+                periodEnd,
+              })
+            )
+            .catch(() => {});
         }
       } else if (event === 'payment.captured' || event === 'order.paid') {
         // A. SaaS Subscription Plan Activation
@@ -2661,6 +2695,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               planId
             });
             console.log(`[SUBSCRIPTION] Activated ${planId} plan for shop ${shopId} via webhook`);
+            getFirestoreDoc('shops', shopId)
+              .then((shopDoc) =>
+                sendPartnerSubscriptionConfirmationEmail({
+                  shop: shopDoc || { id: shopId, name: 'Partner Print Shop' },
+                  planId,
+                  amount: Number(paymentEntity.amount || 0) / 100,
+                  isAutopay: planId === 'business' || planId === 'starter' || planId === 'business_plus',
+                  transactionId: paymentEntity.id,
+                  periodEnd,
+                })
+              )
+              .catch(() => {});
           }
         }
 
@@ -4027,7 +4073,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           }),
     ]);
 
-    // 5. Immutable Payment Audit Trail (non-blocking)
+    // 5. Immutable Payment Audit Trail & Automated Print Confirmation Mail (non-blocking)
     void logPaymentAudit({
       orderId,
       shopId: order.shopId,
@@ -4041,6 +4087,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       paymentMethod: payment.method || 'razorpay',
       source: 'customer_order'
     }).catch(() => {});
+
+    if (order.shopId) {
+      void getFirestoreDoc('shops', order.shopId)
+        .then((shopDoc) =>
+          sendPrintOrderPaidEmail({
+            order: { ...order, id: orderId, amountPaid: Number(payment.amount) / 100 },
+            shop: shopDoc || { id: order.shopId, name: 'EaziPrints Partner' },
+          })
+        )
+        .catch(() => {});
+    }
 
     return {
       ok: true,
@@ -5598,7 +5655,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   });
 
   // ==========================================
-  // GOOGLE MAIL & AUTOMATED NOTIFICATIONS APIs
+  // STALWART MAIL & AUTOMATED NOTIFICATIONS APIs
+  // Strictly behind adminAuthMiddleware (/api/admin/*)
   // ==========================================
   app.get('/api/admin/mail/status', (req, res) => {
     try {
@@ -5611,11 +5669,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/admin/mail/send-test', async (req, res) => {
     try {
-      const { toEmail } = req.body;
-      if (!toEmail || !toEmail.includes('@')) {
+      const { toEmail, mailbox } = req.body || {};
+      if (!toEmail || !String(toEmail).includes('@')) {
         return res.status(400).json({ success: false, error: 'Valid recipient email required' });
       }
-      const result = await sendTestEmail(toEmail);
+      const mbKey: MailboxKey = mailbox === 'info' || mailbox === 'edwin' ? mailbox : 'sales';
+      const result = await sendTestEmail(String(toEmail).trim(), mbKey);
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -5624,13 +5683,129 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/admin/mail/save-credentials', (req, res) => {
     try {
-      const { refreshToken, appPassword, user } = req.body;
-      const status = updateMailCredentials({
-        ...(refreshToken !== undefined ? { refreshToken } : {}),
-        ...(appPassword !== undefined ? { appPassword } : {}),
-        ...(user !== undefined ? { user } : {})
+      const status = updateMailCredentials(req.body || {});
+      res.json({ success: true, message: 'Mail server configuration saved and reloaded', status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/test-connection', async (req, res) => {
+    try {
+      const result = await testStalwartConnection();
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/provision-stalwart', async (req, res) => {
+    try {
+      const result = await provisionStalwartMailboxes();
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/admin/mail/inbox', async (req, res) => {
+    try {
+      const rawMailbox = String(req.query.mailbox || 'sales');
+      const mbKey: MailboxKey = rawMailbox === 'info' || rawMailbox === 'edwin' ? rawMailbox : 'sales';
+      const limitNum = Math.min(40, Math.max(1, Number(req.query.limit || 20)));
+      const inbox = await fetchStalwartInbox(mbKey, limitNum);
+      res.json({ success: true, ...inbox });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/send-direct', async (req, res) => {
+    try {
+      const { mailbox, to, subject, headline, message } = req.body || {};
+      const mbKey: MailboxKey = mailbox === 'sales' || mailbox === 'edwin' ? mailbox : 'info';
+      if (!to || !String(to).includes('@') || !subject || !message) {
+        return res.status(400).json({ success: false, error: 'Recipient email, subject, and message are required' });
+      }
+      const result = await sendDirectBrandedEmail({
+        mailbox: mbKey,
+        to: String(to).trim(),
+        subject: String(subject).trim(),
+        headline: headline ? String(headline).trim() : undefined,
+        message: String(message),
       });
-      res.json({ success: true, message: 'Mail credentials updated successfully', status });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/preview-update', (req, res) => {
+    try {
+      const { versionTag, headline, intro, highlights, ctaLabel, ctaUrl, recipientName } = req.body || {};
+      const html = generateSalesUpdateEmailHtml({
+        versionTag: String(versionTag || ''),
+        headline: String(headline || 'New Updates in EaziPrints'),
+        intro: String(intro || ''),
+        highlights: Array.isArray(highlights) ? highlights.map(String) : [],
+        ctaLabel: ctaLabel ? String(ctaLabel) : undefined,
+        ctaUrl: ctaUrl ? String(ctaUrl) : undefined,
+        recipientName: recipientName ? String(recipientName) : undefined,
+      });
+      res.json({ success: true, html });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/broadcast-update', async (req, res) => {
+    try {
+      const { recipients, subject, versionTag, headline, intro, highlights, ctaLabel, ctaUrl } = req.body || {};
+      if (!Array.isArray(recipients) || recipients.length === 0) {
+        return res.status(400).json({ success: false, error: 'At least one valid recipient email is required' });
+      }
+      if (!subject || !headline) {
+        return res.status(400).json({ success: false, error: 'Subject and headline are required' });
+      }
+      const cleanRecipients = recipients
+        .map((r: any) => ({
+          email: String(r?.email || '').trim(),
+          name: r?.name ? String(r.name).trim() : undefined,
+        }))
+        .filter((r: any) => r.email.includes('@'));
+
+      const report = await sendSalesUpdateBroadcast({
+        recipients: cleanRecipients,
+        subject: String(subject).trim(),
+        versionTag: versionTag ? String(versionTag).trim() : undefined,
+        headline: String(headline).trim(),
+        intro: String(intro || '').trim(),
+        highlights: Array.isArray(highlights) ? highlights.map(String) : [],
+        ctaLabel: ctaLabel ? String(ctaLabel).trim() : undefined,
+        ctaUrl: ctaUrl ? String(ctaUrl).trim() : undefined,
+      });
+      res.json({ success: true, ...report });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/mail/trigger-event', async (req, res) => {
+    try {
+      const { eventType, shop, reason, record } = req.body || {};
+      if (eventType === 'SHOP_APPROVED' && shop) {
+        const result = await sendShopVerificationEmail({ shop, approved: true });
+        return res.json(result);
+      }
+      if (eventType === 'SHOP_REJECTED' && shop) {
+        const result = await sendShopVerificationEmail({ shop, approved: false, reason });
+        return res.json(result);
+      }
+      if (eventType === 'SETTLEMENT_PAID' && shop && record) {
+        const result = await sendSettlementPayoutEmail({ shop, record });
+        return res.json(result);
+      }
+      return res.status(400).json({ success: false, error: 'Unknown mail event type' });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }

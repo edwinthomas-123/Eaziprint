@@ -475,6 +475,66 @@ export const adminService = {
     } catch (e) {
       handleFirestoreError(e, OperationType.WRITE, 'platform_settings/security');
     }
+  },
+
+  async saveMailCampaign(campaign: {
+    id: string;
+    mailbox: 'sales' | 'info' | 'edwin';
+    subject: string;
+    versionTag?: string;
+    headline: string;
+    audience?: string;
+    totalRecipients: number;
+    sentCount: number;
+    simulatedCount: number;
+    failedCount: number;
+    sentBy?: string;
+    createdAt: number;
+  }): Promise<void> {
+    try {
+      const cleanId = campaign.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120) || `cmp_${Date.now()}`;
+      await setDoc(doc(db, 'mail_campaigns', cleanId), {
+        id: cleanId,
+        mailbox: campaign.mailbox,
+        subject: String(campaign.subject || '').slice(0, 240),
+        versionTag: String(campaign.versionTag || '').slice(0, 40),
+        headline: String(campaign.headline || '').slice(0, 240),
+        audience: String(campaign.audience || 'custom').slice(0, 60),
+        totalRecipients: Math.max(0, Number(campaign.totalRecipients || 0)),
+        sentCount: Math.max(0, Number(campaign.sentCount || 0)),
+        simulatedCount: Math.max(0, Number(campaign.simulatedCount || 0)),
+        failedCount: Math.max(0, Number(campaign.failedCount || 0)),
+        sentBy: String(campaign.sentBy || '').slice(0, 200),
+        createdAt: Number(campaign.createdAt || Date.now()),
+      });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `mail_campaigns/${campaign.id}`);
+    }
+  },
+
+  async getMailCampaigns(limitCount: number = 25): Promise<Array<{
+    id: string;
+    mailbox: 'sales' | 'info' | 'edwin';
+    subject: string;
+    versionTag?: string;
+    headline: string;
+    audience?: string;
+    totalRecipients: number;
+    sentCount: number;
+    simulatedCount: number;
+    failedCount: number;
+    sentBy?: string;
+    createdAt: number;
+  }>> {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'mail_campaigns'), orderBy('createdAt', 'desc'), limit(limitCount))
+      );
+      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+    } catch {
+      return [];
+    }
   }
 };
+
 

@@ -208,6 +208,26 @@ service cloud.firestore {
       );
     }
 
+    function isValidMailCampaignPayload(data) {
+      return data.keys().hasAll(['mailbox', 'subject', 'headline', 'totalRecipients', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'mailbox', 'subject', 'versionTag', 'headline', 'audience',
+          'totalRecipients', 'sentCount', 'simulatedCount', 'failedCount',
+          'sentBy', 'createdAt'
+        ]) &&
+        data.mailbox is string && data.mailbox in ['sales', 'info', 'edwin'] &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240 &&
+        (!('versionTag' in data) || (data.versionTag is string && data.versionTag.size() <= 40)) &&
+        data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 240 &&
+        (!('audience' in data) || (data.audience is string && data.audience.size() <= 60)) &&
+        data.totalRecipients is number && data.totalRecipients >= 0 && data.totalRecipients <= 10000 &&
+        (!('sentCount' in data) || (data.sentCount is number && data.sentCount >= 0)) &&
+        (!('simulatedCount' in data) || (data.simulatedCount is number && data.simulatedCount >= 0)) &&
+        (!('failedCount' in data) || (data.failedCount is number && data.failedCount >= 0)) &&
+        (!('sentBy' in data) || (data.sentBy is string && data.sentBy.size() <= 200)) &&
+        data.createdAt is number;
+    }
+
     // =====================================================
     // SHOPS COLLECTION
     // =====================================================
@@ -503,6 +523,16 @@ service cloud.firestore {
         docId.matches('^EZ-[0-9]{4}$') ||
         docId.matches('^pjob_[a-zA-Z0-9_\\-]+$')
       );
+    }
+
+    // =====================================================
+    // ADMIN MAIL CAMPAIGNS (Strictly Super Admin Only)
+    // =====================================================
+    match /mail_campaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(campaignId) && isSuperAdmin() && isValidMailCampaignPayload(incoming());
+      allow delete: if isValidId(campaignId) && isSuperAdmin();
     }
 
     // =====================================================

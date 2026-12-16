@@ -5,7 +5,7 @@ import {
   Settings, RefreshCw, Search, CheckCircle2, XCircle, AlertTriangle, 
   ExternalLink, Eye, Edit, Trash2, Plus, ArrowRight, Printer, 
   CreditCard, Sparkles, Megaphone, Lock, ChevronRight, Check, Ban, ShoppingCart, MapPin, Clock,
-  Mail, Send, Key, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning
+  Mail, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
@@ -14,6 +14,7 @@ import { adminService, GlobalPlatformStats, PlatformAnnouncement } from '../serv
 import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord } from '../types';
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
+import { AdminMailCenter } from '../components/admin/AdminMailCenter';
 import {
   TEST_DEMO_DURATION_MS,
   getTestDemoRemainingMs,
@@ -32,7 +33,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [updatingPin, setUpdatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'settings'>('overview');
 
   // Data states
   const [stats, setStats] = useState<GlobalPlatformStats | null>(null);
@@ -81,13 +82,8 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [broadcastActive, setBroadcastActive] = useState(false);
   const [broadcastType, setBroadcastType] = useState<'info' | 'warning' | 'success'>('info');
 
-  // Google Mail Integration State
+  // Stalwart & EaziPrints Mail Integration State
   const [mailStatus, setMailStatus] = useState<any>(null);
-  const [testMailRecipient, setTestMailRecipient] = useState('eazi.prints1@gmail.com');
-  const [sendingTestMail, setSendingTestMail] = useState(false);
-  const [mailRefreshTokenInput, setMailRefreshTokenInput] = useState('');
-  const [mailAppPasswordInput, setMailAppPasswordInput] = useState('');
-  const [savingMailCreds, setSavingMailCreds] = useState(false);
   const [demoNow, setDemoNow] = useState(() => Date.now());
   const [togglingDemoId, setTogglingDemoId] = useState<string | null>(null);
 
@@ -255,66 +251,16 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
-  const handleSendTestMail = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!testMailRecipient) return;
-    setSendingTestMail(true);
-    const toastId = toast.loading(`Sending test email to ${testMailRecipient}...`);
+  const triggerAdminMailEvent = async (payload: Record<string, any>) => {
     try {
       const headers = await getAdminHeaders();
-      const res = await fetch('/api/admin/mail/send-test', {
+      await fetch('/api/admin/mail/trigger-event', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ toEmail: testMailRecipient })
+        body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to send test email');
-      }
-      toast.success(
-        data.simulated
-          ? '✓ Test email prepared & logged in server console!'
-          : '✓ Live test email delivered successfully!',
-        { id: toastId }
-      );
-      loadMailStatus();
-    } catch (err: any) {
-      toast.error(`Send error: ${err.message}`, { id: toastId });
-    } finally {
-      setSendingTestMail(false);
-    }
-  };
-
-  const handleSaveMailCreds = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!mailRefreshTokenInput.trim() && !mailAppPasswordInput.trim()) {
-      toast.error('Please enter a Refresh Token or Gmail App Password');
-      return;
-    }
-    setSavingMailCreds(true);
-    const toastId = toast.loading('Saving mail credentials...');
-    try {
-      const headers = await getAdminHeaders();
-      const res = await fetch('/api/admin/mail/save-credentials', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          refreshToken: mailRefreshTokenInput.trim() || undefined,
-          appPassword: mailAppPasswordInput.trim() || undefined
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to save credentials');
-      }
-      toast.success('✓ Google Mail credentials updated & transporter reloaded!', { id: toastId });
-      setMailRefreshTokenInput('');
-      setMailAppPasswordInput('');
-      loadMailStatus();
-    } catch (err: any) {
-      toast.error(`Update error: ${err.message}`, { id: toastId });
-    } finally {
-      setSavingMailCreds(false);
+    } catch {
+      // Non-blocking background notification
     }
   };
 
@@ -396,6 +342,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
         adminVerificationRequest: null,
         adminRequestDismissedId: '',
       });
+      void triggerAdminMailEvent({ eventType: 'SHOP_APPROVED', shop });
       toast.success(`Partner shop "${shop.name}" verified & live! Pricing/plans are now unlocked for this shop.`, { id: toastId });
       loadDashboard();
     } catch (err: any) {
@@ -433,6 +380,11 @@ export function MasterAdmin({ user }: { user: User | null }) {
         status: 'rejected',
         rejectionReason: reason || 'Requirements not met',
         isOpen: false
+      });
+      void triggerAdminMailEvent({
+        eventType: 'SHOP_REJECTED',
+        shop,
+        reason: reason || 'Requirements not met',
       });
       toast.success(`Shop "${shop.name}" marked as rejected.`, { id: toastId });
       loadDashboard();
@@ -620,6 +572,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
         user?.email || 'master_admin',
         settlementReferenceInput
       );
+
+      void triggerAdminMailEvent({
+        eventType: 'SETTLEMENT_PAID',
+        shop: settlingTarget.shop,
+        record,
+      });
 
       const settledOrderIds = new Set(
         settlingTarget.pendingOrders.map((o) => o.id || o.token)
@@ -940,6 +898,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
           { id: 'orders', label: `Customer Print Jobs (${printOrders.length})` },
           { id: 'store', label: 'B2B Store Controls' },
           { id: 'audit', label: `Payment Audit Trail (${auditLogs.length})` },
+          { id: 'mail', label: 'Mail & Updates' },
           { id: 'settings', label: 'System & Super Admins' },
         ].map((tab) => (
           <button
@@ -2081,7 +2040,19 @@ export function MasterAdmin({ user }: { user: User | null }) {
         </div>
       )}
 
-      {/* TAB 6: SYSTEM & ANNOUNCEMENT & ADMIN ROLES */}
+      {/* TAB 6: ADMIN MAIL & SALES UPDATES CENTER */}
+      {activeTab === 'mail' && (
+        <AdminMailCenter
+          shops={shops}
+          userEmail={user?.email || ''}
+          getAdminHeaders={getAdminHeaders}
+          mailStatus={mailStatus}
+          onRefreshMailStatus={loadMailStatus}
+          onAnnouncementSynced={loadDashboard}
+        />
+      )}
+
+      {/* TAB 7: SYSTEM & ANNOUNCEMENT & ADMIN ROLES */}
       {activeTab === 'settings' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {/* Announcement Broadcaster */}
@@ -2255,152 +2226,44 @@ export function MasterAdmin({ user }: { user: User | null }) {
             </div>
           </div>
 
-          {/* Google Mail & Automated Notifications Integration Card */}
-          <div className="col-span-1 md:col-span-2 bg-white rounded-3xl border border-slate-200/90 shadow-xs p-6 space-y-6">
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
-                  <Mail className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="font-extrabold text-base text-slate-900 flex items-center gap-2">
-                    <span>Google Mail & Automated Notifications</span>
-                    <span className="text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-0.5 rounded-full">
-                      Gmail OAuth2 & SMTP
-                    </span>
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Automated confirmation emails for public store orders, partner subscriptions, and admin alerts
-                  </p>
-                </div>
+          {/* Stalwart Mail Engine Summary Shortcut */}
+          <div className="col-span-1 md:col-span-2 bg-white rounded-3xl border border-slate-200/90 shadow-xs p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 shrink-0">
+                <Mail className="w-5 h-5" />
               </div>
-
-              <div className="flex items-center gap-2">
-                {mailStatus?.isTransporterActive ? (
-                  <span className="text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 px-3 py-1 rounded-xl flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Live Mailer Active</span>
-                  </span>
-                ) : (
-                  <span className="text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200 px-3 py-1 rounded-xl flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Ready / Diagnostic Mode</span>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Config Meta & Triggers Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <span className="text-slate-400 font-bold uppercase tracking-wider text-[10px]">Connected Mailbox</span>
-                <p className="font-bold text-slate-900 text-sm">{mailStatus?.user || 'eazi.prints1@gmail.com'}</p>
-                <p className="text-[11px] text-slate-500">Official support and sender address for customer receipts.</p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <span className="text-slate-400 font-bold uppercase tracking-wider text-[10px]">Google Client ID</span>
-                <p className="font-mono text-slate-800 text-[11px] truncate">
-                  {mailStatus?.clientId || '478201873473-kn8chj0i9bf380et7g60u1hl4s6eq30r...'}
-                </p>
-                <p className="text-[11px] text-slate-500">Project: project-fe790526-7924-47c7-935</p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <span className="text-slate-400 font-bold uppercase tracking-wider text-[10px]">Automated Triggers</span>
-                <p className="font-bold text-indigo-600">Store Orders + Subscriptions</p>
-                <p className="text-[11px] text-slate-500">Auto-sends upon online checkout and partner plan upgrades.</p>
-              </div>
-            </div>
-
-            {/* Test Mail Form */}
-            <div className="p-5 rounded-2xl bg-indigo-50/50 border border-indigo-100 space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="font-bold text-slate-900 text-xs">Send Diagnostic Test Email</h3>
-                  <p className="text-[11px] text-slate-500">Verify email connectivity and formatting with any email address.</p>
-                </div>
-              </div>
-
-              <form onSubmit={handleSendTestMail} className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="email"
-                  required
-                  value={testMailRecipient}
-                  onChange={(e) => setTestMailRecipient(e.target.value)}
-                  placeholder="Enter recipient email (e.g. eazi.prints1@gmail.com)"
-                  className="flex-1 px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs focus:ring-2 focus:ring-indigo-500/20"
-                />
-                <button
-                  type="submit"
-                  disabled={sendingTestMail}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{sendingTestMail ? 'Sending...' : 'Send Test Email'}</span>
-                </button>
-              </form>
-            </div>
-
-            {/* Credentials / App Password Configuration */}
-            <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-4">
-              <div>
-                <h3 className="font-bold text-slate-900 text-xs flex items-center gap-2">
-                  <Key className="w-4 h-4 text-amber-600" />
-                  <span>Update Google Mail Password or OAuth Refresh Token</span>
-                </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  For automated Gmail delivery from a server, either a 16-character <strong>Gmail App Password</strong> or an <strong>OAuth Refresh Token</strong> is used.
-                </p>
-              </div>
-
-              <form onSubmit={handleSaveMailCreds} className="space-y-3 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="font-bold text-slate-700 block mb-1">
-                      Gmail App Password (Recommended & Instant)
-                    </label>
-                    <input
-                      type="password"
-                      value={mailAppPasswordInput}
-                      onChange={(e) => setMailAppPasswordInput(e.target.value)}
-                      placeholder="e.g. abcd efgh ijkl mnop (16 letters)"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs"
-                    />
-                    <span className="text-[10px] text-slate-400 mt-1 block">
-                      Google Account &rarr; Security &rarr; 2-Step Verification &rarr; App Passwords.
-                    </span>
-                  </div>
-
-                  <div>
-                    <label className="font-bold text-slate-700 block mb-1">
-                      OAuth Refresh Token (Optional)
-                    </label>
-                    <input
-                      type="password"
-                      value={mailRefreshTokenInput}
-                      onChange={(e) => setMailRefreshTokenInput(e.target.value)}
-                      placeholder="Paste 1//04... OAuth Refresh Token"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs"
-                    />
-                    <span className="text-[10px] text-slate-400 mt-1 block">
-                      Generated from Google Cloud OAuth consent authorization.
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex justify-end pt-2">
-                  <button
-                    type="submit"
-                    disabled={savingMailCreds}
-                    className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer shadow-xs disabled:opacity-50"
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-extrabold text-sm text-slate-900">Stalwart Mail Server & Automated Dispatch</h2>
+                  <span
+                    className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                      mailStatus?.isTransporterActive
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                    }`}
                   >
-                    {savingMailCreds ? 'Saving...' : 'Save & Reload Mailer'}
-                  </button>
+                    {mailStatus?.isTransporterActive
+                      ? `${mailStatus?.activeTransport === 'stalwart_jmap' ? 'Stalwart JMAP' : mailStatus?.activeTransport === 'stalwart_smtp' ? 'Stalwart SMTP' : 'Live Mailer'} Active`
+                      : 'Diagnostic Mode'}
+                  </span>
                 </div>
-              </form>
+                <p className="text-xs text-slate-500">
+                  Manages <span className="font-semibold text-slate-700">sales@eaziprints.com</span>,{' '}
+                  <span className="font-semibold text-slate-700">info@eaziprints.com</span>, and{' '}
+                  <span className="font-semibold text-slate-700">edwin@eaziprints.com</span> for plan receipts, app updates, shop verifications, and weekly settlements.
+                </p>
+              </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('mail')}
+              className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-2 shrink-0 cursor-pointer transition shadow-xs"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>Open Mail & Updates Center</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       )}
