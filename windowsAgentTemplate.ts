@@ -3,7 +3,8 @@
 //         shrinks file size ~50%, adds Windows 7 (PS 2.0) compatibility + polite /shutdown upgrades.
 
 export const LOCAL_AGENT_PORT = 17777;
-export const AGENT_VERSION = '4.6.0';
+export const AGENT_VERSION = '4.6.1';
+export const RELAY_ONLINE_TIMEOUT_MS = 120_000;
 
 export interface WindowsAgentTemplateParams {
   shopId: string;
@@ -50,7 +51,6 @@ export function buildWindowsAgentPs1Core(params: WindowsAgentTemplateParams): st
   return `# EaziPrints Printer Agent v${AGENT_VERSION} (Win 7/8/10/11, Pure .NET, Zero C# Compiler)
 param([switch]$Install)
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {} }
-try { [Net.WebRequest]::DefaultWebProxy = $null } catch {}
 try { Add-Type -AssemblyName System.Drawing } catch {}
 $ErrorActionPreference = "SilentlyContinue"
 $Port = ${LOCAL_AGENT_PORT}
@@ -110,20 +110,12 @@ function To-SafeJson($obj) {
     $ser.MaxJsonLength = 67108864
     return $ser.Serialize($obj)
 }
-function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 8, [hashtable]$Headers = $null) {
-    if ($script:HasIrm) {
-        $p = @{ Uri = $Url; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true }
-        if ($Headers) { $p["Headers"] = $Headers }
-        if ($Body) {
-            $p["Body"] = [Text.Encoding]::UTF8.GetBytes($Body)
-            $p["ContentType"] = "application/json; charset=utf-8"
-        }
-        return Invoke-RestMethod @p
-    }
+function Invoke-RawHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 8, [hashtable]$Headers = $null, [bool]$BypassProxy = $false) {
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Method = $Method
     $req.Timeout = $TimeoutSec * 1000
     $req.ReadWriteTimeout = $TimeoutSec * 1000
+    if ($BypassProxy) { $req.Proxy = $null }
     if ($Headers) {
         foreach ($hk in $Headers.Keys) { $req.Headers.Add([string]$hk, [string]$Headers[$hk]) }
     }
@@ -136,11 +128,42 @@ function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = 
         $rs.Close()
     }
     $resp = $req.GetResponse()
+    try {
+        $dh = $resp.Headers["Date"]
+        if ($dh) {
+            $srvUtc = [DateTime]::Parse($dh).ToUniversalTime()
+            $locUtc = [DateTime]::UtcNow
+            $diffMs = [int64][Math]::Floor(($srvUtc - $locUtc).TotalMilliseconds)
+            if ([Math]::Abs($diffMs) -gt 5000) { $script:ClockOffsetMs = $diffMs } else { $script:ClockOffsetMs = [int64]0 }
+        }
+    } catch {}
     $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
     $txt = $sr.ReadToEnd()
     $sr.Close(); $resp.Close()
     if ($txt) { return (From-SafeJson $txt) }
     return $null
+}
+
+function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 8, [hashtable]$Headers = $null) {
+    try {
+        return (Invoke-RawHttp $Url $Method $Body $TimeoutSec $Headers $false)
+    } catch {
+        $firstErr = $_
+        $isLocal = ($Url -match "^http://(127\\.0\\.0\\.1|localhost)")
+        if (-not $isLocal) {
+            try { return (Invoke-RawHttp $Url $Method $Body $TimeoutSec $Headers $true) } catch {}
+        }
+        if ($script:HasIrm) {
+            $p = @{ Uri = $Url; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true }
+            if ($Headers) { $p["Headers"] = $Headers }
+            if ($Body) {
+                $p["Body"] = [Text.Encoding]::UTF8.GetBytes($Body)
+                $p["ContentType"] = "application/json; charset=utf-8"
+            }
+            return Invoke-RestMethod @p
+        }
+        throw $firstErr
+    }
 }
 
 if ($Install) {
@@ -252,8 +275,41 @@ try { Set-Content -LiteralPath $PidFile -Value ([string]$PID) -Encoding ASCII -F
 Write-AgentLog "Booting EaziPrints Printer Agent v${AGENT_VERSION} (PID $PID)"
 
 $script:UnixEpoch = New-Object DateTime(1970,1,1,0,0,0,[DateTimeKind]::Utc)
-function Get-UnixMs { return [int64][Math]::Floor(([DateTime]::UtcNow - $script:UnixEpoch).TotalMilliseconds) }
-function Get-UnixSec { return [int64][Math]::Floor(([DateTime]::UtcNow - $script:UnixEpoch).TotalSeconds) }
+$script:ClockOffsetMs = [int64]0
+function Get-UnixMs { return ([int64][Math]::Floor(([DateTime]::UtcNow - $script:UnixEpoch).TotalMilliseconds) + $script:ClockOffsetMs) }
+function Get-UnixSec { return [int64][Math]::Floor((Get-UnixMs) / 1000) }
+
+function Test-PrinterTcpAlive([string]$IpAddr) {
+    if (-not $IpAddr) { return $false }
+    foreach ($tPort in @(9100, 631, 515, 80)) {
+        try {
+            $tc = New-Object System.Net.Sockets.TcpClient
+            $ar = $tc.BeginConnect($IpAddr, $tPort, $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne(220, $false)) {
+                $tc.EndConnect($ar)
+                $tc.Close()
+                return $true
+            }
+            $tc.Close()
+        } catch {}
+    }
+    return $false
+}
+
+function Test-UsbPrinterPnpAlive([string]$PrnName, $PnpOkList) {
+    if (-not $PrnName -or -not $PnpOkList -or $PnpOkList.Count -eq 0) { return $false }
+    $ignore = @("series","printer","copy","usb","class","driver","network","wifi","wi-fi","wireless","pcl","pcl6","ps","xps","v3","v4")
+    $tokens = @(([string]$PrnName).ToLower() -split "[^a-z0-9]+" | Where-Object { $_.Length -ge 3 -and ($ignore -notcontains $_) })
+    if ($tokens.Count -eq 0) { return $false }
+    foreach ($dev in $PnpOkList) {
+        $dName = ([string]$dev.Name).ToLower()
+        if (-not $dName) { continue }
+        $hits = 0
+        foreach ($tk in $tokens) { if ($dName.Contains($tk)) { $hits++ } }
+        if ($hits -ge [Math]::Min(2, $tokens.Count)) { return $true }
+    }
+    return $false
+}
 
 function Get-RealPrinters {
     $bad = @("microsoft print to pdf","microsoft xps document writer","onenote","send to onenote","fax","adobe pdf","root print queue","foxit pdf","cutepdf","anydesk printer")
@@ -261,10 +317,16 @@ function Get-RealPrinters {
     $raw = @()
     try { $raw = @(Get-CimInstance -ClassName Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, PrinterState, DetectedErrorState, ExtendedDetectedErrorState, WorkOffline, Default) } catch {}
     if (-not $raw -or $raw.Count -eq 0) {
-        try { $raw = @(Get-Printer | Select-Object Name, DriverName, PortName, PrinterStatus, WorkOffline) } catch {}
-    }
-    if (-not $raw -or $raw.Count -eq 0) {
         try { $raw = @(Get-WmiObject -Class Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, PrinterState, DetectedErrorState, ExtendedDetectedErrorState, WorkOffline, Default) } catch {}
+    }
+    $liveSpool = @{}
+    try {
+        foreach ($gp in @(Get-Printer -ErrorAction SilentlyContinue)) {
+            if ($gp.Name) { $liveSpool[[string]$gp.Name] = $gp }
+        }
+    } catch {}
+    if ((-not $raw -or $raw.Count -eq 0) -and $liveSpool.Count -gt 0) {
+        $raw = @($liveSpool.Values | Select-Object Name, DriverName, PortName, PrinterStatus, WorkOffline)
     }
     if (-not $raw -or $raw.Count -eq 0) {
         try {
@@ -280,39 +342,75 @@ function Get-RealPrinters {
             })
         } catch {}
     }
+    $pnpLoaded = $false
+    $pnpOk = @()
     foreach ($p in $raw) {
         if (-not $p.Name) { continue }
-        $lo = ([string]$p.Name).ToLower()
+        $pName = [string]$p.Name
+        $lo = $pName.ToLower()
         $skip = $false
         foreach ($b in $bad) { if ($lo.Contains($b)) { $skip = $true; break } }
         if ($skip) { continue }
         $pt = [string]$p.PortName
         $conn = "Local"
         if ($pt -match "(?i)ipp|dnssd|airprint") { $conn = "AirPrint / IPP" }
-        elseif ($pt -match "(?i)usb") { $conn = "USB" }
+        elseif ($pt -match "(?i)usb|dot4") { $conn = "USB" }
         elseif ($pt -match "(?i)wsd|ip_|tcp|socket|http|\\d+\\.\\d+\\.\\d+\\.\\d+") { $conn = "Wi-Fi / Network" }
-        $offline = [bool]$p.WorkOffline
-        $rawSt = [string]$p.PrinterStatus
+        $gpEntry = if ($liveSpool.ContainsKey($pName)) { $liveSpool[$pName] } else { $null }
+        $offline = if ($gpEntry) { [bool]$gpEntry.WorkOffline } else { [bool]$p.WorkOffline }
+        $rawSt = if ($gpEntry -and $null -ne $gpEntry.PrinterStatus) { [string]$gpEntry.PrinterStatus } else { [string]$p.PrinterStatus }
+        $rawLo = $rawSt.Trim().ToLower()
         $errCode = 0; try { if ($p.DetectedErrorState) { $errCode = [int]$p.DetectedErrorState } } catch {}
         $extErrCode = 0; try { if ($p.ExtendedDetectedErrorState) { $extErrCode = [int]$p.ExtendedDetectedErrorState } } catch {}
         $pState = 0; try { if ($p.PrinterState) { $pState = [int]$p.PrinterState } } catch {}
+        $hasHardFault = ($errCode -in @(4,6,7,8,10,11)) -or ($extErrCode -in @(4,6,7,8,10,11)) -or (($pState -band 4342291) -ne 0)
         $st = "Ready"
-        if ($offline -or $errCode -eq 9 -or $extErrCode -eq 9 -or ($pState -band 128) -ne 0 -or $rawSt -eq "7" -or $rawSt -eq "Offline") { $st = "Offline" }
-        elseif ($errCode -eq 8 -or $extErrCode -eq 8 -or ($pState -band 16) -ne 0 -or $rawSt -match "(?i)jam") { $st = "Paper Jam" }
-        elseif ($errCode -eq 4 -or $extErrCode -eq 4 -or ($pState -band 32) -ne 0 -or $rawSt -match "(?i)paperout|out of paper|no paper") { $st = "Out of Paper" }
-        elseif ($errCode -eq 6 -or $extErrCode -eq 6 -or ($pState -band 131072) -ne 0 -or $rawSt -match "(?i)notoner|toner|ink") { $st = "Out of Ink / Toner" }
-        elseif ($errCode -eq 7 -or $extErrCode -eq 7 -or ($pState -band 4194304) -ne 0 -or $rawSt -match "(?i)door|cover") { $st = "Cover Open" }
-        elseif ($errCode -eq 11 -or $extErrCode -eq 11) { $st = "Output Bin Full" }
-        elseif ($errCode -eq 10 -or $extErrCode -eq 10 -or ($pState -band 2) -ne 0 -or $rawSt -match "(?i)error|fault") { $st = "Printer Error" }
-        elseif (($pState -band 1) -ne 0 -or $rawSt -eq "6" -or $rawSt -match "(?i)pause|stop") { $st = "Paused" }
-        elseif ($rawSt -eq "4" -or $rawSt -eq "Printing") { $st = "Printing" }
-        elseif ($rawSt -eq "5" -or $rawSt -eq "Warmup") { $st = "Warming Up" }
-        elseif ($rawSt -eq "3" -or $rawSt -eq "1" -or $rawSt -eq "2" -or $rawSt -eq "0" -or $rawSt -eq "Normal" -or $rawSt -eq "Idle" -or $rawSt -eq "Other" -or $rawSt -eq "Unknown" -or -not $rawSt) { $st = "Ready" }
-        else { $st = $rawSt }
-        $ready = (-not $offline) -and ($st -eq "Ready" -or $st -eq "Printing" -or $st -eq "Warming Up")
+        if ($errCode -eq 8 -or $extErrCode -eq 8 -or ($pState -band 16) -ne 0 -or $rawLo -match "jam") { $st = "Paper Jam" }
+        elseif ($errCode -eq 4 -or $extErrCode -eq 4 -or ($pState -band 32) -ne 0 -or $rawLo -match "paperout|out of paper|no paper") { $st = "Out of Paper" }
+        elseif ($errCode -eq 6 -or $extErrCode -eq 6 -or ($pState -band 131072) -ne 0 -or $rawLo -match "notoner|no ink|out of ink") { $st = "Out of Ink / Toner" }
+        elseif ($errCode -eq 7 -or $extErrCode -eq 7 -or ($pState -band 4194304) -ne 0 -or $rawLo -match "door|cover") { $st = "Cover Open" }
+        elseif ($errCode -eq 11 -or $extErrCode -eq 11 -or $rawLo -match "binfull|bin full") { $st = "Output Bin Full" }
+        elseif ($errCode -eq 10 -or $extErrCode -eq 10 -or ($pState -band 2) -ne 0 -or $rawLo -match "error|fault") { $st = "Printer Error" }
+        elseif (($pState -band 1) -ne 0 -or $rawLo -eq "6" -or $rawLo -match "pause|stop") { $st = "Paused" }
+        elseif ($offline -or $rawLo -eq "7" -or $rawLo -match "offline" -or ((($pState -band 128) -ne 0 -or $errCode -eq 9 -or $extErrCode -eq 9) -and -not $gpEntry)) {
+            $st = "Offline"
+        }
+        elseif ($rawLo -eq "4" -or $rawLo -match "printing") { $st = "Printing" }
+        elseif ($rawLo -eq "5" -or $rawLo -match "warm") { $st = "Warming Up" }
+        elseif ($rawLo -in @("0","1","2","3","8","9","10","11","") -or $rawLo -match "normal|idle|other|unknown|powersave|power save|busy|waiting|processing|initializing|ioactive|manualfeed|tonerlow|lowtoner|lowink|serverunknown") {
+            $st = "Ready"
+        }
+        else { $st = "Ready" }
+        if ($st -eq "Offline" -and -not $hasHardFault) {
+            $hwAlive = $false
+            if ($pt -match "(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})") {
+                if (Test-PrinterTcpAlive $Matches[1]) { $hwAlive = $true }
+            } else {
+                if (-not $pnpLoaded) {
+                    $pnpLoaded = $true
+                    try {
+                        $pnpOk = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "Status='OK' AND (PNPClass='Printer' OR PNPClass='Image' OR Service='usbprint')" -ErrorAction SilentlyContinue | Select-Object Name, PNPClass, Service)
+                    } catch {}
+                    if (-not $pnpOk -or $pnpOk.Count -eq 0) {
+                        try {
+                            $pnpOk = @(Get-WmiObject -Class Win32_PnPEntity -Filter "Status='OK'" -ErrorAction SilentlyContinue | Where-Object { $_.PNPClass -eq "Printer" -or $_.PNPClass -eq "Image" -or $_.Service -eq "usbprint" } | Select-Object Name, PNPClass, Service)
+                        } catch {}
+                    }
+                }
+                if (Test-UsbPrinterPnpAlive $pName $pnpOk) { $hwAlive = $true }
+            }
+            if ($hwAlive) {
+                $st = "Ready"
+                if ($offline) {
+                    $offline = $false
+                    try { Set-Printer -Name $pName -WorkOffline $false -ErrorAction SilentlyContinue } catch {}
+                }
+            }
+        }
+        $ready = ($st -eq "Ready" -or $st -eq "Printing" -or $st -eq "Warming Up")
         $out += @{
-            id = "win_" + (([string]$p.Name) -replace "[^a-zA-Z0-9]","_")
-            name = [string]$p.Name
+            id = "win_" + ($pName -replace "[^a-zA-Z0-9]","_")
+            name = $pName
             driver = [string]$p.DriverName
             port = $pt
             connectionType = $conn
@@ -577,7 +675,11 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
         $script:LastCloudErr = ""
         return $true
     } catch {
-        $script:LastCloudErr = [string]$_.Exception.Message
+        $errTxt = [string]$_.Exception.Message
+        if ($errTxt -ne $script:LastCloudErr) {
+            Write-AgentLog ("Cloud heartbeat error: " + $errTxt)
+        }
+        $script:LastCloudErr = $errTxt
         return $false
     }
 }
@@ -870,7 +972,7 @@ try {
         }
 
         $nowUtc = [DateTime]::UtcNow
-        if ($script:InitWarmupDone -and ($nowUtc - $lastHb).TotalSeconds -ge 15) {
+        if ($script:InitWarmupDone -and ($nowUtc - $lastHb).TotalSeconds -ge 12) {
             $lastHb = $nowUtc
             $curPrn = Get-RealPrinters
             $script:CachedPrinters = $curPrn

@@ -30,6 +30,7 @@ import {
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 import {
   AGENT_VERSION as WIN_AGENT_VERSION,
+  RELAY_ONLINE_TIMEOUT_MS,
   safeAgentId,
   safeAgentToken,
   safeAgentOrigin,
@@ -2066,7 +2067,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   // Real-Time Shop Printer Readiness Gate (blocks order & payment collection if offline, out of paper, jammed, or crashed)
   const PRINTER_FAULT_RE =
-    /offline|error|paper|jam|paused|stopped|cover|door|toner|ink|fault|crash|unavailable|service|bin full/i;
+    /\boffline\b|\berror\b|paper\s*jam|\bjam\b|out\s*of\s*paper|no\s*paper|paper\s*out|\bpaused\b|\bstopped\b|cover\s*open|door\s*open|out\s*of\s*(?:ink|toner)|no\s*(?:ink|toner)|\bfault\b|\bcrash|unavailable|bin\s*full/i;
 
   async function checkShopPrinterReadiness(shopId: string): Promise<{
     ready: boolean;
@@ -2102,7 +2103,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     const lastPing = Number(relayDoc.lastPing || 0);
-    const online = lastPing > 0 && Date.now() - lastPing < 90_000;
+    const online = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
     if (!online) {
       return {
         ready: false,

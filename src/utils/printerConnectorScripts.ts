@@ -4,6 +4,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import {
   LOCAL_AGENT_PORT as SHARED_AGENT_PORT,
   AGENT_VERSION as SHARED_AGENT_VERSION,
+  RELAY_ONLINE_TIMEOUT_MS as SHARED_RELAY_TIMEOUT_MS,
   buildWindowsAgentPs1Core,
   buildWindowsSelfContainedCmdCore,
   buildWindowsZipLauncherCmd,
@@ -14,6 +15,7 @@ import {
 export const LOCAL_AGENT_PORT = SHARED_AGENT_PORT;
 export const LOCAL_AGENT_URL = `http://127.0.0.1:${LOCAL_AGENT_PORT}`;
 export const AGENT_VERSION = SHARED_AGENT_VERSION;
+export const RELAY_ONLINE_TIMEOUT_MS = SHARED_RELAY_TIMEOUT_MS;
 
 export interface ConnectorConfig {
   shopId: string;
@@ -580,7 +582,7 @@ def cloud_loop():
     last_hb = 0
     while True:
         now = time.time()
-        if now - last_hb >= 15:
+        if now - last_hb >= 12:
             last_hb = now
             sync_cloud()
         try:

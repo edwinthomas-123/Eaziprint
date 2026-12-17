@@ -10,6 +10,7 @@ import { PrintOrder, PrintSettings, StagedPrintGroup, PrinterColorMode, getPrint
 import {
   LOCAL_AGENT_URL,
   AGENT_VERSION,
+  RELAY_ONLINE_TIMEOUT_MS,
   getOrCreateLocalAgentToken,
   getRelayDocId,
 } from './printerConnectorScripts';
@@ -76,7 +77,7 @@ export interface PrinterReadinessState {
 }
 
 const PRINTER_FAULT_REGEX =
-  /offline|error|paper|jam|paused|stopped|cover|door|toner|ink|fault|crash|unavailable|service|bin full/i;
+  /\boffline\b|\berror\b|paper\s*jam|\bjam\b|out\s*of\s*paper|no\s*paper|paper\s*out|\bpaused\b|\bstopped\b|cover\s*open|door\s*open|out\s*of\s*(?:ink|toner)|no\s*(?:ink|toner)|\bfault\b|\bcrash|unavailable|bin\s*full/i;
 
 export function isPaidOrder(order: Partial<PrintOrder> | null | undefined): boolean {
   if (!order) return false;
@@ -143,7 +144,7 @@ export function evaluateRelayPrinterReadiness(
   }
 
   const lastPing = Number(relayData.lastPing || 0);
-  const online = lastPing > 0 && now - lastPing < 90_000;
+  const online = lastPing > 0 && now - lastPing < RELAY_ONLINE_TIMEOUT_MS;
   if (!online) {
     return {
       ready: false,
@@ -748,7 +749,7 @@ async function resolveShopPrinterAndStatus(
     if (relaySnap.exists()) {
       const data = relaySnap.data() as any;
       const lastPing = Number(data?.lastPing || 0);
-      const online = lastPing > 0 && Date.now() - lastPing < 90_000;
+      const online = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
       let relayPrinters: any[] = [];
       let printerName = preferredPrinter || '';
       if (typeof data?.printersJson === 'string') {

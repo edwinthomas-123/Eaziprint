@@ -36,6 +36,7 @@ import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames } fro
 import {
   LOCAL_AGENT_URL,
   AGENT_VERSION,
+  RELAY_ONLINE_TIMEOUT_MS,
   getOrCreateLocalAgentToken,
   getRelayDocId,
   buildWindowsCmdInstaller,
@@ -874,7 +875,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         relaySnapshotRef.current = data;
         setRelaySnapshotData(data);
         const lastPing = Number(data?.lastPing || 0);
-        const online = lastPing > 0 && Date.now() - lastPing < 90_000;
+        const online = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
         setIsBridgeOnline(online);
         if (data?.version) setAgentVersion(String(data.version));
         setLastAgentError(String(data?.lastOrderError || ''));
@@ -957,8 +958,26 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             setIsBridgeOnline(true);
             if (data.version) setAgentVersion(String(data.version));
             if (data.lastOrderError) setLastAgentError(String(data.lastOrderError));
-            const cleaned = (data.printers || [])
-              .filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()))
+            const filteredRaw = (data.printers || []).filter(
+              (p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase())
+            );
+            const syntheticRelay = {
+              shopId: shop?.id || data.shopId || '',
+              hostName: data.hostName || 'Windows PC',
+              platform: data.platform || 'win32',
+              version: data.version || AGENT_VERSION,
+              lastPing: Date.now(),
+              printersJson: JSON.stringify(filteredRaw),
+            };
+            const curPing = Number(relaySnapshotRef.current?.lastPing || 0);
+            if (!curPing || Date.now() - curPing >= RELAY_ONLINE_TIMEOUT_MS || data.cloudSynced === false) {
+              relaySnapshotRef.current = { ...(relaySnapshotRef.current || {}), ...syntheticRelay };
+              setRelaySnapshotData((prev: any) => ({ ...(prev || {}), ...syntheticRelay }));
+            }
+            if (shop?.id && data.cloudSynced === false) {
+              setDoc(doc(db, 'device_sessions', getRelayDocId(shop.id)), syntheticRelay, { merge: true }).catch(() => {});
+            }
+            const cleaned = filteredRaw
               .map((p: any) => ({
                 id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
                 name: p.name,
@@ -1179,7 +1198,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         if (snap.exists()) {
           const data = snap.data() as any;
           const lastPing = Number(data?.lastPing || 0);
-          if (lastPing > 0 && Date.now() - lastPing < 65_000) {
+          if (lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS) {
             setIsBridgeOnline(true);
             let parsed: any[] = [];
             try {

@@ -22,6 +22,7 @@ import { auth, db } from '../firebase';
 import {
   LOCAL_AGENT_URL,
   AGENT_VERSION,
+  RELAY_ONLINE_TIMEOUT_MS,
   getRelayDocId,
   getOrCreateLocalAgentToken,
   buildWindowsCmdInstaller,
@@ -301,8 +302,8 @@ export function WindowsPrinterManager({
           setTestingPrinter(null);
         }
 
-        // Consider live if agent pinged within the last 65 seconds
-        if (lastPing > 0 && ageMs < 65_000) {
+        // Consider live if agent pinged within the online window (120s)
+        if (lastPing > 0 && ageMs < RELAY_ONLINE_TIMEOUT_MS) {
           let parsedPrinters: any[] = [];
           try {
             if (typeof data.printersJson === 'string') {
@@ -357,6 +358,20 @@ export function WindowsPrinterManager({
               Date.now(),
               data.version || null
             );
+            if (shopId && data.cloudSynced === false) {
+              setDoc(
+                doc(db, 'device_sessions', relayDocId),
+                {
+                  shopId,
+                  hostName: data.hostName || 'Windows PC',
+                  platform: data.platform || 'win32',
+                  version: data.version || AGENT_VERSION,
+                  lastPing: Date.now(),
+                  printersJson: JSON.stringify(real),
+                },
+                { merge: true }
+              ).catch(() => {});
+            }
             if (manual) {
               toast.success(
                 real.length > 0
@@ -392,7 +407,7 @@ export function WindowsPrinterManager({
           if (snap.exists()) {
             const data = snap.data() as any;
             const lastPing = Number(data?.lastPing || 0);
-            if (lastPing > 0 && Date.now() - lastPing < 65_000) {
+            if (lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS) {
               let parsedPrinters: any[] = [];
               try {
                 if (typeof data.printersJson === 'string') {
@@ -1048,7 +1063,12 @@ export function WindowsPrinterManager({
         ) : (
           <div className="grid gap-3">
             {printers.map((p) => {
-              const isOffline = p.isReady === false || (p.status || '').toLowerCase() === 'offline';
+              const statusText = String(p.status || 'Ready');
+              const isOffline = p.isReady === false || statusText.toLowerCase() === 'offline';
+              const badgeLabel =
+                statusText.toLowerCase() === 'offline'
+                  ? 'Offline / Power Off'
+                  : statusText;
               return (
                 <div
                   key={p.id}
@@ -1072,7 +1092,7 @@ export function WindowsPrinterManager({
                           }`}
                         >
                           <span className={`w-1.5 h-1.5 rounded-full ${isOffline ? 'bg-amber-500' : 'bg-emerald-500'}`} />
-                          {isOffline ? 'Offline / Power Off' : p.status || 'Ready'}
+                          {badgeLabel}
                         </span>
                       )}
                     </div>
