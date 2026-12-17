@@ -196,7 +196,8 @@ export function Pricing({ user }: { user: User | null }) {
         recurring: Boolean(orderData.autopay),
         prefill: {
           name: shop.name || user.displayName || 'Print Shop Partner',
-          email: user.email || undefined
+          email: user.email || undefined,
+          contact: shop.phone?.replace(/\D/g, '').slice(-10) || undefined
         },
         theme: {
           color: planId === 'business_annual' ? '#059669' : '#4f46e5'
@@ -241,6 +242,10 @@ export function Pricing({ user }: { user: User | null }) {
           } finally {
             setUpgradingPlan(null);
           }
+        },
+        onPaymentFailed: (err) => {
+          toast.error(err?.description || err?.reason || 'Payment failed. Please try again.');
+          setUpgradingPlan(null);
         },
         modal: {
           ondismiss: () => {
@@ -520,7 +525,7 @@ export function Pricing({ user }: { user: User | null }) {
           }`}>
             <div>
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Free</span>
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Free Trial</span>
                 {currentPlanId === 'free' && (
                   <span className="text-[11px] font-semibold text-slate-900 bg-slate-100 px-2 py-0.5 rounded-md">
                     Active
@@ -529,18 +534,18 @@ export function Pricing({ user }: { user: User | null }) {
               </div>
               <div className="mb-4 tabular-nums">
                 <span className="text-3xl font-bold text-slate-950">₹0</span>
-                <span className="text-slate-500 text-xs font-medium">/month</span>
+                <span className="text-slate-500 text-xs font-medium"> / 15 days</span>
               </div>
-              <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 mb-5">
-                <span className="block text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Capacity</span>
-                <span className="text-sm font-semibold text-slate-900 tabular-nums">10 orders / month</span>
-                <p className="text-xs text-slate-500 mt-1">Test EaziPrints at your counter risk-free.</p>
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 mb-5">
+                <span className="block text-[11px] font-semibold text-emerald-700 uppercase tracking-wide">Capacity</span>
+                <span className="text-sm font-bold text-slate-900 tabular-nums">Unlimited Orders (15 Days Free)</span>
+                <p className="text-xs text-slate-600 mt-1">Test EaziPrints at your counter risk-free with no order caps.</p>
               </div>
 
               <ul className="space-y-2 text-xs text-slate-600 mb-6">
                 <li className="flex items-start gap-2">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Up to <strong>10 orders</strong> per month</span>
+                  <span><strong>15 days FREE</strong> with <strong>Unlimited</strong> orders</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
@@ -571,10 +576,10 @@ export function Pricing({ user }: { user: User | null }) {
                   disabled={upgradingPlan !== null}
                   className="w-full bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
                 >
-                  Switch to Free
+                  Switch to Free Trial
                 </button>
               )}
-              <p className="text-[11px] text-slate-400 text-center mt-2">Resets monthly at 10 orders.</p>
+              <p className="text-[11px] text-slate-400 text-center mt-2">Unlimited orders for first 15 days.</p>
             </div>
           </div>
 
@@ -877,9 +882,9 @@ export function Pricing({ user }: { user: User | null }) {
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               <tr className="hover:bg-slate-50/50">
-                <td className="py-3.5 px-4 font-bold text-slate-900">Monthly Order Limit</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-slate-600">10 orders</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-slate-700">200 orders</td>
+                <td className="py-3.5 px-4 font-bold text-slate-900">Order Limit</td>
+                <td className="py-3.5 px-3 text-center font-bold text-emerald-700">UNLIMITED (15 Days)</td>
+                <td className="py-3.5 px-3 text-center font-semibold text-slate-700">200 orders/mo</td>
                 <td className="py-3.5 px-3 text-center font-black text-indigo-700 bg-indigo-50/30">UNLIMITED</td>
                 <td className="py-3.5 px-3 text-center font-black text-emerald-700 bg-emerald-50/40 border-x border-emerald-100">UNLIMITED</td>
                 <td className="py-3.5 px-3 text-center font-bold text-slate-700">UNLIMITED</td>

@@ -18,7 +18,7 @@ import {
   DocumentData
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { Shop, PrintOrder, PaymentAuditLog, ShopSettlementRecord } from '../types';
+import { Shop, PrintOrder, PaymentAuditLog, ShopSettlementRecord, SettlementRequest } from '../types';
 import { StoreOrder, StoreProduct } from '../types/store';
 import { getOrderSettlementBreakdown } from '../utils/pricingAdjustment';
 
@@ -185,12 +185,64 @@ export const adminService = {
     }
   },
 
+  // Fetch early settlement requests (newest first)
+  async getSettlementRequests(limitCount: number = 100): Promise<SettlementRequest[]> {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'settlement_requests'), orderBy('createdAt', 'desc'), limit(limitCount))
+      );
+      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as SettlementRequest));
+    } catch (err) {
+      console.warn('Could not load settlement requests:', err);
+      return [];
+    }
+  },
+
+  // Fetch unsettled paid orders for a specific shop
+  async getPendingOrdersForShop(shopId: string, limitCount: number = 250): Promise<PrintOrder[]> {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'orders'), where('shopId', '==', shopId), limit(limitCount))
+      );
+      return snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as any) } as PrintOrder))
+        .filter((ord) => getOrderSettlementBreakdown(ord).isSettleable);
+    } catch (err) {
+      console.warn('Could not fetch pending orders for shop:', err);
+      return [];
+    }
+  },
+
+  // Reject / decline an early settlement request
+  async rejectSettlementRequest(
+    requestId: string,
+    adminEmail?: string,
+    adminNote?: string
+  ): Promise<void> {
+    const now = Date.now();
+    try {
+      await updateDoc(doc(db, 'settlement_requests', requestId), {
+        status: 'rejected',
+        settledBy: adminEmail || 'master_admin',
+        ...(adminNote ? { adminNote: adminNote.slice(0, 400) } : {}),
+        updatedAt: now,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `settlement_requests/${requestId}`);
+      throw err;
+    }
+  },
+
   // Mark all pending paid orders for a shop as settled atomically using writeBatch
   async markShopOrdersSettled(
     shop: Shop,
     pendingOrders: PrintOrder[],
     settledBy: string,
-    reference?: string
+    reference?: string,
+    options?: {
+      expressFee?: number;
+      settlementRequestId?: string;
+    }
   ): Promise<ShopSettlementRecord> {
     const settleable = pendingOrders.filter((ord) => {
       if (ord.shopId !== shop.id) return false;
@@ -216,13 +268,26 @@ export const adminService = {
     totalCustomerCollected = Number(totalCustomerCollected.toFixed(2));
     totalPlatformFee = Number(totalPlatformFee.toFixed(2));
 
+    const expressFee =
+      options?.expressFee && options.expressFee > 0
+        ? Number(options.expressFee.toFixed(2))
+        : 0;
+    const netPayout = Number(Math.max(0, totalShopNet - expressFee).toFixed(2));
+
     const settledAt = Date.now();
     const batchId = `STL-${settledAt.toString(36).toUpperCase()}`;
     const cleanRef = (reference || '').trim();
 
     const record: ShopSettlementRecord = {
       id: batchId,
-      amount: totalShopNet,
+      amount: netPayout,
+      grossAmount: totalShopNet,
+      ...(expressFee > 0
+        ? { expressFee, payoutType: 'express_24h' as const }
+        : { payoutType: 'sunday_free' as const }),
+      ...(options?.settlementRequestId
+        ? { settlementRequestId: options.settlementRequestId }
+        : {}),
       customerCollected: totalCustomerCollected,
       platformFee: totalPlatformFee,
       orderCount: settleable.length,
@@ -236,8 +301,8 @@ export const adminService = {
     const updatedHistory = [record, ...(shop.settlementHistory || [])];
 
     try {
-      // Chunk into batches of <= 450 operations (leaving room for the shop update in the final atomic batch)
-      const CHUNK_SIZE = 450;
+      // Chunk into batches of <= 445 operations (leaving room for shop & optional settlement_requests update)
+      const CHUNK_SIZE = 445;
       for (let start = 0; start < settleable.length; start += CHUNK_SIZE) {
         const chunk = settleable.slice(start, start + CHUNK_SIZE);
         const isLastChunk = start + CHUNK_SIZE >= settleable.length;
@@ -259,6 +324,16 @@ export const adminService = {
             settlementHistory: updatedHistory,
             updatedAt: settledAt,
           });
+          if (options?.settlementRequestId) {
+            batch.update(doc(db, 'settlement_requests', options.settlementRequestId), {
+              status: 'settled',
+              settledAt,
+              settledBy: settledBy || 'master_admin',
+              settlementBatchId: batchId,
+              ...(cleanRef ? { reference: cleanRef } : {}),
+              updatedAt: settledAt,
+            });
+          }
         }
 
         await batch.commit();

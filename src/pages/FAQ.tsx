@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, HelpCircle, ChevronDown, ChevronUp } from 'lucide-react';
+import { ArrowLeft, HelpCircle, ChevronDown, ChevronUp, MessageCircle } from 'lucide-react';
+import { APP_WHATSAPP_SUPPORT_URL } from '../constants/contact';
 
 const faqs = [
   {
@@ -27,7 +28,7 @@ const faqs = [
       { q: "What payment methods are accepted?", a: "We support secure payments via authorized third-party gateways (e.g., PhonePe), accepting UPI, credit/debit cards, and net banking." },
       { q: "When am I charged for a print job?", a: "Your payment method is charged securely at the moment you confirm your order before the print job is sent to the shop." },
       { q: "How do shop owners get paid?", a: "Earnings are settled directly to the shop owner's registered bank account according to our standard payout schedule." },
-      { q: "Are there any hidden fees?", a: "No. All costs, including print charges and any platform fees, are clearly displayed upfront before you confirm payment." }
+      { q: "Will the price change at checkout?", a: "No. The total payable amount shown in your order review is the exact final price you pay before confirming payment." }
     ]
   },
   {
@@ -45,16 +46,16 @@ const faqs = [
       { q: "Is there a subscription fee for shop owners?", a: "We offer a basic free tier. Advanced features like detailed analytics and multi-branch management may require a premium subscription." },
       { q: "What is included in the premium subscription?", a: "Premium subscriptions include advanced analytics, priority support, multi-staff access, and priority listing on the customer map." },
       { q: "How do I cancel my subscription?", a: "You can manage or cancel your active subscription at any time from your Shop Owner account settings." },
-      { q: "Do you offer a free trial for premium features?", a: "Yes, new shop owners can usually opt into a 14-day free trial to explore premium features before committing." }
+      { q: "Do you offer a free trial for shop owners?", a: "Yes, every new shop gets 15 days free with unlimited orders to experience automatic QR printing before upgrading to a paid plan." }
     ]
   },
   {
     category: "Refunds",
     items: [
-      { q: "Can I cancel a print job after paying?", a: "Due to the automated nature of the service, jobs usually cannot be cancelled once processing begins at the destination shop." },
-      { q: "What if my print quality is poor?", a: "Please address quality issues directly with the shop owner at the time of pickup. If unresolved, contact our support team." },
-      { q: "I paid, but the shop was closed. How do I get a refund?", a: "If a shop cannot fulfill your order due to closure or hardware failure, contact support with your Order ID for a full refund." },
-      { q: "How long do refunds take to process?", a: "Approved refunds are typically processed and credited back to your original payment method within 5-7 business days." }
+      { q: "Do you provide refunds on print orders?", a: "No. EaziPrints has a strict no-refund policy for taking prints. Once a print order is placed, refunds are not provided by the platform." },
+      { q: "What if there is a problem with my print (paper jam, ink issue, or quality problem)?", a: "If any problem happens while taking prints, please connect directly with the shop owner at the counter with your pickup token so they can help you right away." },
+      { q: "Are refunds available for EaziPrints Store orders?", a: "Yes. We provide refunds in the EaziPrints Store for eligible Store purchases (such as damaged, defective, wrong, or unshipped items). Reach out via WhatsApp Support with your Store Order ID." },
+      { q: "How long do eligible Store refunds take to process?", a: "Approved Store order refunds are credited back to your original payment method within 3-5 banking business days." }
     ]
   },
   {
@@ -106,8 +107,8 @@ const faqs = [
   {
     category: "Contact Support",
     items: [
-      { q: "How can I reach customer support?", a: "You can reach us via the Contact Us page, or email us directly at eazi.prints1@gmail.com." },
-      { q: "What are your support hours?", a: "Our automated systems run 24/7. Live emergency support for critical failures is also available 24/7." }
+      { q: "How can I reach customer support?", a: "You can message us directly on WhatsApp using the support link on our Contact Us page or footer, or email us at eazi.prints1@gmail.com." },
+      { q: "What are your support hours?", a: "Our automated systems run 24/7. WhatsApp and email support are available Monday to Saturday, 8:00 AM – 9:00 PM IST." }
     ]
   }
 ];
@@ -184,12 +185,23 @@ export function FAQ() {
         <p className="text-indigo-100 mb-8 max-w-2xl mx-auto">
           Can't find the answer you're looking for? Please chat with our friendly team.
         </p>
-        <Link 
-          to="/contact" 
-          className="inline-flex items-center justify-center px-8 py-3 bg-white text-indigo-600 rounded-xl font-bold hover:bg-indigo-50 transition-colors"
-        >
-          Contact Support
-        </Link>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <a
+            href={APP_WHATSAPP_SUPPORT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center justify-center gap-2 px-7 py-3 bg-emerald-500 text-white rounded-xl font-bold hover:bg-emerald-400 transition-colors"
+          >
+            <MessageCircle className="w-4 h-4" />
+            Message on WhatsApp
+          </a>
+          <Link 
+            to="/contact" 
+            className="inline-flex items-center justify-center px-8 py-3 bg-white text-indigo-600 rounded-xl font-bold hover:bg-indigo-50 transition-colors"
+          >
+            Contact Support
+          </Link>
+        </div>
       </div>
     </div>
   );

@@ -281,7 +281,7 @@ export function Review() {
           message: 'Demo printer is ready.',
           printerName: 'Demo Printer',
         }
-      : evaluateRelayPrinterReadiness(relayData, nowTick);
+      : evaluateRelayPrinterReadiness(relayData, nowTick, shop?.printers);
 
   // Instant Checkout Pre-Warmer:
   // As soon as the Review screen opens with a ready printer, silently pre-create the Razorpay
@@ -328,6 +328,7 @@ export function Review() {
     const payload = sanitizeForFirestore({
       id: orderRef.id,
       customerId,
+      ...(auth.currentUser?.email ? { customerEmail: auth.currentUser.email } : {}),
       shopId: shopId || '',
       token,
       requestDemoMode: false,
@@ -636,7 +637,7 @@ export function Review() {
             : 'application/pdf');
 
         const uploadPromise =
-          uf.file && uf.file.size <= 4 * 1024 * 1024
+          uf.file
             ? (async () => {
                 try {
                   const formData = new FormData();
@@ -647,12 +648,12 @@ export function Review() {
                   const apiRes = await fetch('/api/upload', {
                     method: 'POST',
                     body: formData,
-                    signal: AbortSignal.timeout(5000),
+                    signal: AbortSignal.timeout(12000),
                   });
                   const apiData = await parseResponseJson(apiRes, `Upload failed for ${uf.fileName}`);
                   return {
-                    url: apiData.url || `/uploads/${uf.file.name}`,
-                    path: apiData.path || `uploads/${uf.file.name}`,
+                    url: apiData.url || '',
+                    path: apiData.path || '',
                   };
                 } catch (uploadErr) {
                   console.warn('File upload fallback:', uploadErr);
@@ -690,6 +691,7 @@ export function Review() {
     const payload = sanitizeForFirestore({
       id: orderRef.id,
       customerId,
+      ...(auth.currentUser?.email ? { customerEmail: auth.currentUser.email } : {}),
       shopId: shopId || '',
       token,
       requestDemoMode,
@@ -1258,6 +1260,7 @@ export function Review() {
               </div>
             )}
           </div>
+
         </div>
       </div>
     </div>

@@ -76,6 +76,8 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
   const [assignPartnerId, setAssignPartnerId] = useState<string>('');
   const [assignPartnerName, setAssignPartnerName] = useState<string>('');
   const [assignPartnerDistrict, setAssignPartnerDistrict] = useState<string>('Ernakulam');
+  const [confirmSeedDemo, setConfirmSeedDemo] = useState(false);
+  const [confirmDeleteProductId, setConfirmDeleteProductId] = useState<string | null>(null);
 
   useEffect(() => {
     loadAllData();
@@ -132,15 +134,14 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
   };
 
   const handleSeedDemo = async () => {
-    if (window.confirm('Reset or seed default demonstration products, categories, and suppliers?')) {
-      const toastId = toast.loading('Seeding demo store catalogue...');
-      try {
-        const count = await storeService.seedDemoCatalog();
-        toast.success(`Populated ${count} demo supplies!`, { id: toastId });
-        loadAllData();
-      } catch (err: any) {
-        toast.error(err.message || 'Failed to seed demo data', { id: toastId });
-      }
+    setConfirmSeedDemo(false);
+    const toastId = toast.loading('Seeding demo store catalogue...');
+    try {
+      const count = await storeService.seedDemoCatalog();
+      toast.success(`Populated ${count} demo supplies!`, { id: toastId });
+      loadAllData();
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to seed demo data', { id: toastId });
     }
   };
 
@@ -257,8 +258,7 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    if (!window.confirm('Are you sure you want to deactivate and remove this product from the store?')) return;
-    
+    setConfirmDeleteProductId(null);
     try {
       await storeService.deleteProduct(productId);
       toast.success('Product removed from catalogue');
@@ -438,14 +438,31 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
             <span>Add New Product & Price</span>
           </button>
 
-          <button
-            onClick={handleSeedDemo}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer"
-            title="Reset default catalogue"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Seed Demo</span>
-          </button>
+          {confirmSeedDemo ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={handleSeedDemo}
+                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition cursor-pointer"
+              >
+                Confirm Seed Demo
+              </button>
+              <button
+                onClick={() => setConfirmSeedDemo(false)}
+                className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setConfirmSeedDemo(true)}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer"
+              title="Reset default catalogue"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Seed Demo</span>
+            </button>
+          )}
 
           <button
             onClick={lockAdminVault}
@@ -824,13 +841,30 @@ export function AdminStoreManagement({ user }: { user: User | null }) {
                           >
                             <Edit className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => handleDeleteProduct(p.id)}
-                            className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                            title="Deactivate / Remove Product"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {confirmDeleteProductId === p.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                onClick={() => handleDeleteProduct(p.id)}
+                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                              <button
+                                onClick={() => setConfirmDeleteProductId(null)}
+                                className="px-1.5 py-1 rounded border border-slate-200 text-slate-600 text-[10px] font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmDeleteProductId(p.id)}
+                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                              title="Deactivate / Remove Product"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );

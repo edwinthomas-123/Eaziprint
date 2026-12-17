@@ -158,7 +158,7 @@ function printDataUrlViaIframe(dataUrl: string, title: string) {
   }, 60000);
 }
 
-export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
+export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = React.memo(({
   isOpen,
   onClose,
   shopId,
@@ -172,6 +172,27 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
   const [posterPreviewUrl, setPosterPreviewUrl] = useState<string>('');
   const [isPrinting, setIsPrinting] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [stablePrinterName, setStablePrinterName] = useState<string>(connectedPrinterName || '');
+  const [stablePrinterOnline, setStablePrinterOnline] = useState<boolean>(Boolean(isPrinterOnline));
+
+  useEffect(() => {
+    if (!isOpen) {
+      setStablePrinterName(connectedPrinterName || '');
+      setStablePrinterOnline(Boolean(isPrinterOnline));
+      return;
+    }
+    if (connectedPrinterName) {
+      setStablePrinterName(connectedPrinterName);
+    }
+    if (isPrinterOnline) {
+      setStablePrinterOnline(true);
+    } else if (!connectedPrinterName) {
+      setStablePrinterOnline(false);
+    } else {
+      const t = window.setTimeout(() => setStablePrinterOnline(false), 15000);
+      return () => window.clearTimeout(t);
+    }
+  }, [isOpen, connectedPrinterName, isPrinterOnline]);
 
   const uploadUrl = `${window.location.origin}/shop/${shopId}/upload`;
   const shortShopCode = shopId.slice(0, 6).toUpperCase();
@@ -481,12 +502,12 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
       const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.92);
       const jpegBase64 = jpegDataUrl.split(',')[1] || '';
 
-      if (isPrinterOnline && jpegBase64) {
+      if (stablePrinterOnline && jpegBase64) {
         const result = await printPosterImageToPrinter({
           shopId,
           imageBase64Jpeg: jpegBase64,
           title: `QR_${shortShopCode}`,
-          preferredPrinterName: connectedPrinterName,
+          preferredPrinterName: stablePrinterName || connectedPrinterName,
         });
         if (result.ok) {
           toast.success(result.message);
@@ -522,7 +543,7 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fade-in">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65">
       {/* Hidden offscreen QR + High-Res Print Master Canvas */}
       <div ref={qrWrapperRef} className="hidden">
         <QRCodeCanvas
@@ -582,8 +603,8 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
             <span className="truncate">
               {isPrinting
                 ? 'Sending to Printer...'
-                : isPrinterOnline && connectedPrinterName
-                ? `Print on ${connectedPrinterName}`
+                : stablePrinterOnline && stablePrinterName
+                ? `Print on ${stablePrinterName}`
                 : 'Print Counter QR'}
             </span>
           </button>
@@ -623,4 +644,4 @@ export const CounterQRPosterModal: React.FC<CounterQRPosterModalProps> = ({
       </div>
     </div>
   );
-};
+});

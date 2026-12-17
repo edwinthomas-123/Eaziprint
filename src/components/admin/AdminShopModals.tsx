@@ -76,9 +76,9 @@ export function AdminShopDetailsModal({
     bwPage1: 5,
     bwPage2To15: 3,
     bwPage16Plus: 2,
-    colorPage1: 15,
-    colorPage2To15: 10,
-    colorPage16Plus: 8,
+    colorPage1: 10,
+    colorPage2To15: 8,
+    colorPage16Plus: 7,
   });
   const [saving, setSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -114,9 +114,9 @@ export function AdminShopDetailsModal({
       bwPage1: shop.pricing?.bwPage1 ?? shop.pricing?.bwBase ?? 5,
       bwPage2To15: shop.pricing?.bwPage2To15 ?? shop.pricing?.bwBase ?? 3,
       bwPage16Plus: shop.pricing?.bwPage16Plus ?? shop.pricing?.bwBase ?? 2,
-      colorPage1: shop.pricing?.colorPage1 ?? shop.pricing?.colorBase ?? 15,
-      colorPage2To15: shop.pricing?.colorPage2To15 ?? shop.pricing?.colorBase ?? 10,
-      colorPage16Plus: shop.pricing?.colorPage16Plus ?? shop.pricing?.colorBase ?? 8,
+      colorPage1: shop.pricing?.colorPage1 ?? shop.pricing?.colorBase ?? 10,
+      colorPage2To15: shop.pricing?.colorPage2To15 ?? shop.pricing?.colorBase ?? 8,
+      colorPage16Plus: shop.pricing?.colorPage16Plus ?? shop.pricing?.colorBase ?? 7,
     });
   }, [shop]);
 
@@ -193,7 +193,7 @@ export function AdminShopDetailsModal({
         location: parsedCoords || (cleanMapLink ? shop.location : undefined),
         status,
         isOpen,
-        upiId: upiId.trim(),
+        upiId: upiId.trim().toLowerCase().replace(/[^a-z0-9@._-]/g, ''),
         upiName: upiName.trim(),
         upiEnabled: Boolean(upiId.trim()),
         openingHours,
@@ -555,9 +555,12 @@ export function AdminShopDetailsModal({
                 <input
                   type="text"
                   value={upiId}
-                  onChange={(e) => setUpiId(e.target.value)}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onChange={(e) => setUpiId(e.target.value.toLowerCase().replace(/[^a-z0-9@._-]/g, ''))}
                   placeholder="shop@okaxis"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-mono font-semibold text-slate-900"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-mono font-semibold text-slate-900 lowercase"
                 />
               </div>
               <div>

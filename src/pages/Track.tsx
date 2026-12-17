@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { PrintOrder } from '../types';
-import { Loader2, CheckCircle2, Clock, Printer, Plus, RefreshCw } from 'lucide-react';
+import { PrintOrder, Shop } from '../types';
+import { Loader2, CheckCircle2, Clock, Printer, Plus, RefreshCw, Phone, Store } from 'lucide-react';
 import { clearPendingPayment, syncAndRecoverOrderPayment } from '../utils/pendingPayment';
 
 export function Track() {
   const { orderId } = useParams();
   const location = useLocation();
   const [order, setOrder] = useState<PrintOrder | null>(null);
+  const [shop, setShop] = useState<Shop | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [syncingPayment, setSyncingPayment] = useState<boolean>(false);
   const prevStatus = useRef<string | null>(null);
@@ -44,6 +45,21 @@ export function Track() {
     );
     return () => unsubscribe();
   }, [orderId]);
+
+  useEffect(() => {
+    if (!order?.shopId || order.shopId === 'demo-local-shop') return;
+    let active = true;
+    getDoc(doc(db, 'shops', order.shopId))
+      .then((snap) => {
+        if (active && snap.exists()) {
+          setShop({ id: snap.id, ...snap.data() } as Shop);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [order?.shopId]);
 
   // If the customer landed on Track while order is still PAYMENT_PENDING, automatically sync with Razorpay
   useEffect(() => {
@@ -201,6 +217,29 @@ export function Track() {
           Show token <strong className="font-mono">{order.token}</strong> at the counter to collect your prints.
         </div>
       )}
+
+      <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl text-xs text-slate-600 space-y-2">
+        <p className="leading-relaxed">
+          <strong className="text-slate-800">Any issue with your print?</strong> No refunds are provided for taking prints — please connect directly with the shop owner.
+        </p>
+        {shop && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+              <Store className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span>{shop.name}</span>
+            </span>
+            {shop.phone && (
+              <a
+                href={`tel:${shop.phone}`}
+                className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                <span>Call Shop Owner</span>
+              </a>
+            )}
+          </div>
+        )}
+      </div>
 
       {order.shopId && (
         <div className="pt-2 border-t border-slate-100 flex justify-center">

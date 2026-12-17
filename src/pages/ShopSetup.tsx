@@ -31,8 +31,14 @@ import {
   Check,
 } from 'lucide-react';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
-import { isFakeMockPrinter } from '../components/WindowsPrinterManager';
+import {
+  isFakeMockPrinter,
+  loadDeletedPrinterNames,
+  saveDeletedPrinterNames,
+} from '../components/WindowsPrinterManager';
 import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
+import { LOCAL_AGENT_URL, getRelayDocId, RELAY_ONLINE_TIMEOUT_MS } from '../utils/printerConnectorScripts';
+import { parseRelayPrinters } from '../utils/printDispatch';
 
 const DEFAULT_PRICING = {
   bwBase: 2,
@@ -40,11 +46,11 @@ const DEFAULT_PRICING = {
   bwPage1: 5,
   bwPage2To15: 3,
   bwPage16Plus: 2,
-  colorBase: 10,
-  colorDoubleSide: 15,
-  colorPage1: 15,
-  colorPage2To15: 10,
-  colorPage16Plus: 8,
+  colorBase: 7,
+  colorDoubleSide: 12,
+  colorPage1: 10,
+  colorPage2To15: 8,
+  colorPage16Plus: 7,
 };
 
 export function ShopSetup({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
@@ -92,6 +98,35 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
   const logoInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
+  const setupHydratedRef = useRef<boolean>(false);
+
+  const getDraftKey = (uid: string) => `eaziprints_shop_setup_draft_${uid}`;
+
+  const persistPrintersState = (
+    nextList: {
+      id: string;
+      name: string;
+      mappedServices: string[];
+      colorMode?: PrinterColorMode;
+      testPrinted: boolean;
+      isDefault?: boolean;
+      connectionType?: string;
+      status?: string;
+      isReady?: boolean;
+    }[]
+  ) => {
+    setPrinters(nextList);
+    try {
+      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(nextList));
+    } catch (_) {}
+    if (isExistingShop && user?.uid) {
+      setDoc(
+        doc(db, 'shops', user.uid),
+        { printers: nextList, paperSizes: ['A4'], updatedAt: Date.now() },
+        { merge: true }
+      ).catch(() => {});
+    }
+  };
 
   const getSetupPriceInput = (key: string, fallback: number) => {
     if (pricingInputs[key] !== undefined) return pricingInputs[key];
@@ -127,6 +162,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     }
 
     async function checkExistingShop() {
+      setupHydratedRef.current = false;
       try {
         const docRef = doc(db, 'shops', user!.uid);
         const docSnap = await getDoc(docRef);
@@ -143,24 +179,28 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           setServices(data.services || ['Black & White Printing', 'Color Printing']);
           if (data.coverImage) setCover(data.coverImage);
           if (data.logo) setLogo(data.logo);
-          if (data.printers) {
-            setPrinters(
-              data.printers.map((p) => {
+          if (data.printers && data.printers.length > 0) {
+            const loadedPrinters = data.printers
+              .filter((p) => !isFakeMockPrinter(p.name))
+              .map((p) => {
                 const mode = getPrinterColorMode(p);
                 return {
                   ...p,
                   colorMode: mode,
                   mappedServices: mappedServicesForColorMode(mode),
                 };
-              })
-            );
+              });
+            setPrinters(loadedPrinters);
+            try {
+              localStorage.setItem('eaziprints_saved_printers', JSON.stringify(loadedPrinters));
+            } catch (_) {}
           }
           if (data.openingHours) setOpeningHours(data.openingHours);
           if (data.workingDays) setWorkingDays(data.workingDays);
           const isLegacyDemoLink =
             (data.mapLink || '').trim() === 'https://www.google.com/maps?q=9.9312,76.2673';
           setMapLink(isLegacyDemoLink ? '' : data.mapLink || '');
-          if (data.upiId) setUpiId(data.upiId);
+          if (data.upiId) setUpiId(data.upiId.toLowerCase());
           if (data.upiName) setUpiName(data.upiName);
           if (data.termsAccepted) setTermsAccepted(true);
           if (data.pricing) {
@@ -170,23 +210,145 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               bwPage1: data.pricing.bwPage1 ?? data.pricing.bwBase ?? 5,
               bwPage2To15: data.pricing.bwPage2To15 ?? data.pricing.bwBase ?? 3,
               bwPage16Plus: data.pricing.bwPage16Plus ?? data.pricing.bwBase ?? 2,
-              colorPage1: data.pricing.colorPage1 ?? data.pricing.colorBase ?? 15,
-              colorPage2To15: data.pricing.colorPage2To15 ?? data.pricing.colorBase ?? 10,
-              colorPage16Plus: data.pricing.colorPage16Plus ?? data.pricing.colorBase ?? 8,
+              colorPage1: data.pricing.colorPage1 ?? data.pricing.colorBase ?? 10,
+              colorPage2To15: data.pricing.colorPage2To15 ?? data.pricing.colorBase ?? 8,
+              colorPage16Plus: data.pricing.colorPage16Plus ?? data.pricing.colorBase ?? 7,
             });
           }
         } else {
           setIsExistingShop(false);
+          let restoredPrinters: any[] = [];
+          try {
+            const rawDraft = localStorage.getItem(getDraftKey(user!.uid));
+            if (rawDraft) {
+              const draft = JSON.parse(rawDraft);
+              if (draft.name) setName(String(draft.name));
+              if (draft.phone) setPhone(String(draft.phone));
+              if (draft.address) setAddress(String(draft.address));
+              if (draft.city) setCity(String(draft.city));
+              if (draft.district) setDistrict(String(draft.district));
+              if (draft.pinCode) setPinCode(String(draft.pinCode));
+              if (draft.mapLink) setMapLink(String(draft.mapLink));
+              if (Array.isArray(draft.services) && draft.services.length > 0) setServices(draft.services);
+              if (draft.openingHours?.open && draft.openingHours?.close) setOpeningHours(draft.openingHours);
+              if (Array.isArray(draft.workingDays) && draft.workingDays.length > 0) setWorkingDays(draft.workingDays);
+              if (draft.pricing) setPricing({ ...DEFAULT_PRICING, ...draft.pricing });
+              if (draft.upiId) setUpiId(String(draft.upiId).toLowerCase().replace(/[^a-z0-9@._-]/g, ''));
+              if (draft.upiName) setUpiName(String(draft.upiName));
+              if (typeof draft.termsAccepted === 'boolean') setTermsAccepted(draft.termsAccepted);
+              if (Array.isArray(draft.printers) && draft.printers.length > 0) {
+                restoredPrinters = draft.printers.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
+              }
+            }
+          } catch (_) {}
+
+          if (restoredPrinters.length === 0) {
+            try {
+              const savedLocal = localStorage.getItem('eaziprints_saved_printers');
+              if (savedLocal) {
+                const parsedLocal = JSON.parse(savedLocal);
+                if (Array.isArray(parsedLocal)) {
+                  restoredPrinters = parsedLocal.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
+                }
+              }
+            } catch (_) {}
+          }
+
+          if (restoredPrinters.length === 0) {
+            try {
+              const relaySnap = await getDoc(doc(db, 'device_sessions', getRelayDocId(user!.uid)));
+              if (relaySnap.exists()) {
+                const rData = relaySnap.data() as any;
+                const lastPing = Number(rData?.lastPing || 0);
+                if (lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS) {
+                  const parsedRelay = parseRelayPrinters(rData);
+                  restoredPrinters = parsedRelay.map((p: any) => ({
+                    id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+                    name: p.name,
+                    colorMode: 'both' as PrinterColorMode,
+                    mappedServices: mappedServicesForColorMode('both'),
+                    testPrinted: true,
+                    isDefault: Boolean(p.isDefault),
+                    status: p.status,
+                    isReady: p.isReady,
+                  }));
+                }
+              }
+            } catch (_) {}
+          }
+
+          if (restoredPrinters.length > 0) {
+            const normalized = restoredPrinters.map((p: any) => {
+              const mode = getPrinterColorMode(p);
+              return {
+                ...p,
+                colorMode: mode,
+                mappedServices: mappedServicesForColorMode(mode),
+                testPrinted: Boolean(p.testPrinted ?? true),
+              };
+            });
+            setPrinters(normalized);
+            try {
+              localStorage.setItem('eaziprints_saved_printers', JSON.stringify(normalized));
+            } catch (_) {}
+          }
         }
       } catch (e: any) {
         console.warn('Could not load existing shop config:', e?.message);
       } finally {
+        setupHydratedRef.current = true;
         setLoading(false);
       }
     }
 
     checkExistingShop();
   }, [user, authLoading]);
+
+  // Auto-save first-setup draft so nothing entered during registration is lost before completion
+  useEffect(() => {
+    if (!user?.uid || isExistingShop || loading || !setupHydratedRef.current) return;
+    try {
+      localStorage.setItem(
+        getDraftKey(user.uid),
+        JSON.stringify({
+          name,
+          phone,
+          address,
+          city,
+          district,
+          pinCode,
+          mapLink,
+          services,
+          printers,
+          openingHours,
+          workingDays,
+          pricing,
+          upiId,
+          upiName,
+          termsAccepted,
+        })
+      );
+    } catch (_) {}
+  }, [
+    user?.uid,
+    isExistingShop,
+    loading,
+    name,
+    phone,
+    address,
+    city,
+    district,
+    pinCode,
+    mapLink,
+    services,
+    printers,
+    openingHours,
+    workingDays,
+    pricing,
+    upiId,
+    upiName,
+    termsAccepted,
+  ]);
 
   const toggleService = (svc: string) => {
     setServices((prev) =>
@@ -236,19 +398,21 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     const newPrinters = imported
       .filter((p) => !isFakeMockPrinter(p.name))
       .map((p) => ({
-        id: Math.random().toString(36).substring(7),
+        id: `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
         name: p.name,
         colorMode: defaultMode,
         mappedServices: mappedServicesForColorMode(defaultMode),
         testPrinted: true,
+        isDefault: Boolean(p.isDefault),
       }));
     if (newPrinters.length === 0) return;
-    setPrinters((prev) => {
-      const existingNames = new Set(prev.map((p) => p.name.toLowerCase()));
-      const filtered = newPrinters.filter((np) => !existingNames.has(np.name.toLowerCase()));
-      return [...prev, ...filtered];
-    });
-    toast.success(`Imported ${newPrinters.length} printer(s) to your shop!`);
+    const existingNames = new Set(printers.map((p) => p.name.toLowerCase()));
+    const filtered = newPrinters.filter((np) => !existingNames.has(np.name.toLowerCase()));
+    const nextList = [...printers, ...filtered];
+    persistPrintersState(nextList);
+    if (filtered.length > 0) {
+      toast.success(`Connected ${filtered.length} printer(s) to your shop!`);
+    }
   };
 
   const scanLocalPrinters = async () => {
@@ -269,6 +433,40 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       }
     }
 
+    // Check active EaziPrints Local Connector Agent (127.0.0.1:17777)
+    try {
+      const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok && Array.isArray(data.printers) && data.printers.length > 0) {
+          handlePrintersImported(data.printers);
+          toast.success(`Found and connected ${data.printers.length} printer(s)!`, { id: toastId });
+          setIsScanning(false);
+          return;
+        }
+      }
+    } catch (_) {}
+
+    // Check live Firestore printer relay
+    if (user?.uid) {
+      try {
+        const relaySnap = await getDoc(doc(db, 'device_sessions', getRelayDocId(user.uid)));
+        if (relaySnap.exists()) {
+          const rData = relaySnap.data() as any;
+          const lastPing = Number(rData?.lastPing || 0);
+          if (lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS) {
+            const parsed = parseRelayPrinters(rData);
+            if (parsed.length > 0) {
+              handlePrintersImported(parsed);
+              toast.success(`Found and connected ${parsed.length} printer(s)!`, { id: toastId });
+              setIsScanning(false);
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
@@ -287,7 +485,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       }
     } catch (_) {}
 
-    toast('No local printer detected right now. You can add or connect printers anytime from your dashboard.', {
+    toast('No local printer detected right now. Click Connect Printer or add your printer anytime.', {
       id: toastId,
     });
     setIsScanning(false);
@@ -303,8 +501,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       toast.error('Please enter a real physical printer model name.');
       return;
     }
-    setPrinters((prev) => [
-      ...prev,
+    const nextList = [
+      ...printers,
       {
         id: Math.random().toString(36).substring(7),
         name: trimmed,
@@ -312,7 +510,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
         mappedServices: mappedServicesForColorMode(manualPrinterMode),
         testPrinted: false,
       },
-    ]);
+    ];
+    persistPrintersState(nextList);
     setManualPrinterName('');
     setManualPrinterMode('both');
     setShowAddPrinterInput(false);
@@ -320,12 +519,14 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   };
 
   const removePrinter = (id: string) => {
-    setPrinters(printers.filter((p) => p.id !== id));
+    const nextList = printers.filter((p) => p.id !== id);
+    persistPrintersState(nextList);
     toast.success('Printer removed');
   };
 
   const updatePrinter = (id: string, updates: any) => {
-    setPrinters(printers.map((p) => (p.id === id ? { ...p, ...updates } : p)));
+    const nextList = printers.map((p) => (p.id === id ? { ...p, ...updates } : p));
+    persistPrintersState(nextList);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -339,7 +540,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     const cleanDistrict = district.trim();
     const cleanPinCode = pinCode.trim();
     const cleanMapLink = mapLink.trim();
-    const cleanUpi = upiId.trim();
+    const cleanUpi = upiId.trim().toLowerCase().replace(/[^a-z0-9@._-]/g, '');
     const cleanUpiName = upiName.trim();
 
     if (!cleanName) {
@@ -385,6 +586,19 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
     setSaving(true);
 
+    let finalPrinters = printers.filter((p) => p?.name && !isFakeMockPrinter(p.name));
+    if (finalPrinters.length === 0) {
+      try {
+        const savedLocal = localStorage.getItem('eaziprints_saved_printers');
+        if (savedLocal) {
+          const parsedLocal = JSON.parse(savedLocal);
+          if (Array.isArray(parsedLocal)) {
+            finalPrinters = parsedLocal.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
+          }
+        }
+      } catch (_) {}
+    }
+
     const parsedLocation = cleanMapLink ? parseCoordsFromMapLink(cleanMapLink) : null;
     const isSuperAdmin = user.email?.toLowerCase() === 'edwinmoothedan2006@gmail.com';
 
@@ -402,7 +616,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       coverImage: cover,
       logo,
       paperSizes: ['A4'],
-      printers,
+      printers: finalPrinters,
       openingHours,
       workingDays,
       razorpayEnabled: true,
@@ -411,7 +625,11 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       upiEnabled: true,
       termsAccepted: true,
       termsAcceptedAt: Date.now(),
-      pricing,
+      pricing: {
+        ...pricing,
+        bwBase: pricing.bwPage16Plus ?? pricing.bwBase ?? 2,
+        colorBase: pricing.colorPage16Plus ?? pricing.colorBase ?? 7,
+      },
       ownerId: user.uid,
       updatedAt: Date.now(),
     };
@@ -422,12 +640,44 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       shopData.status = isSuperAdmin ? 'approved' : 'pending';
       // Allow new shops to immediately use the app (QR, printers, dashboard) while awaiting admin verification
       shopData.isOpen = true;
+      shopData.autoPrintEnabled = true;
       shopData.rating = 5.0;
       shopData.createdAt = Date.now();
     }
 
     try {
       await setDoc(doc(db, 'shops', user.uid), shopData, { merge: true });
+      try {
+        localStorage.setItem('eaziprints_saved_printers', JSON.stringify(finalPrinters));
+        if (finalPrinters.length > 0) {
+          const savedNames = new Set(finalPrinters.map((p: any) => String(p?.name || '').toLowerCase()));
+          for (const scopeId of [user.uid, '']) {
+            const curDel = loadDeletedPrinterNames(scopeId);
+            const nextDel = curDel.filter((n) => !savedNames.has(n));
+            if (nextDel.length !== curDel.length) {
+              saveDeletedPrinterNames(scopeId, nextDel);
+            }
+          }
+          // If an active relay session has an empty printersJson array, repair it with the shop's connected printers
+          getDoc(doc(db, 'device_sessions', getRelayDocId(user.uid)))
+            .then((relaySnap) => {
+              if (!relaySnap.exists()) return;
+              const existing = parseRelayPrinters(relaySnap.data());
+              if (existing.length === 0) {
+                setDoc(
+                  doc(db, 'device_sessions', getRelayDocId(user.uid)),
+                  { printersJson: JSON.stringify(finalPrinters) },
+                  { merge: true }
+                ).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+        if (!isExistingShop) {
+          localStorage.setItem('autoPrintEnabled', 'true');
+        }
+        localStorage.removeItem(getDraftKey(user.uid));
+      } catch (_) {}
 
       if (!isExistingShop && !isSuperAdmin) {
         toast.success('Shop account created! You can start using your dashboard while we verify your store.', { duration: 5000 });
@@ -845,9 +1095,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                         <input
                           type="text"
                           inputMode="decimal"
-                          value={getSetupPriceInput('colorPage1', 15)}
+                          value={getSetupPriceInput('colorPage1', 10)}
                           onChange={(e) => handleSetupPriceChange('colorPage1', e.target.value)}
-                          onBlur={() => handleSetupPriceBlur('colorPage1', 15)}
+                          onBlur={() => handleSetupPriceBlur('colorPage1', 10)}
                           className="w-20 px-3 py-1.5 bg-white border border-slate-200 rounded-xl font-black text-slate-900 text-right outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition shadow-2xs"
                         />
                       </div>
@@ -859,9 +1109,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                         <input
                           type="text"
                           inputMode="decimal"
-                          value={getSetupPriceInput('colorPage2To15', 10)}
+                          value={getSetupPriceInput('colorPage2To15', 8)}
                           onChange={(e) => handleSetupPriceChange('colorPage2To15', e.target.value)}
-                          onBlur={() => handleSetupPriceBlur('colorPage2To15', 10)}
+                          onBlur={() => handleSetupPriceBlur('colorPage2To15', 8)}
                           className="w-20 px-3 py-1.5 bg-white border border-slate-200 rounded-xl font-black text-slate-900 text-right outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition shadow-2xs"
                         />
                       </div>
@@ -873,9 +1123,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                         <input
                           type="text"
                           inputMode="decimal"
-                          value={getSetupPriceInput('colorPage16Plus', 8)}
+                          value={getSetupPriceInput('colorPage16Plus', 7)}
                           onChange={(e) => handleSetupPriceChange('colorPage16Plus', e.target.value)}
-                          onBlur={() => handleSetupPriceBlur('colorPage16Plus', 8)}
+                          onBlur={() => handleSetupPriceBlur('colorPage16Plus', 7)}
                           className="w-20 px-3 py-1.5 bg-white border border-slate-200 rounded-xl font-black text-slate-900 text-right outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition shadow-2xs"
                         />
                       </div>
@@ -1088,9 +1338,12 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                       type="text"
                       required
                       value={upiId}
-                      onChange={(e) => setUpiId(e.target.value)}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      onChange={(e) => setUpiId(e.target.value.toLowerCase().replace(/[^a-z0-9@._-]/g, ''))}
                       placeholder="e.g. yourshop@okaxis or 9876543210@ybl"
-                      className="w-full bg-white border border-indigo-200/80 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs transition"
+                      className="w-full bg-white border border-indigo-200/80 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 lowercase outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs transition"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -1251,14 +1504,14 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               <div className="space-y-1">
                 <h4 className="font-bold text-slate-900 text-xs">3. Printing Standards &amp; Order Fulfillment</h4>
                 <p>
-                  Partners agree to maintain functional printing hardware, adequate ink/toner and paper stock, and a stable connection for the EaziPrints Printer Connector when using automatic printing. Orders must be printed accurately according to customer preferences including color mode, page range, orientation, duplex settings, and copy count. In the event of paper jams, low-ink streaks, or equipment faults, partners agree to provide prompt reprints or cooperate with EaziPrints support to resolve customer issues fairly.
+                  Partners agree to maintain functional printing hardware, adequate ink/toner and paper stock, and a stable connection for the EaziPrints Printer Connector when using automatic printing. Orders must be printed accurately according to customer preferences including color mode, page range, orientation, duplex settings, and copy count. No refunds are provided for taking prints; if any problem occurs with a print, customers are instructed to connect directly with the shop owner, and partners agree to provide prompt reprints or resolve customer issues fairly.
                 </p>
               </div>
 
               <div className="space-y-1">
                 <h4 className="font-bold text-slate-900 text-xs">4. Customer Payments, Processing &amp; Weekly Settlements</h4>
                 <p>
-                  Customer online print payments are securely processed through EaziPrints's integrated payment gateway so partners do not need to register or maintain separate merchant accounts. To maintain fast, reliable digital checkout and cover third-party payment gateway charges and processing costs, EaziPrints collects a small handling amount directly from the customer at checkout while preserving the partner's full configured print rates. Verified partner earnings from completed paid orders are reconciled and transferred every Sunday to the partner's registered UPI ID and account holder name on file. Partners are responsible for ensuring their UPI ID and registered UPI account name remain valid and up to date in Dashboard &rarr; Settlements.
+                  Customer online print payments are securely processed through EaziPrints's integrated payment gateway so partners do not need to register or maintain separate merchant accounts. Verified partner earnings from completed paid orders are reconciled and transferred every Sunday to the partner's registered UPI ID and account holder name on file. Partners are responsible for ensuring their UPI ID and registered UPI account name remain valid and up to date in Dashboard &rarr; Settlements.
                 </p>
               </div>
 
@@ -1320,7 +1573,26 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
         onClose={() => setShowBridgeModal(false)}
         shopId={user?.uid}
         shopName={name}
-        onPrintersImported={handlePrintersImported}
+        mappedPrinters={printers}
+        onPrintersUpdated={(updated) => {
+          const normalized = updated
+            .filter((p) => p?.name && !isFakeMockPrinter(p.name))
+            .map((p: any) => {
+              const mode = getPrinterColorMode(p);
+              return {
+                id: p.id,
+                name: p.name,
+                colorMode: mode,
+                mappedServices: mappedServicesForColorMode(mode),
+                testPrinted: Boolean(p.testPrinted),
+                isDefault: Boolean(p.isDefault),
+                connectionType: p.connectionType,
+                status: p.status,
+                isReady: p.isReady,
+              };
+            });
+          persistPrintersState(normalized);
+        }}
       />
     </div>
   );

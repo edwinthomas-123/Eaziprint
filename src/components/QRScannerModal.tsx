@@ -333,7 +333,7 @@ export function QRScannerModal({ isOpen, onClose }: QRScannerModalProps) {
 
                 <video 
                   ref={videoRef} 
-                  className="w-full h-full object-cover transform scale-x-[-1]" 
+                  className={`w-full h-full object-cover ${facingMode === 'user' ? 'transform scale-x-[-1]' : ''}`} 
                   style={{ display: isScanning ? 'block' : 'none' }}
                 />
 

@@ -32,7 +32,10 @@ import {
   syncAndRecoverOrderPayment,
   PendingPaymentRecord,
 } from '../utils/pendingPayment';
-import { applyPlatformPriceDistribution } from '../utils/pricingAdjustment';
+import {
+  applyPlatformPriceDistribution,
+  isShopInFreePlatformFeeQuota,
+} from '../utils/pricingAdjustment';
 import {
   PdfSheetPreview,
   FilePreviewModal,
@@ -177,7 +180,7 @@ export function Upload() {
           message: 'Demo printer is ready.',
           printerName: 'Demo Printer',
         }
-      : evaluateRelayPrinterReadiness(relayData, nowTick);
+      : evaluateRelayPrinterReadiness(relayData, nowTick, shop?.printers);
 
   const [uploadFiles, setUploadFiles] = useState<UploadFile[]>(() => {
     if (location.state && location.state.uploadFiles) {
@@ -260,6 +263,7 @@ export function Upload() {
   }, [colorCapabilities.supportsBw, colorCapabilities.supportsColor]);
 
   const filesRef = useRef<UploadFile[]>([]);
+  const addMoreInputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
     filesRef.current = uploadFiles;
   }, [uploadFiles]);
@@ -288,8 +292,14 @@ export function Upload() {
           pricing: {
             bwBase: 2,
             bwDoubleSide: 3,
-            colorBase: 10,
-            colorDoubleSide: 15,
+            bwPage1: 5,
+            bwPage2To15: 3,
+            bwPage16Plus: 2,
+            colorBase: 7,
+            colorDoubleSide: 12,
+            colorPage1: 10,
+            colorPage2To15: 8,
+            colorPage16Plus: 7,
           },
         });
         setLoading(false);
@@ -324,20 +334,22 @@ export function Upload() {
     const MAX_SIZE = 30 * 1024 * 1024;
     const allowedTypes = [
       'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'image/jpeg',
       'image/png',
       'image/webp',
     ];
 
-    const allowedExts = ['.pdf', '.doc', '.docx', '.jpg', '.jpeg', '.png', '.webp'];
+    const allowedExts = ['.pdf', '.jpg', '.jpeg', '.png', '.webp'];
 
     for (const file of selectedFiles) {
       const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.doc') || lowerName.endsWith('.docx')) {
+        setError(`"${file.name}" is a Word document. Please export or save it as a PDF first so your page layout prints accurately.`);
+        continue;
+      }
       const hasAllowedExt = allowedExts.some((ext) => lowerName.endsWith(ext));
       if (!allowedTypes.includes(file.type) && !hasAllowedExt) {
-        setError(`Unsupported file: ${file.name}`);
+        setError(`Unsupported file: ${file.name}. Only PDF, JPG, PNG, and WEBP files can be printed.`);
         continue;
       }
       if (file.size > MAX_SIZE) {
@@ -373,9 +385,15 @@ export function Upload() {
         };
       })
     );
+    const hadExistingFiles = filesRef.current.length > 0;
     setUploadFiles((prev) => [...prev, ...newUploads]);
     setProcessingFiles(false);
     e.target.value = '';
+    if (hadExistingFiles && newUploads.length > 0) {
+      toast.success(
+        `Added ${newUploads.length} more ${newUploads.length === 1 ? 'document' : 'documents'}`
+      );
+    }
   };
 
   const removeFile = (id: string) => {
@@ -507,8 +525,14 @@ export function Upload() {
     const pricing = shop.pricing || {
       bwBase: 2,
       bwDoubleSide: 3,
-      colorBase: 10,
-      colorDoubleSide: 15,
+      bwPage1: 5,
+      bwPage2To15: 3,
+      bwPage16Plus: 2,
+      colorBase: 7,
+      colorDoubleSide: 12,
+      colorPage1: 10,
+      colorPage2To15: 8,
+      colorPage16Plus: 7,
     };
 
     let totalColorPages = 0;
@@ -533,9 +557,9 @@ export function Upload() {
 
       let sheetPrice = 0;
       if (isColor) {
-        const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
-        const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
-        const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+        const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 10;
+        const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 8;
+        const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 7;
         const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
         sheetPrice = isDouble ? pricing.colorDoubleSide || base * 1.5 : base;
       } else {
@@ -550,9 +574,10 @@ export function Upload() {
       return sheetPrice * sheets * settings.copies;
     });
 
+    const waivePlatformFee = isShopInFreePlatformFeeQuota(shop);
     return {
       rawFilePrices: raw,
-      priceDistribution: applyPlatformPriceDistribution(raw),
+      priceDistribution: applyPlatformPriceDistribution(raw, { waivePlatformFee }),
     };
   }, [shop, uploadFiles]);
 
@@ -812,11 +837,12 @@ export function Upload() {
                 PDF, JPG, PNG · up to 30 MB
               </span>
               <input
+                ref={addMoreInputRef}
                 type="file"
                 multiple
                 className="hidden"
                 onChange={handleFiles}
-                accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp"
+                accept=".pdf,.jpg,.jpeg,.png,.webp"
                 disabled={processingFiles}
               />
             </label>
@@ -1293,7 +1319,7 @@ export function Upload() {
 
               {/* Clean Bottom Summary Bar */}
               <div className="bg-white p-5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div>
+                <div className="text-center sm:text-left">
                   <span className="text-xs text-slate-500">
                     {uploadFiles.length} {uploadFiles.length === 1 ? 'file' : 'files'}
                     {isFreeDemoActive
@@ -1302,7 +1328,7 @@ export function Upload() {
                         : ' · Test Mode (Free)'
                       : ''}
                   </span>
-                  <div className="flex items-baseline gap-2 mt-0.5">
+                  <div className="flex items-baseline justify-center sm:justify-start gap-2 mt-0.5">
                     {isFreeDemoActive ? (
                       <>
                         <span className="text-2xl font-bold text-slate-900 tabular-nums">
@@ -1320,24 +1346,40 @@ export function Upload() {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleContinue}
-                  disabled={!printerChecking && !printerReadiness.ready}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white px-6 py-3 rounded-xl font-semibold text-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
-                >
-                  {!printerChecking && !printerReadiness.ready ? (
-                    <>
-                      <AlertTriangle className="w-4 h-4" />
-                      <span>Paused ({printerReadiness.statusLabel})</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
-                      <ChevronRight className="w-4 h-4" />
-                    </>
-                  )}
-                </button>
+                <div className="w-full sm:w-auto flex flex-col gap-2.5 sm:min-w-[230px]">
+                  <button
+                    type="button"
+                    onClick={() => addMoreInputRef.current?.click()}
+                    disabled={processingFiles}
+                    className="w-full inline-flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 active:scale-[0.99] border border-slate-200 text-slate-800 px-6 py-2.5 rounded-xl font-semibold text-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    {processingFiles ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Plus className="w-4 h-4" />
+                    )}
+                    <span>{processingFiles ? 'Adding Documents...' : 'Add More Documents'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleContinue}
+                    disabled={!printerChecking && !printerReadiness.ready}
+                    className="w-full inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white px-6 py-3 rounded-xl font-semibold text-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    {!printerChecking && !printerReadiness.ready ? (
+                      <>
+                        <AlertTriangle className="w-4 h-4" />
+                        <span>Paused ({printerReadiness.statusLabel})</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}

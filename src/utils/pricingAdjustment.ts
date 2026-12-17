@@ -1,6 +1,14 @@
 import { PrintOrder } from '../types';
 
 export const PLATFORM_PROCESSING_RATE = 0.035; // 3.50%
+export const FREE_PLATFORM_FEE_ORDER_LIMIT = 20;
+
+export function isShopInFreePlatformFeeQuota(
+  shop?: { paidOrderCount?: number } | null
+): boolean {
+  const count = Math.max(0, Math.floor(Number(shop?.paidOrderCount || 0)));
+  return count < FREE_PLATFORM_FEE_ORDER_LIMIT;
+}
 
 /**
  * Calculates 3.50% of the base print total and always rounds UP to the next whole rupee (min ₹1 when > 0).
@@ -18,8 +26,12 @@ export function calculateRoundedPlatformFee(basePrice: number): number {
 /**
  * Distributes the rounded-up whole-rupee adjustment evenly across uploaded documents
  * in whole-rupee increments so each document stays a clean price and no separate fee is shown.
+ * When waivePlatformFee is true (shop's first 20 paid orders), collects zero extra fee.
  */
-export function applyPlatformPriceDistribution(rawFilePrices: number[]): {
+export function applyPlatformPriceDistribution(
+  rawFilePrices: number[],
+  options?: { waivePlatformFee?: boolean }
+): {
   rawFilePrices: number[];
   adjustedFilePrices: number[];
   shopNetTotal: number;
@@ -36,6 +48,16 @@ export function applyPlatformPriceDistribution(rawFilePrices: number[]): {
       shopNetTotal: 0,
       platformFee: 0,
       customerTotal: 0,
+    };
+  }
+
+  if (options?.waivePlatformFee) {
+    return {
+      rawFilePrices: cleanRaw,
+      adjustedFilePrices: cleanRaw.map((p) => Number(p.toFixed(2))),
+      shopNetTotal,
+      platformFee: 0,
+      customerTotal: shopNetTotal,
     };
   }
 
@@ -136,4 +158,45 @@ export function getNextSundayLabel(now = new Date()): string {
     day: 'numeric',
     month: 'short',
   });
+}
+
+export const FREE_TRIAL_DAYS = 15;
+export const FREE_TRIAL_DURATION_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
+export const EXPRESS_SETTLEMENT_FEE_INR = 5;
+
+export function getFreeTrialStatus(
+  shop?: { createdAt?: number; subscription?: { periodStart?: number; periodEnd?: number; adminGranted?: boolean } } | null,
+  nowMs: number = Date.now()
+): {
+  trialStart: number;
+  trialEnd: number;
+  isExpired: boolean;
+  daysRemaining: number;
+} {
+  const createdMs = Number(shop?.createdAt || 0);
+  const subStartMs = Number(shop?.subscription?.periodStart || 0);
+  const subEndMs = Number(shop?.subscription?.periodEnd || 0);
+
+  // If admin explicitly granted a custom periodEnd, respect it; otherwise anchor 15 days to shop creation.
+  if (shop?.subscription?.adminGranted && subEndMs > 0) {
+    const start = subStartMs > 0 ? subStartMs : subEndMs - FREE_TRIAL_DURATION_MS;
+    const msLeft = subEndMs - nowMs;
+    return {
+      trialStart: start,
+      trialEnd: subEndMs,
+      isExpired: msLeft <= 0,
+      daysRemaining: msLeft > 0 ? Math.max(1, Math.ceil(msLeft / (24 * 60 * 60 * 1000))) : 0,
+    };
+  }
+
+  const trialStart = createdMs > 0 ? createdMs : subStartMs > 0 ? subStartMs : nowMs;
+  const trialEnd = trialStart + FREE_TRIAL_DURATION_MS;
+  const msLeft = trialEnd - nowMs;
+
+  return {
+    trialStart,
+    trialEnd,
+    isExpired: msLeft <= 0,
+    daysRemaining: msLeft > 0 ? Math.max(1, Math.ceil(msLeft / (24 * 60 * 60 * 1000))) : 0,
+  };
 }

@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Sparkles, RotateCcw, Maximize2, Check, Loader2, ZoomIn } from 'lucide-react';
+import { Sparkles, RotateCcw, RotateCw, Maximize2, Check, Loader2, ZoomIn } from 'lucide-react';
 import jscanify from '../utils/jscanify';
 
 // Solves Ax = B using Gaussian elimination
@@ -83,6 +83,7 @@ export interface Point {
 interface PerspectiveCropProps {
   imageSrc: string;
   cardSideTitle?: string;
+  onImageChange?: (rotatedDataUrl: string) => void;
   onComplete: (croppedDataUrl: string) => void;
   onCancel: () => void;
 }
@@ -94,12 +95,21 @@ const CORNER_LABELS = [
   'Bottom-Left'
 ];
 
-export function PerspectiveCrop({ imageSrc, cardSideTitle = 'ID Card', onComplete, onCancel }: PerspectiveCropProps) {
+export function PerspectiveCrop({
+  imageSrc,
+  cardSideTitle = 'ID Card',
+  onImageChange,
+  onComplete,
+  onCancel,
+}: PerspectiveCropProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const scannerRef = useRef<any>(null);
-  
+
+  const [workingSrc, setWorkingSrc] = useState<string>(imageSrc);
+  const [rotating, setRotating] = useState(false);
+
   const [points, setPoints] = useState<[Point, Point, Point, Point]>([
     { x: 10, y: 10 },
     { x: 90, y: 10 },
@@ -111,6 +121,10 @@ export function PerspectiveCrop({ imageSrc, cardSideTitle = 'ID Card', onComplet
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [processing, setProcessing] = useState(false);
   const [detecting, setDetecting] = useState(false);
+
+  useEffect(() => {
+    setWorkingSrc(imageSrc);
+  }, [imageSrc]);
 
   // Initialize jscanify instance if available
   useEffect(() => {
@@ -210,7 +224,37 @@ export function PerspectiveCrop({ imageSrc, cardSideTitle = 'ID Card', onComplet
     if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
       handleImageLoad();
     }
-  }, [imageSrc]);
+  }, [workingSrc]);
+
+  const handleRotate = (direction: 'left' | 'right') => {
+    if (rotating || processing) return;
+    setRotating(true);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        const canvas = document.createElement('canvas');
+        canvas.width = srcH;
+        canvas.height = srcW;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate(direction === 'right' ? Math.PI / 2 : -Math.PI / 2);
+        ctx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
+        const rotatedDataUrl = canvas.toDataURL('image/jpeg', 0.96);
+        setWorkingSrc(rotatedDataUrl);
+        onImageChange?.(rotatedDataUrl);
+      } catch (err) {
+        console.error('Image rotation failed:', err);
+      } finally {
+        setRotating(false);
+      }
+    };
+    img.onerror = () => setRotating(false);
+    img.src = workingSrc;
+  };
 
   // Update loupe canvas when dragging a handle
   const updateLoupe = (point: Point) => {
@@ -374,13 +418,45 @@ export function PerspectiveCrop({ imageSrc, cardSideTitle = 'ID Card', onComplet
 
   return (
     <div className="flex flex-col items-center space-y-5 max-w-4xl mx-auto w-full">
+      {/* Step 1: Rotate First to Straighten Image (Both Directions) */}
+      <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-3 bg-indigo-50/70 p-3.5 px-4 rounded-2xl border border-indigo-200/80">
+        <div className="text-center sm:text-left">
+          <p className="text-xs font-bold text-indigo-950">
+            1. Straighten {cardSideTitle} Image (if rotated)
+          </p>
+          <p className="text-[11px] text-indigo-700">
+            Rotate left or right first so the card reads upright, then adjust corners below.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleRotate('left')}
+            disabled={rotating || processing || imgSize.w === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-indigo-100 text-indigo-800 text-xs font-bold rounded-xl transition border border-indigo-200 shadow-2xs cursor-pointer disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Rotate Left</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleRotate('right')}
+            disabled={rotating || processing || imgSize.w === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-indigo-100 text-indigo-800 text-xs font-bold rounded-xl transition border border-indigo-200 shadow-2xs cursor-pointer disabled:opacity-50"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span>Rotate Right</span>
+          </button>
+        </div>
+      </div>
+
       {/* Header with Title and Quick Actions */}
       <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
         <div>
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-pulse"></span>
             <h3 className="text-base font-bold text-slate-900">
-              Align {cardSideTitle} Corners
+              2. Align {cardSideTitle} Corners
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -437,7 +513,7 @@ export function PerspectiveCrop({ imageSrc, cardSideTitle = 'ID Card', onComplet
       >
         <img 
           ref={imgRef}
-          src={imageSrc} 
+          src={workingSrc} 
           alt="ID Card for crop" 
           onLoad={handleImageLoad}
           className="block touch-none select-none"

@@ -3,7 +3,7 @@
 //         shrinks file size ~50%, adds Windows 7 (PS 2.0) compatibility + polite /shutdown upgrades.
 
 export const LOCAL_AGENT_PORT = 17777;
-export const AGENT_VERSION = '4.6.1';
+export const AGENT_VERSION = '4.6.3';
 export const RELAY_ONLINE_TIMEOUT_MS = 120_000;
 
 export interface WindowsAgentTemplateParams {
@@ -104,17 +104,40 @@ function From-SafeJson([string]$s) {
     $ser.MaxJsonLength = 67108864
     return (Normalize-JsonVal ($ser.DeserializeObject($s)))
 }
+function Normalize-PrinterArray($Val) {
+    $res = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $Val) { return ,$res.ToArray() }
+    if ($Val -is [System.Collections.IDictionary] -or $Val -is [PSCustomObject]) {
+        if ($Val.name) { [void]$res.Add($Val) }
+        return ,$res.ToArray()
+    }
+    if ($Val -is [System.Collections.IEnumerable] -and -not ($Val -is [string])) {
+        foreach ($item in $Val) {
+            if ($item -and $item.name) { [void]$res.Add($item) }
+        }
+    }
+    return ,$res.ToArray()
+}
 function To-SafeJson($obj) {
-    if ($script:HasNativeJson) { return ($obj | ConvertTo-Json -Depth 6 -Compress) }
+    if ($script:HasNativeJson) {
+        if ($obj -is [Array] -and $PSVersionTable.PSVersion.Major -ge 3) {
+            $json = ConvertTo-Json -InputObject $obj -Depth 6 -Compress
+            if (-not $json) { return "[]" }
+            if ($obj.Count -ge 1 -and -not $json.StartsWith("[")) { return "[$json]" }
+            return $json
+        }
+        return ($obj | ConvertTo-Json -Depth 6 -Compress)
+    }
     $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
     $ser.MaxJsonLength = 67108864
     return $ser.Serialize($obj)
 }
-function Invoke-RawHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 8, [hashtable]$Headers = $null, [bool]$BypassProxy = $false) {
+function Invoke-RawHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 5, [hashtable]$Headers = $null, [bool]$BypassProxy = $false) {
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Method = $Method
     $req.Timeout = $TimeoutSec * 1000
     $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.KeepAlive = $false
     if ($BypassProxy) { $req.Proxy = $null }
     if ($Headers) {
         foreach ($hk in $Headers.Keys) { $req.Headers.Add([string]$hk, [string]$Headers[$hk]) }
@@ -131,10 +154,10 @@ function Invoke-RawHttp([string]$Url, [string]$Method = "GET", [string]$Body = "
     try {
         $dh = $resp.Headers["Date"]
         if ($dh) {
-            $srvUtc = [DateTime]::Parse($dh).ToUniversalTime()
+            $srvUtc = [DateTime]::Parse($dh, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
             $locUtc = [DateTime]::UtcNow
             $diffMs = [int64][Math]::Floor(($srvUtc - $locUtc).TotalMilliseconds)
-            if ([Math]::Abs($diffMs) -gt 5000) { $script:ClockOffsetMs = $diffMs } else { $script:ClockOffsetMs = [int64]0 }
+            if ([Math]::Abs($diffMs) -gt 4000) { $script:ClockOffsetMs = $diffMs } else { $script:ClockOffsetMs = [int64]0 }
         }
     } catch {}
     $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
@@ -144,7 +167,7 @@ function Invoke-RawHttp([string]$Url, [string]$Method = "GET", [string]$Body = "
     return $null
 }
 
-function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 8, [hashtable]$Headers = $null) {
+function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 5, [hashtable]$Headers = $null) {
     try {
         return (Invoke-RawHttp $Url $Method $Body $TimeoutSec $Headers $false)
     } catch {
@@ -153,7 +176,7 @@ function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = 
         if (-not $isLocal) {
             try { return (Invoke-RawHttp $Url $Method $Body $TimeoutSec $Headers $true) } catch {}
         }
-        if ($script:HasIrm) {
+        if ($script:HasIrm -and $isLocal) {
             $p = @{ Uri = $Url; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true }
             if ($Headers) { $p["Headers"] = $Headers }
             if ($Body) {
@@ -166,10 +189,16 @@ function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = 
     }
 }
 
+$InstalledPs1 = Join-Path $InstallDir "eaziprints-agent.ps1"
+
 if ($Install) {
     $selfPs1 = $MyInvocation.MyCommand.Path
-    if (-not $selfPs1) { $selfPs1 = Join-Path $InstallDir "eaziprints-agent.ps1" }
-    try { Unblock-File -LiteralPath $selfPs1 -EA SilentlyContinue } catch {}
+    if (-not $selfPs1) { $selfPs1 = $InstalledPs1 }
+    if ($selfPs1 -and (Test-Path -LiteralPath $selfPs1) -and ($selfPs1.ToLower() -ne $InstalledPs1.ToLower())) {
+        try { Copy-Item -LiteralPath $selfPs1 -Destination $InstalledPs1 -Force -EA SilentlyContinue } catch {}
+    }
+    $targetPs1 = if (Test-Path -LiteralPath $InstalledPs1) { $InstalledPs1 } else { $selfPs1 }
+    try { Unblock-File -LiteralPath $targetPs1 -EA SilentlyContinue } catch {}
     if ($ExecutionContext.SessionState.LanguageMode -eq "ConstrainedLanguage") {
         Write-Host "[ERROR] Windows AppLocker / S Mode blocked PowerShell scripts on this PC." -ForegroundColor Red
         exit 1
@@ -177,8 +206,9 @@ if ($Install) {
     $psExe = Join-Path $PSHOME "powershell.exe"
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
-    $runCmd = '"' + $psExe + '" -NoProfile -WindowStyle Minimized -ExecutionPolicy Bypass -File "' + $selfPs1 + '"'
+    $runCmd = '"' + $psExe + '" -NoProfile -WindowStyle Minimized -ExecutionPolicy Bypass -File "' + $targetPs1 + '"'
     try { Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EaziPrintsPrinterAgent" -Value $runCmd -Force -EA SilentlyContinue } catch {}
+    try { & schtasks.exe /Create /TN "EaziPrintsPrinterAgent" /TR $runCmd /SC ONLOGON /RL LIMITED /F 2>$null | Out-Null } catch {}
 
     # Politely stop any previous agent instance on port 17777 (zero taskkill /F)
     try {
@@ -205,7 +235,7 @@ if ($Install) {
         Start-Sleep -Milliseconds 250
     }
 
-    $quotedFile = '"' + $selfPs1 + '"'
+    $quotedFile = '"' + $targetPs1 + '"'
     $startErr = ""
     try {
         Start-Process -FilePath $psExe -WindowStyle Minimized -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $quotedFile) -ErrorAction Stop
@@ -224,7 +254,7 @@ if ($Install) {
     if (-not $h -or $h.version -ne "${AGENT_VERSION}") {
         Write-Host "Retrying launcher via Windows cmd start..." -ForegroundColor Yellow
         try {
-            & cmd.exe /c start "EaziPrints Agent" /min "$psExe" -NoProfile -ExecutionPolicy Bypass -File "$selfPs1"
+            & cmd.exe /c start "EaziPrints Agent" /min "$psExe" -NoProfile -ExecutionPolicy Bypass -File "$targetPs1"
         } catch {
             if (-not $startErr) { $startErr = [string]$_.Exception.Message }
         }
@@ -249,7 +279,7 @@ if ($Install) {
     }
     if ($r -and $r.ok) {
         if ($r.cloudSynced) {
-            Write-Host "[CONNECTED] Local + Cloud Sync v$($r.version) LIVE!" -ForegroundColor Green
+            Write-Host "[CONNECTED] Local + Cloud Sync v$($r.version) LIVE! (Auto-starts with Windows)" -ForegroundColor Green
         } else {
             Write-Host "[LOCAL OK] v$($r.version) - retrying cloud sync... ($($r.cloudError))" -ForegroundColor Yellow
         }
@@ -270,6 +300,22 @@ if ($Install) {
         exit 1
     }
 }
+
+# Single-instance check when launched at Windows logon (avoid duplicate background agents)
+try {
+    $existingHealth = Invoke-SafeHttp "http://127.0.0.1:${LOCAL_AGENT_PORT}/health" "GET" "" 1 $null
+    if ($existingHealth -and $existingHealth.ok) {
+        if ($existingHealth.version -eq "${AGENT_VERSION}") {
+            Write-AgentLog "Already running v${AGENT_VERSION}; exiting duplicate launch."
+            exit 0
+        } else {
+            $hdr = @{}
+            if ($AgentToken) { $hdr["X-EaziPrints-Token"] = $AgentToken }
+            Invoke-SafeHttp "http://127.0.0.1:${LOCAL_AGENT_PORT}/shutdown" "POST" "{}" 2 $hdr | Out-Null
+            Start-Sleep -Milliseconds 450
+        }
+    }
+} catch {}
 
 try { Set-Content -LiteralPath $PidFile -Value ([string]$PID) -Encoding ASCII -Force } catch {}
 Write-AgentLog "Booting EaziPrints Printer Agent v${AGENT_VERSION} (PID $PID)"
@@ -640,10 +686,11 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
     if (-not $FsDocUrl -or -not $FsApiKey) { $script:LastCloudErr = "Missing cloud config"; return $false }
     try {
         $nowMs = [string](Get-UnixMs)
+        $prnArr = Normalize-PrinterArray $PrintersList
         $prnJson = "[]"
-        if ($PrintersList -and $PrintersList.Count -gt 0) {
-            $tmp = To-SafeJson @($PrintersList)
-            if ($PrintersList.Count -eq 1 -and -not $tmp.StartsWith("[")) { $prnJson = "[$tmp]" } else { $prnJson = $tmp }
+        if ($prnArr.Count -gt 0) {
+            $tmp = To-SafeJson $prnArr
+            if ($tmp -and -not $tmp.StartsWith("[")) { $prnJson = "[$tmp]" } elseif ($tmp) { $prnJson = $tmp }
         }
         $fields = @{
             shopId = @{ stringValue = $ShopId }
@@ -937,14 +984,34 @@ function Send-Http($Stream, $Code, $Status, $Body, $ReqOrigin) {
     $Stream.Flush()
 }
 
-$listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
-try { $listener.ExclusiveAddressUse = $false } catch {}
-try { $listener.Server.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true) } catch {}
+$script:LastPrinterScanUtc = [DateTime]::MinValue
+$script:ConsecutiveCloudFails = 0
+$script:CloudBackoffUntilUtc = [DateTime]::MinValue
+
+function Refresh-CachedPrinters([bool]$Force = $false) {
+    $now = [DateTime]::UtcNow
+    if ($Force -or (-not $script:InitWarmupDone) -or (($now - $script:LastPrinterScanUtc).TotalSeconds -ge 7)) {
+        $script:CachedPrinters = Get-RealPrinters
+        $script:LastPrinterScanUtc = [DateTime]::UtcNow
+    }
+    $safeArr = Normalize-PrinterArray $script:CachedPrinters
+    return ,$safeArr
+}
+
+function Start-LocalListener {
+    $l = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
+    try { $l.ExclusiveAddressUse = $false } catch {}
+    try { $l.Server.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true) } catch {}
+    $l.Start()
+    return $l
+}
+
+$listener = $null
 $started = $false
 $bindErr = ""
 for ($try = 0; $try -lt 10; $try++) {
     try {
-        $listener.Start()
+        $listener = Start-LocalListener
         $started = $true
         Write-AgentLog "Listening on 127.0.0.1:$Port"
         break
@@ -961,29 +1028,66 @@ $script:CachedPrinters = @()
 $script:ShouldStop = $false
 $lastHb = [DateTime]::MinValue
 $lastPoll = [DateTime]::UtcNow
+$lastLoopUtc = [DateTime]::UtcNow
+$lastBindRetryUtc = [DateTime]::UtcNow
 
 try {
     while (-not $script:ShouldStop) {
+      try {
+        $nowUtc = [DateTime]::UtcNow
+        if (($nowUtc - $lastLoopUtc).TotalSeconds -gt 20) {
+            Write-AgentLog "System wake/resume detected - refreshing printer connection and cloud sync"
+            $script:ConsecutiveCloudFails = 0
+            $script:CloudBackoffUntilUtc = [DateTime]::MinValue
+            try { [Net.ServicePointManager]::FindServicePoint([Uri]$FsDocUrl).CloseConnectionGroup("") } catch {}
+            $lastHb = [DateTime]::MinValue
+            $lastPoll = [DateTime]::MinValue
+        }
+        $lastLoopUtc = $nowUtc
+
+        if (-not $started -and ($nowUtc - $lastBindRetryUtc).TotalSeconds -ge 15) {
+            $lastBindRetryUtc = $nowUtc
+            try {
+                $listener = Start-LocalListener
+                $started = $true
+                Write-AgentLog "Recovered TCP listener on 127.0.0.1:$Port"
+            } catch {}
+        }
+
         if (-not $script:InitWarmupDone -and (-not $started -or -not $listener.Pending())) {
             $script:InitWarmupDone = $true
-            $script:CachedPrinters = Get-RealPrinters
-            $cloudOk = Sync-CloudHeartbeat $script:CachedPrinters "" "" "" "" ""
+            $curPrn = Refresh-CachedPrinters $true
+            $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
             $lastHb = [DateTime]::UtcNow
         }
 
         $nowUtc = [DateTime]::UtcNow
-        if ($script:InitWarmupDone -and ($nowUtc - $lastHb).TotalSeconds -ge 12) {
-            $lastHb = $nowUtc
-            $curPrn = Get-RealPrinters
-            $script:CachedPrinters = $curPrn
-            $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
-        }
-        if ($script:InitWarmupDone -and ($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
-            $lastPoll = $nowUtc
-            Poll-CloudJobs
+        if ($script:InitWarmupDone -and $nowUtc -ge $script:CloudBackoffUntilUtc) {
+            if (($nowUtc - $lastHb).TotalSeconds -ge 10) {
+                $lastHb = $nowUtc
+                $curPrn = Refresh-CachedPrinters $true
+                $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
+                if ($cloudOk) {
+                    $script:ConsecutiveCloudFails = 0
+                } else {
+                    $script:ConsecutiveCloudFails++
+                    $waitSec = [Math]::Min(18, 3 * $script:ConsecutiveCloudFails)
+                    $script:CloudBackoffUntilUtc = [DateTime]::UtcNow.AddSeconds($waitSec)
+                    if ($script:ConsecutiveCloudFails -ge 3) {
+                        try { [Net.ServicePointManager]::FindServicePoint([Uri]$FsDocUrl).CloseConnectionGroup("") } catch {}
+                    }
+                }
+            } elseif (($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
+                $lastPoll = $nowUtc
+                Poll-CloudJobs
+            }
         }
 
-        if (-not $started -or -not $listener.Pending()) { Start-Sleep -Milliseconds 50; continue }
+        $hasPending = $false
+        if ($started) {
+            try { $hasPending = $listener.Pending() } catch { $started = $false }
+        }
+        if (-not $hasPending) { Start-Sleep -Milliseconds 50; continue }
         $client = $listener.AcceptTcpClient()
         try {
             $client.ReceiveTimeout = 2500
@@ -1015,7 +1119,9 @@ try {
             $lines = $hdrText -split "\`r\`n"
             $reqParts = $lines[0] -split " "
             $method = $reqParts[0]
-            $path = ($reqParts[1] -split "\\?")[0]
+            $rawUrl = $reqParts[1]
+            $path = ($rawUrl -split "\\?")[0]
+            $forceRefresh = ($rawUrl -match "refresh=1")
             $reqOrigin = ""; $reqTok = ""
             foreach ($l in $lines) {
                 if ($l -match "(?i)^Origin:\\s*(.+)$") { $reqOrigin = $Matches[1].Trim() }
@@ -1038,12 +1144,12 @@ try {
                     $script:ShouldStop = $true
                 }
             } elseif ($path -eq "/status" -or $path -eq "/printers") {
-                $prn = if ($script:InitWarmupDone) { Get-RealPrinters } else { $script:CachedPrinters }
-                $script:CachedPrinters = $prn
+                $prn = if ($forceRefresh) { Refresh-CachedPrinters $true } else { Refresh-CachedPrinters $false }
+                $prnSafe = Normalize-PrinterArray $prn
                 $respObj = @{
                     ok = $true; online = $true; cloudSynced = $cloudOk; cloudError = $script:LastCloudErr
                     lastOrderDoneId = $script:LastOrderDoneId; lastOrderMessage = $script:LastOrderMsg; lastOrderError = $script:LastOrderErr
-                    shopId = $ShopId; hostName = $env:COMPUTERNAME; platform = "win32"; version = "${AGENT_VERSION}"; printers = @($prn)
+                    shopId = $ShopId; hostName = $env:COMPUTERNAME; platform = "win32"; version = "${AGENT_VERSION}"; printers = $prnSafe
                 }
                 Send-Http $stream 200 "OK" (To-SafeJson $respObj) $reqOrigin
             } elseif ($method -eq "POST" -and $path -eq "/test-print") {
@@ -1107,9 +1213,13 @@ try {
         } finally {
             try { $client.Close() } catch {}
         }
+      } catch {
+        Write-AgentLog ("Loop warning: " + [string]$_.Exception.Message)
+        Start-Sleep -Seconds 2
+      }
     }
 } finally {
-    if ($started) { try { $listener.Stop() } catch {} }
+    if ($started -and $listener) { try { $listener.Stop() } catch {} }
 }
 `;
 }

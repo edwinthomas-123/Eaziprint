@@ -181,6 +181,7 @@ export function OrderCoverPage() {
       link.href = downloadUrl;
       link.download = `EaziPrints_CoverSlip_${order?.token || 'Order'}.pdf`;
       link.click();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 4000);
 
       toast.success("Black & White Cover PDF saved successfully!", { id: toastId });
     } catch (e) {
@@ -319,8 +320,8 @@ export function OrderCoverPage() {
         <div id="printable-cover-card" ref={printAreaRef} className="shrink-0">
           <PrintCoverPage 
             token={order.token}
-            customerName={customer?.displayName || customer?.email?.split('@')[0] || 'Edwin Thomas'}
-            shopName={shop?.name || 'ABC Print Shop'}
+            customerName={customer?.displayName || customer?.email?.split('@')[0] || 'Walk-in Customer'}
+            shopName={shop?.name || 'Print Shop'}
             date={dateFormatted}
             time={timeFormatted}
             orderId={order.id?.substring(0, 8).toUpperCase() || '#54219'}
@@ -332,8 +333,8 @@ export function OrderCoverPage() {
             duplex={settings.sides === 'Double' ? 'Yes' : 'No'}
             orientation={settings.orientation || 'Portrait'}
             totalPaid={order.price}
-            paymentMethod="UPI"
-            status={order.status === 'Completed' ? 'Completed' : 'Completed'}
+            paymentMethod={(order as any).paymentMethod?.toUpperCase() || 'UPI'}
+            status={order.status}
           />
         </div>
       </div>

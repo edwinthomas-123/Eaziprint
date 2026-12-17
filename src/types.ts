@@ -158,6 +158,7 @@ export type Shop = {
   updatedAt?: number;
   settlementHistory?: ShopSettlementRecord[];
   plan?: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+  paidOrderCount?: number;
   businessPlusPrice?: number;
   subscription?: {
     plan: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
@@ -276,6 +277,8 @@ export type PrintOrder = {
   filesPurgedAt?: number;
   shopNetAmount?: number;
   platformFeeAmount?: number;
+  platformFeeWaived?: boolean;
+  countedTowardsShopQuota?: boolean;
   paymentMode?: string;
   testModeNoPayment?: boolean;
   settlementStatus?: 'PENDING' | 'SETTLED' | 'NOT_APPLICABLE';
@@ -288,6 +291,10 @@ export type PrintOrder = {
 export interface ShopSettlementRecord {
   id: string;
   amount: number;
+  grossAmount?: number;
+  expressFee?: number;
+  payoutType?: 'sunday_free' | 'express_24h';
+  settlementRequestId?: string;
   customerCollected: number;
   platformFee: number;
   orderCount: number;
@@ -296,6 +303,28 @@ export interface ShopSettlementRecord {
   reference?: string;
   settledAt: number;
   settledBy?: string;
+}
+
+export interface SettlementRequest {
+  id: string;
+  shopId: string;
+  shopName: string;
+  upiId: string;
+  upiName: string;
+  grossAmount: number;
+  expressFee: number;
+  netPayoutAmount: number;
+  orderCount: number;
+  orderIds: string[];
+  status: 'pending' | 'settled' | 'rejected';
+  requestedBy?: string;
+  createdAt: number;
+  updatedAt: number;
+  settledAt?: number;
+  settledBy?: string;
+  settlementBatchId?: string;
+  reference?: string;
+  adminNote?: string;
 }
 
 export interface PaymentAuditLog {
@@ -347,21 +376,22 @@ export interface PartnerPlan {
 export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
   free: {
     id: 'free',
-    name: 'Free',
+    name: 'Free Starter Trial',
     price: 0,
-    priceLabel: '₹0/month',
+    priceLabel: '₹0 (15 Days Free)',
     billingCycle: 'monthly',
-    orderLimit: 10,
-    orderLimitLabel: '10 orders/month',
-    description: 'Try EaziPrints at your counter before switching full-time.',
+    badge: '15 Days Free • Unlimited',
+    orderLimit: null,
+    orderLimitLabel: '15 Days Free • Unlimited Orders',
+    description: '15 days free with unlimited orders to test EaziPrints at your counter.',
     features: [
-      'Up to 10 orders/month',
+      '15 days FREE with UNLIMITED orders',
       'Counter QR code order portal',
-      'Customer pickup queue',
+      'Windows 1-Click Auto-Print Connector',
       'Standard document upload & 100+ free PDF tools',
-      'Real-time order notifications'
+      'Weekly Sunday UPI payouts & live notifications'
     ],
-    upgradeMessage: 'Upgrade to Business Unlimited (₹599/mo or ₹5,999/yr) to remove all limits.'
+    upgradeMessage: 'After 15 days, upgrade to Starter (₹99/mo) or Business Unlimited (₹599/mo).'
   },
   starter: {
     id: 'starter',

@@ -1,13 +1,14 @@
 import { User } from 'firebase/auth';
 import { useEffect, useState, useRef } from 'react';
-import { collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch, onSnapshot, orderBy, limit, startAfter, documentId, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import { collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, onSnapshot, orderBy, limit, startAfter, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { db, logOut, handleFirestoreError, OperationType } from '../firebase';
 import { PrintOrder, Shop, UserProfile } from '../types';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { FileText, LogOut, Search, Filter, MapPin, Clock, Tag, Printer, ArrowRight, XCircle, Folder, Loader2 } from 'lucide-react';
 
 export function Profile({ user }: { user: User | null }) {
+  const navigate = useNavigate();
   const [orders, setOrders] = useState<PrintOrder[]>([]);
   const [shops, setShops] = useState<Record<string, Shop>>({});
   const [loading, setLoading] = useState(true);
@@ -15,9 +16,9 @@ export function Profile({ user }: { user: User | null }) {
   const [statusFilter, setStatusFilter] = useState('All');
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [confirmDeleteFileKey, setConfirmDeleteFileKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'orders' | 'files'>('orders');
-  const [editingBalance, setEditingBalance] = useState(false);
-  const [customBalanceInput, setCustomBalanceInput] = useState('');
   const [liveOrders, setLiveOrders] = useState<PrintOrder[]>([]);
   const [olderOrders, setOlderOrders] = useState<PrintOrder[]>([]);
   const [lastOrderCursor, setLastOrderCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
@@ -25,31 +26,7 @@ export function Profile({ user }: { user: User | null }) {
   const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
   const loadedShopIdsRef = useRef<Set<string>>(new Set());
 
-  const handleSaveCustomBalance = async () => {
-    if (!user || !profile) return;
-    const amount = parseFloat(customBalanceInput);
-    if (isNaN(amount) || amount < 0) {
-      toast.error("Please enter a valid balance amount");
-      return;
-    }
-    try {
-      await setDoc(doc(db, 'users', user.uid), { walletBalance: amount }, { merge: true });
-      setProfile({ ...profile, walletBalance: amount });
-      toast.success(`Wallet balance updated to ₹${amount.toFixed(2)}!`);
-      setEditingBalance(false);
-    } catch (e) {
-      console.error(e);
-      toast.error("Failed to update wallet balance");
-    }
-  };
-
   const prevOrders = useRef<Record<string, string>>({});
-
-  useEffect(() => {
-    if (Notification.permission === 'default') {
-      Notification.requestPermission();
-    }
-  }, []);
 
   // Merge live top-25 orders with paginated older orders (deduplicated)
   useEffect(() => {
@@ -150,8 +127,10 @@ export function Profile({ user }: { user: User | null }) {
           const oldStatus = prevOrders.current[change.doc.id];
           if (oldStatus && oldStatus !== data.status) {
             toast.success(`Order status: ${data.status}`);
-            if (Notification.permission === 'granted') {
-              new Notification('EaziPrints Order Update', { body: `Your order is now: ${data.status}` });
+            if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+              try {
+                new window.Notification('EaziPrints Order Update', { body: `Your order is now: ${data.status}` });
+              } catch {}
             }
           }
         }
@@ -223,27 +202,25 @@ export function Profile({ user }: { user: User | null }) {
   };
 
   const handleCancelOrder = async (order: PrintOrder) => {
-    if (!user || !profile || !order.id) return;
-    const confirmCancel = window.confirm("Are you sure you want to cancel this order? The amount will be refunded to your in-app wallet.");
-    if (!confirmCancel) return;
-    
+    if (!user || !order.id) return;
+    if (order.status !== 'Waiting' || order.paymentStatus === 'PAID') {
+      toast.error("Paid or active print orders cannot be cancelled once sent to the printer.");
+      setConfirmCancelId(null);
+      return;
+    }
+
     setCancellingId(order.id);
     try {
-      const newBalance = (profile.walletBalance || 0) + (order.price || 0);
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'users', user.uid), { walletBalance: newBalance }, { merge: true });
-      batch.update(doc(db, 'orders', order.id), { status: 'Cancelled', updatedAt: Date.now() });
-      await batch.commit();
-
-      setProfile({ ...profile, walletBalance: newBalance });
+      await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled', updatedAt: Date.now() });
       setLiveOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'Cancelled' } : o));
       setOlderOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'Cancelled' } : o));
-      toast.success("Order cancelled. Amount refunded to wallet.");
+      toast.success("Unpaid order cancelled.");
     } catch (e) {
       console.error(e);
       toast.error("Failed to cancel order.");
     } finally {
       setCancellingId(null);
+      setConfirmCancelId(null);
     }
   };
 
@@ -273,7 +250,6 @@ export function Profile({ user }: { user: User | null }) {
 
 
   const handleDeleteFile = async (filePath: string, orderId: string, fileIdx: number) => {
-    if (!window.confirm("Are you sure you want to delete this file from everywhere?")) return;
     try {
       if (filePath) {
         try {
@@ -292,12 +268,14 @@ export function Profile({ user }: { user: User | null }) {
       if (order && order.files) {
          const newFiles = [...order.files];
          newFiles[fileIdx] = { ...newFiles[fileIdx], fileUrl: '', filePath: '' };
-         await updateDoc(orderRef, { files: newFiles });
+         await updateDoc(orderRef, { files: newFiles, updatedAt: Date.now() });
       }
       toast.success("File deleted");
     } catch(err) {
        console.error(err);
        toast.error("Failed to delete file");
+    } finally {
+      setConfirmDeleteFileKey(null);
     }
   };
 
@@ -457,7 +435,7 @@ export function Profile({ user }: { user: User | null }) {
                 minute: '2-digit'
               });
               
-              const canCancel = order.status === 'Payment Complete' || order.status === 'Waiting';
+              const canCancel = order.status === 'Waiting' && order.paymentStatus !== 'PAID';
 
               return (
                 <div 
@@ -473,16 +451,36 @@ export function Profile({ user }: { user: User | null }) {
                       </div>
                       <p className="text-[11px] text-slate-500 ml-5 notranslate" translate="no">{shopAddress}</p>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {canCancel && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {canCancel && confirmCancelId === order.id ? (
+                        <div className="flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1 rounded-full mr-1">
+                          <span className="text-[11px] font-semibold text-red-700">Cancel order?</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelOrder(order)}
+                            disabled={cancellingId === order.id}
+                            className="text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 px-2 py-0.5 rounded-full cursor-pointer disabled:opacity-50"
+                          >
+                            {cancellingId === order.id ? 'Cancelling...' : 'Yes'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCancelId(null)}
+                            className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 px-1.5 py-0.5 cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : canCancel ? (
                         <button 
-                          onClick={() => handleCancelOrder(order)}
+                          type="button"
+                          onClick={() => setConfirmCancelId(order.id!)}
                           disabled={cancellingId === order.id}
                           className="flex items-center gap-1 text-[11px] font-bold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 px-2.5 py-1 rounded-full transition mr-2 cursor-pointer"
                         >
-                          <XCircle className="w-3.5 h-3.5" /> Cancel & Refund
+                          <XCircle className="w-3.5 h-3.5" /> Cancel Order
                         </button>
-                      )}
+                      ) : null}
                       <span className={`inline-flex items-center border text-[11px] px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider ${getStatusBadgeStyles(order.status)}`}>
                         {order.status}
                       </span>
@@ -521,9 +519,13 @@ export function Profile({ user }: { user: User | null }) {
 
                       {/* Action Links */}
                       <div className="flex flex-col sm:flex-row items-center gap-2">
-                        {order.status === 'Completed' || order.status === 'Cancelled' ? (
-                          <button onClick={() => toast.success('Files added to reorder queue!')} className="inline-flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-3.5 py-2 rounded-xl transition cursor-pointer">
-                            <Printer className="w-3.5 h-3.5" /> Reprint
+                        {(order.status === 'Completed' || order.status === 'Cancelled') && order.shopId ? (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/shop/${order.shopId}/upload`)}
+                            className="inline-flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-3.5 py-2 rounded-xl transition cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> Order Again
                           </button>
                         ) : null}
                         <Link 
@@ -637,14 +639,42 @@ export function Profile({ user }: { user: User | null }) {
                      </div>
                    )}
                    <div className="flex items-center gap-2 mt-auto pt-3 border-t border-slate-100">
-                     {f.fileUrl && (
-                       <a href={f.fileUrl} target="_blank" rel="noreferrer" className="flex-1 text-center bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium text-xs py-1.5 rounded-lg transition">
-                         View
-                       </a>
+                     {confirmDeleteFileKey === `${f.orderId}_${f.fileIdx}` ? (
+                       <div className="flex items-center justify-between w-full gap-2 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-lg">
+                         <span className="text-[11px] font-semibold text-red-700">Delete file?</span>
+                         <div className="flex items-center gap-1.5">
+                           <button
+                             type="button"
+                             onClick={() => handleDeleteFile(f.filePath, f.orderId, f.fileIdx)}
+                             className="bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] px-2.5 py-1 rounded cursor-pointer"
+                           >
+                             Delete
+                           </button>
+                           <button
+                             type="button"
+                             onClick={() => setConfirmDeleteFileKey(null)}
+                             className="text-slate-600 hover:text-slate-900 font-semibold text-[11px] px-1.5 py-1 cursor-pointer"
+                           >
+                             Cancel
+                           </button>
+                         </div>
+                       </div>
+                     ) : (
+                       <>
+                         {f.fileUrl && (
+                           <a href={f.fileUrl} target="_blank" rel="noreferrer" className="flex-1 text-center bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium text-xs py-1.5 rounded-lg transition">
+                             View
+                           </a>
+                         )}
+                         <button
+                           type="button"
+                           onClick={() => setConfirmDeleteFileKey(`${f.orderId}_${f.fileIdx}`)}
+                           className="flex-1 text-center bg-red-50 text-red-600 hover:bg-red-100 font-medium text-xs py-1.5 rounded-lg transition cursor-pointer"
+                         >
+                           Delete
+                         </button>
+                       </>
                      )}
-                     <button onClick={() => handleDeleteFile(f.filePath, f.orderId, f.fileIdx)} className="flex-1 text-center bg-red-50 text-red-600 hover:bg-red-100 font-medium text-xs py-1.5 rounded-lg transition">
-                       Delete
-                     </button>
                    </div>
                 </div>
               ))

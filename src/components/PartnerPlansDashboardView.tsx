@@ -7,6 +7,7 @@ import {
   Sparkles, RefreshCw, UserX, Calculator, MessageSquareOff, Users
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { getFreeTrialStatus } from '../utils/pricingAdjustment';
 
 interface PartnerPlansDashboardViewProps {
   shop: Shop;
@@ -33,6 +34,7 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
 
   const currentPlanId: SubscriptionPlanId = (shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlan = PARTNER_PLANS[currentPlanId] || PARTNER_PLANS.free;
+  const freeTrial = getFreeTrialStatus(shop);
 
   const handleSelectPlan = async (planId: SubscriptionPlanId) => {
     if (currentPlanId === planId) {
@@ -91,7 +93,7 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
 
       const cycleLabel = data.billingCycle === 'yearly' ? 'yr' : 'mo';
 
-      await openRazorpayModal({
+      const checkoutResult = await openRazorpayModal({
         key: data.keyId,
         amount: data.amount,
         currency: data.currency || 'INR',
@@ -143,11 +145,19 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
             setUpgradingPlan(null);
           }
         },
+        onPaymentFailed: (err) => {
+          toast.error(err?.description || err?.reason || 'Payment failed. Please try again.');
+          setUpgradingPlan(null);
+        },
         onDismiss: () => {
           setUpgradingPlan(null);
           toast('Plan upgrade paused.');
         }
       });
+
+      if (!checkoutResult.success) {
+        throw new Error(checkoutResult.error || 'Could not open payment checkout window');
+      }
     } catch (err: any) {
       console.error('Plan upgrade error:', err);
       toast.error(err.message || 'Payment initiation failed', { id: toastId });
@@ -174,14 +184,26 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           </div>
 
           <p className="text-xs text-slate-300 max-w-xl leading-relaxed">
-            {currentPlan.description} Quota: <strong className="text-white">{currentPlan.orderLimitLabel}</strong>.
+            {currentPlanId === 'free'
+              ? freeTrial.isExpired
+                ? 'Your 15-day free unlimited trial has ended. Choose Starter (₹99/mo) or Business Unlimited (₹599/mo) below to keep accepting orders.'
+                : `You are enjoying 15 days FREE with UNLIMITED orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining).`
+              : `${currentPlan.description} Quota: ${currentPlan.orderLimitLabel}.`}
           </p>
         </div>
 
         <div className="bg-slate-800 rounded-xl px-5 py-3.5 border border-slate-700 text-left sm:text-right shrink-0">
           <span className="text-xs text-slate-400 block">Order Capacity</span>
-          <span className="text-lg font-bold text-emerald-400 tabular-nums">
-            {currentPlan.orderLimit === null ? 'UNLIMITED' : `${currentPlan.orderLimit} Orders`}
+          <span className={`text-lg font-bold tabular-nums ${
+            currentPlanId === 'free' && freeTrial.isExpired ? 'text-rose-400' : 'text-emerald-400'
+          }`}>
+            {currentPlanId === 'free'
+              ? freeTrial.isExpired
+                ? 'TRIAL ENDED'
+                : `UNLIMITED · ${freeTrial.daysRemaining}d left`
+              : currentPlan.orderLimit === null
+              ? 'UNLIMITED'
+              : `${currentPlan.orderLimit} Orders`}
           </span>
         </div>
       </div>

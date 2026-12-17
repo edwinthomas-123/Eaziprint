@@ -12,8 +12,10 @@ import {
   Twitter,
   Linkedin,
   Facebook,
-  Instagram
+  Instagram,
+  MessageCircle
 } from 'lucide-react';
+import { APP_WHATSAPP_SUPPORT_URL } from '../constants/contact';
 
 export function ContactUs() {
   const [formData, setFormData] = useState({
@@ -90,13 +92,20 @@ export function ContactUs() {
               </div>
 
               <div className="flex gap-4">
-                <div className="w-12 h-12 bg-indigo-50 rounded-2xl flex items-center justify-center flex-shrink-0">
-                  <MessageSquare className="w-6 h-6 text-indigo-600" />
+                <div className="w-12 h-12 bg-emerald-50 rounded-2xl flex items-center justify-center flex-shrink-0">
+                  <MessageCircle className="w-6 h-6 text-emerald-600" />
                 </div>
                 <div>
-                  <p className="text-sm font-bold text-slate-900">Online Support</p>
-                  <a href="mailto:eazi.prints1@gmail.com" className="text-slate-600 hover:text-indigo-600 transition-colors">eazi.prints1@gmail.com</a>
-                  <p className="text-xs text-slate-500 mt-1">Available 24/7 via Email</p>
+                  <p className="text-sm font-bold text-slate-900">WhatsApp Support</p>
+                  <a
+                    href={APP_WHATSAPP_SUPPORT_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-sm font-bold text-emerald-700 hover:text-emerald-800 hover:underline transition-colors"
+                  >
+                    Message Directly on WhatsApp
+                  </a>
+                  <p className="text-xs text-slate-500 mt-1">Instant chat support (number kept private)</p>
                 </div>
               </div>
 
@@ -146,7 +155,19 @@ export function ContactUs() {
             <AlertCircle className="w-6 h-6 text-amber-600 flex-shrink-0 mt-1" />
             <div>
               <h4 className="font-bold text-amber-900">Priority Support</h4>
-              <p className="text-sm text-amber-800 mt-1">For urgent partner shop issues or payment questions, email our priority support desk: <a href="mailto:eazi.prints1@gmail.com" className="font-bold underline text-amber-900 hover:text-amber-950">eazi.prints1@gmail.com</a></p>
+              <p className="text-sm text-amber-800 mt-1">
+                For urgent partner shop issues or store order help,{' '}
+                <a
+                  href={APP_WHATSAPP_SUPPORT_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-bold underline text-emerald-800 hover:text-emerald-950"
+                >
+                  message us on WhatsApp
+                </a>{' '}
+                or email{' '}
+                <a href="mailto:eazi.prints1@gmail.com" className="font-bold underline text-amber-900 hover:text-amber-950">eazi.prints1@gmail.com</a>.
+              </p>
             </div>
           </div>
           

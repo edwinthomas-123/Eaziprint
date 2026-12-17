@@ -9,9 +9,10 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
-import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import { collection, limit, onSnapshot, orderBy, query, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import { db } from '../firebase';
 import { adminService, GlobalPlatformStats, PlatformAnnouncement } from '../services/adminService';
-import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord } from '../types';
+import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord, SettlementRequest } from '../types';
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
 import { AdminMailCenter } from '../components/admin/AdminMailCenter';
@@ -74,6 +75,11 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [isDeletingShop, setIsDeletingShop] = useState(false);
 
+  // Reject Shop Modal
+  const [rejectingShop, setRejectingShop] = useState<Shop | null>(null);
+  const [rejectReason, setRejectReason] = useState('Location verification or incomplete store details');
+  const [isRejectingShop, setIsRejectingShop] = useState(false);
+
   // New Admin Email Modal
   const [newAdminInput, setNewAdminInput] = useState('');
 
@@ -90,12 +96,18 @@ export function MasterAdmin({ user }: { user: User | null }) {
   // Weekly Settlements State
   const [settlementSearch, setSettlementSearch] = useState('');
   const [settlementFilter, setSettlementFilter] = useState<'all' | 'pending'>('all');
+  const [settlementRequests, setSettlementRequests] = useState<SettlementRequest[]>([]);
+  const [confirmingRejectReqId, setConfirmingRejectReqId] = useState<string | null>(null);
+  const [rejectingReqId, setRejectingReqId] = useState<string | null>(null);
   const [settlingTarget, setSettlingTarget] = useState<{
     shop: Shop;
     pendingOrders: PrintOrder[];
     customerCollected: number;
     platformFee: number;
     shopPayout: number;
+    grossPayout?: number;
+    expressFee?: number;
+    settlementRequestId?: string;
   } | null>(null);
   const [settlementReferenceInput, setSettlementReferenceInput] = useState('');
   const [markingSettled, setMarkingSettled] = useState(false);
@@ -130,15 +142,37 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
+  useEffect(() => {
+    if (!isAdmin) return;
+    const reqQuery = query(
+      collection(db, 'settlement_requests'),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    );
+    const unsub = onSnapshot(
+      reqQuery,
+      (snap) => {
+        setSettlementRequests(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as SettlementRequest))
+        );
+      },
+      (err) => {
+        console.warn('Could not subscribe to settlement requests:', err?.message);
+      }
+    );
+    return () => unsub();
+  }, [isAdmin]);
+
   const loadDashboard = async () => {
     setLoading(true);
     try {
-      const [shopsPage, ordersPage, auditPage, admins, ann] = await Promise.all([
+      const [shopsPage, ordersPage, auditPage, admins, ann, reqList] = await Promise.all([
         adminService.getShopsPage(100),
         adminService.getPrintOrdersPage(100),
         adminService.getPaymentAuditLogsPage(50),
         adminService.getAdminEmails(),
-        adminService.getAnnouncement()
+        adminService.getAnnouncement(),
+        adminService.getSettlementRequests(100)
       ]);
 
       setShops(shopsPage.items);
@@ -152,6 +186,8 @@ export function MasterAdmin({ user }: { user: User | null }) {
       setAuditLogs(auditPage.items);
       setAuditCursor(auditPage.lastDoc);
       setHasMoreAudit(auditPage.hasMore);
+
+      setSettlementRequests(reqList);
 
       setAdminEmails(admins);
       if (ann) {
@@ -370,26 +406,37 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
-  const handleRejectShop = async (shop: Shop) => {
-    const reason = prompt(`Reason for rejecting "${shop.name}" (optional):`, 'Location verification or incomplete store details');
-    if (reason === null) return;
+  const handleRejectShop = (shop: Shop) => {
+    setRejectingShop(shop);
+    setRejectReason('Location verification or incomplete store details');
+  };
 
+  const handleConfirmRejectShop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectingShop) return;
+    const target = rejectingShop;
+    const finalReason = rejectReason.trim() || 'Requirements not met';
+
+    setIsRejectingShop(true);
     const toastId = toast.loading(`Rejecting partner application...`);
     try {
-      await adminService.updateShopByAdmin(shop.id, {
+      await adminService.updateShopByAdmin(target.id, {
         status: 'rejected',
-        rejectionReason: reason || 'Requirements not met',
+        rejectionReason: finalReason,
         isOpen: false
       });
       void triggerAdminMailEvent({
         eventType: 'SHOP_REJECTED',
-        shop,
-        reason: reason || 'Requirements not met',
+        shop: target,
+        reason: finalReason,
       });
-      toast.success(`Shop "${shop.name}" marked as rejected.`, { id: toastId });
+      toast.success(`Shop "${target.name}" marked as rejected.`, { id: toastId });
+      setRejectingShop(null);
       loadDashboard();
     } catch (err: any) {
       toast.error(err.message || 'Failed to reject shop', { id: toastId });
+    } finally {
+      setIsRejectingShop(false);
     }
   };
 
@@ -559,6 +606,83 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
+  const handleOpenRequestSettlementModal = async (req: SettlementRequest) => {
+    const row = settlementSummary.rows.find((r) => r.shop.id === req.shopId);
+    const shopObj: Shop = row?.shop || ({
+      id: req.shopId,
+      name: req.shopName || 'Partner Print Shop',
+      upiId: req.upiId,
+      upiName: req.upiName,
+      settlementHistory: [],
+    } as any);
+
+    let pendingOrders = row?.pendingOrders || [];
+    if (pendingOrders.length === 0) {
+      const loadingId = toast.loading(`Loading pending orders for ${req.shopName}...`);
+      pendingOrders = await adminService.getPendingOrdersForShop(req.shopId, 250);
+      toast.dismiss(loadingId);
+    }
+
+    if (pendingOrders.length === 0) {
+      toast.error('All orders for this shop are already marked settled.');
+      return;
+    }
+
+    let customerCollected = 0;
+    let platformFee = 0;
+    let grossPayout = 0;
+    pendingOrders.forEach((ord) => {
+      const b = getOrderSettlementBreakdown(ord);
+      if (!b.isSettleable) return;
+      customerCollected += b.customerPaid;
+      platformFee += b.platformFee;
+      grossPayout += b.shopNet;
+    });
+
+    const fee = Number(req.expressFee || 5);
+    const netPayout = Number(Math.max(0, grossPayout - fee).toFixed(2));
+
+    setSettlingTarget({
+      shop: {
+        ...shopObj,
+        upiId: shopObj.upiId || req.upiId,
+        upiName: shopObj.upiName || req.upiName,
+      },
+      pendingOrders,
+      customerCollected: Number(customerCollected.toFixed(2)),
+      platformFee: Number(platformFee.toFixed(2)),
+      grossPayout: Number(grossPayout.toFixed(2)),
+      expressFee: fee,
+      shopPayout: netPayout,
+      settlementRequestId: req.id,
+    });
+    setSettlementReferenceInput('');
+  };
+
+  const handleDeclineSettlementRequest = async (req: SettlementRequest) => {
+    if (rejectingReqId) return;
+    setRejectingReqId(req.id);
+    const toastId = toast.loading(`Declining settlement request from ${req.shopName}...`);
+    try {
+      await adminService.rejectSettlementRequest(
+        req.id,
+        user?.email || 'master_admin',
+        'Declined by admin'
+      );
+      setSettlementRequests((prev) =>
+        prev.map((item) =>
+          item.id === req.id ? { ...item, status: 'rejected', updatedAt: Date.now() } : item
+        )
+      );
+      setConfirmingRejectReqId(null);
+      toast.success('Settlement request declined.', { id: toastId });
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not decline settlement request', { id: toastId });
+    } finally {
+      setRejectingReqId(null);
+    }
+  };
+
   const handleConfirmMarkSettled = async () => {
     if (!settlingTarget || markingSettled) return;
     setMarkingSettled(true);
@@ -570,7 +694,11 @@ export function MasterAdmin({ user }: { user: User | null }) {
         settlingTarget.shop,
         settlingTarget.pendingOrders,
         user?.email || 'master_admin',
-        settlementReferenceInput
+        settlementReferenceInput,
+        {
+          expressFee: settlingTarget.expressFee,
+          settlementRequestId: settlingTarget.settlementRequestId,
+        }
       );
 
       void triggerAdminMailEvent({
@@ -607,6 +735,23 @@ export function MasterAdmin({ user }: { user: User | null }) {
             : s
         )
       );
+
+      if (settlingTarget.settlementRequestId) {
+        const reqId = settlingTarget.settlementRequestId;
+        setSettlementRequests((prev) =>
+          prev.map((item) =>
+            item.id === reqId
+              ? {
+                  ...item,
+                  status: 'settled',
+                  settledAt: record.settledAt,
+                  settlementBatchId: record.id,
+                  ...(record.reference ? { reference: record.reference } : {}),
+                }
+              : item
+          )
+        );
+      }
 
       toast.success(
         `Settled ₹${record.amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} for ${settlingTarget.shop.name} (${record.orderCount} orders).`,
@@ -756,6 +901,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
 
   // Filtered lists
   const pendingShops = shops.filter(s => s.status === 'pending');
+  const pendingSettlementRequests = settlementRequests.filter(r => r.status === 'pending');
 
   const filteredShops = shops.filter(s => {
     if (shopPlanFilter !== 'all' && (s.plan || s.subscription?.plan || 'free') !== shopPlanFilter) return false;
@@ -891,7 +1037,9 @@ export function MasterAdmin({ user }: { user: User | null }) {
             id: 'settlements',
             label: 'Settlements',
             badge:
-              settlementSummary.totalPendingPayout > 0
+              pendingSettlementRequests.length > 0
+                ? `${pendingSettlementRequests.length} New Req`
+                : settlementSummary.totalPendingPayout > 0
                 ? `₹${settlementSummary.totalPendingPayout.toLocaleString('en-IN')} Due`
                 : undefined,
           },
@@ -923,6 +1071,31 @@ export function MasterAdmin({ user }: { user: User | null }) {
       {/* TAB 1: OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {pendingSettlementRequests.length > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                  <Wallet className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-slate-900">
+                    {pendingSettlementRequests.length} New Early Settlement{' '}
+                    {pendingSettlementRequests.length === 1 ? 'Request' : 'Requests'} (24h Credit SLA)
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    ₹5 express charge applies per urgent payout request. Review and transfer via UPI within 24 hours.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('settlements')}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer shrink-0"
+              >
+                Review Requests
+              </button>
+            </div>
+          )}
           {/* Quick Action Cards */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
             <div className="bg-gradient-to-br from-indigo-50 to-white p-6 rounded-3xl border border-indigo-100 shadow-xs space-y-3">
@@ -983,9 +1156,9 @@ export function MasterAdmin({ user }: { user: User | null }) {
               <h2 className="font-bold text-sm text-slate-900">Partner Subscription Distribution</h2>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3.5">
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
-                  <span className="text-xs text-slate-500 font-semibold block">Free Plan</span>
+                  <span className="text-xs text-slate-500 font-semibold block">Free Trial</span>
                   <span className="text-2xl font-black text-slate-900">{stats.planBreakdown.free}</span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">10 orders/mo</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">15 days unlimited</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 text-center">
                   <span className="text-xs text-blue-800 font-semibold block">Starter (₹99)</span>
@@ -1432,6 +1605,164 @@ export function MasterAdmin({ user }: { user: User | null }) {
       {/* TAB 2B: WEEKLY PARTNER SETTLEMENTS */}
       {activeTab === 'settlements' && (
         <div className="space-y-6">
+          {/* NEW EARLY SETTLEMENT REQUESTS QUEUE (24h Express • ₹5 Charge) */}
+          <div className={`rounded-3xl border shadow-xs p-6 space-y-4 ${
+            pendingSettlementRequests.length > 0
+              ? 'bg-amber-50/70 border-amber-300'
+              : 'bg-white border-slate-200/90'
+          }`}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  pendingSettlementRequests.length > 0
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-slate-100 text-slate-600'
+                }`}>
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="font-black text-base text-slate-900">
+                    New Early Settlement Requests ({pendingSettlementRequests.length} Pending)
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Shops requesting urgent payout within 24 hours (₹5.00 express fee deducted from payout).
+                  </p>
+                </div>
+              </div>
+              {pendingSettlementRequests.length > 0 && (
+                <span className="text-xs font-bold bg-amber-500 text-slate-950 px-3 py-1 rounded-full">
+                  Credit within 24 hrs
+                </span>
+              )}
+            </div>
+
+            {settlementRequests.length === 0 ? (
+              <div className="bg-slate-50 border border-dashed border-slate-200 rounded-2xl p-6 text-center text-xs text-slate-500">
+                No early settlement requests from shops yet. All regular settlements happen free every Sunday.
+              </div>
+            ) : (
+              <div className="overflow-x-auto bg-white rounded-2xl border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-100">
+                    <tr>
+                      <th className="py-2.5 px-3">Requested</th>
+                      <th className="py-2.5 px-3">Print Shop</th>
+                      <th className="py-2.5 px-3">UPI Details</th>
+                      <th className="py-2.5 px-3 text-center">Orders</th>
+                      <th className="py-2.5 px-3 text-right">Gross</th>
+                      <th className="py-2.5 px-3 text-right">₹5 Fee</th>
+                      <th className="py-2.5 px-3 text-right">Net Payout</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {settlementRequests.slice(0, 30).map((req) => {
+                      const isPending = req.status === 'pending';
+                      return (
+                        <tr key={req.id} className={isPending ? 'bg-amber-50/40 hover:bg-amber-50/80' : 'hover:bg-slate-50/50'}>
+                          <td className="py-3 px-3 whitespace-nowrap text-slate-600">
+                            <div className="font-semibold text-slate-800">
+                              {new Date(req.createdAt).toLocaleDateString('en-IN', {
+                                day: 'numeric',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-bold text-slate-900">
+                            {req.shopName || req.shopId}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono font-bold text-slate-800">{req.upiId}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyUpi(req.upiId)}
+                                className="text-slate-400 hover:text-indigo-600 cursor-pointer"
+                                title="Copy UPI ID"
+                              >
+                                {copiedUpiId === req.upiId ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <div className="text-[11px] text-slate-500">{req.upiName}</div>
+                          </td>
+                          <td className="py-3 px-3 text-center font-bold text-slate-700 tabular-nums">
+                            {req.orderCount}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums text-slate-600">
+                            ₹{Number(req.grossAmount || 0).toFixed(2)}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums text-rose-600 font-semibold">
+                            −₹{Number(req.expressFee || 5).toFixed(2)}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums font-black text-emerald-700 text-sm">
+                            ₹{Number(req.netPayoutAmount || 0).toFixed(2)}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                              req.status === 'settled'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : req.status === 'rejected'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : 'bg-amber-100 text-amber-900 border border-amber-300'
+                            }`}>
+                              {req.status === 'settled'
+                                ? 'Settled'
+                                : req.status === 'rejected'
+                                ? 'Declined'
+                                : 'New • 24h Due'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap">
+                            {isPending ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenRequestSettlementModal(req)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition cursor-pointer"
+                                >
+                                  Pay &amp; Settle
+                                </button>
+                                {confirmingRejectReqId === req.id ? (
+                                  <button
+                                    type="button"
+                                    disabled={rejectingReqId === req.id}
+                                    onClick={() => handleDeclineSettlementRequest(req)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    {rejectingReqId === req.id ? '...' : 'Confirm Decline'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmingRejectReqId(req.id)}
+                                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 font-semibold text-[11px] transition cursor-pointer"
+                                  >
+                                    Decline
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {req.reference || req.settlementBatchId || '—'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           {/* Top Sunday Settlement KPIs */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-4 space-y-1">
@@ -1704,7 +2035,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
                           ₹{Number(batch.platformFee || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </td>
                         <td className="py-3 px-3 text-right tabular-nums font-black text-emerald-700">
-                          ₹{Number(batch.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          <div>₹{Number(batch.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                          {batch.expressFee && batch.expressFee > 0 && (
+                            <div className="text-[10px] font-semibold text-amber-700">
+                              Express (−₹{Number(batch.expressFee).toFixed(0)})
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 font-mono text-[11px] text-slate-600">
                           {batch.reference || '—'}
@@ -2352,7 +2688,9 @@ export function MasterAdmin({ user }: { user: User | null }) {
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl border border-slate-200">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
-                <h3 className="font-black text-slate-900 text-base">Confirm Sunday UPI Settlement</h3>
+                <h3 className="font-black text-slate-900 text-base">
+                  {settlingTarget.expressFee ? 'Confirm 24h Early Settlement' : 'Confirm Sunday UPI Settlement'}
+                </h3>
                 <p className="text-xs text-slate-500">{settlingTarget.shop.name}</p>
               </div>
               <button
@@ -2416,6 +2754,14 @@ export function MasterAdmin({ user }: { user: User | null }) {
                     ₹{settlingTarget.platformFee.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
+                {settlingTarget.expressFee && settlingTarget.expressFee > 0 && (
+                  <div className="flex items-center justify-between border-t border-slate-200 pt-1.5">
+                    <span className="text-amber-800 font-semibold">Express 24h Charge Deducted</span>
+                    <span className="font-bold text-rose-600 tabular-nums">
+                      −₹{settlingTarget.expressFee.toFixed(2)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -2542,6 +2888,59 @@ export function MasterAdmin({ user }: { user: User | null }) {
                     <Trash2 className="w-3.5 h-3.5" />
                   )}
                   <span>{isDeletingShop ? 'Deleting...' : 'Delete Shop'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* REJECT SHOP MODAL */}
+      {rejectingShop && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl border border-amber-200">
+            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="font-black text-slate-900 text-base">Reject Shop Verification</h3>
+                <p className="text-[11px] text-slate-500">{rejectingShop.name || 'Print Shop'}</p>
+              </div>
+              <button
+                type="button"
+                disabled={isRejectingShop}
+                onClick={() => setRejectingShop(null)}
+                className="text-slate-400 hover:text-slate-600 text-xs font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleConfirmRejectShop} className="space-y-3 text-xs">
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">
+                  Reason sent to shop owner
+                </label>
+                <textarea
+                  rows={3}
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  placeholder="Enter reason for rejection..."
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={isRejectingShop}
+                  onClick={() => setRejectingShop(null)}
+                  className="flex-1 py-2.5 rounded-xl border border-slate-200 font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isRejectingShop}
+                  className="flex-1 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isRejectingShop ? 'Rejecting...' : 'Confirm Reject'}
                 </button>
               </div>
             </form>

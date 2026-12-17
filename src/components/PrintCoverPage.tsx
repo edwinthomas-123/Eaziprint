@@ -26,8 +26,8 @@ export interface PrintCoverPageProps {
 
 export function PrintCoverPage({
   token = 'EP-847261',
-  customerName = 'Edwin Thomas',
-  shopName = 'ABC Print Shop',
+  customerName = 'Walk-in Customer',
+  shopName = 'Print Shop',
   date = '07 Aug 2026',
   time = '10:42 AM',
   orderId = '#54219',

@@ -27,6 +27,7 @@ export function StoreOrderDetails({ user }: { user: User | null }) {
   const [order, setOrder] = useState<StoreOrder | null>(null);
   const [loading, setLoading] = useState(true);
   const [cancelling, setCancelling] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
 
   useEffect(() => {
     if (!orderId) return;
@@ -47,10 +48,7 @@ export function StoreOrderDetails({ user }: { user: User | null }) {
 
   const handleCancelOrder = async () => {
     if (!order) return;
-    if (!window.confirm('Are you sure you want to cancel this order? Any reserved inventory will be restored to warehouse.')) {
-      return;
-    }
-
+    setConfirmCancel(false);
     setCancelling(true);
     const toastId = toast.loading('Cancelling order...');
     try {
@@ -155,14 +153,32 @@ export function StoreOrderDetails({ user }: { user: User | null }) {
           </button>
 
           {canCancel && (
-            <button
-              onClick={handleCancelOrder}
-              disabled={cancelling}
-              className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <Ban className="w-3.5 h-3.5" />
-              <span>Cancel Order</span>
-            </button>
+            confirmCancel ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={handleCancelOrder}
+                  disabled={cancelling}
+                  className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs transition cursor-pointer"
+                >
+                  Confirm Cancel
+                </button>
+                <button
+                  onClick={() => setConfirmCancel(false)}
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-600 font-semibold text-xs cursor-pointer"
+                >
+                  Keep
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfirmCancel(true)}
+                disabled={cancelling}
+                className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Cancel Order</span>
+              </button>
+            )
           )}
 
           <Link

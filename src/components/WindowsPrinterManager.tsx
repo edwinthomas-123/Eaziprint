@@ -115,7 +115,7 @@ export function loadDeletedPrinterNames(shopId: string): string[] {
   return [];
 }
 
-function saveDeletedPrinterNames(shopId: string, names: string[]) {
+export function saveDeletedPrinterNames(shopId: string, names: string[]) {
   try {
     localStorage.setItem(getDeletedStorageKey(shopId), JSON.stringify(Array.from(new Set(names))));
   } catch {}
@@ -156,6 +156,17 @@ export function WindowsPrinterManager({
   const onRelayOnlineChangeRef = useRef(onRelayOnlineChange);
   const agentModeRef = useRef<LiveAgentStatus['mode']>('offline');
   const failedCheckCountRef = useRef(0);
+  const justDeletedInSessionRef = useRef(false);
+  const lastLocalAliveAtRef = useRef<number>(0);
+  const lastCloudAliveAtRef = useRef<number>(0);
+  const lastReportedOnlineRef = useRef<boolean | null>(null);
+  const lastCloudMirrorAtRef = useRef<number>(0);
+
+  const emitRelayOnline = useCallback((nextOnline: boolean) => {
+    if (lastReportedOnlineRef.current === nextOnline) return;
+    lastReportedOnlineRef.current = nextOnline;
+    onRelayOnlineChangeRef.current?.(nextOnline);
+  }, []);
 
   useEffect(() => {
     onPrintersUpdatedRef.current = onPrintersUpdated;
@@ -196,13 +207,19 @@ export function WindowsPrinterManager({
   }, [shopId, localToken, origin]);
 
   useEffect(() => {
-    const del = new Set(deletedNames);
-    const cleaned = mappedPrinters.filter((p) => !isFakeMockPrinter(p.name) && !del.has(p.name.toLowerCase()));
+    const cleaned = mappedPrinters.filter((p) => !isFakeMockPrinter(p.name));
+    const configuredLower = new Set(cleaned.map((p) => p.name.toLowerCase()));
+    const currentDeleted = loadDeletedPrinterNames(shopId);
+    const pruned = currentDeleted.filter((n) => !configuredLower.has(n));
+    if (pruned.length !== currentDeleted.length) {
+      saveDeletedPrinterNames(shopId, pruned);
+      setDeletedNames(pruned);
+    }
     if (cleaned.length > 0 && printersRef.current.length === 0) {
       printersRef.current = cleaned;
       setPrinters(cleaned);
     }
-  }, [mappedPrinters, deletedNames]);
+  }, [mappedPrinters, shopId]);
 
   const applyDiscoveredPrinters = useCallback(
     (
@@ -214,11 +231,34 @@ export function WindowsPrinterManager({
       version: string | null = null
     ) => {
       const delSet = new Set(loadDeletedPrinterNames(shopId));
-      const real = rawList
-        .filter((p) => {
-          const name = typeof p === 'string' ? p : p?.name;
-          return name && !isFakeMockPrinter(name) && !delSet.has(name.toLowerCase());
-        })
+      const configuredLower = new Set(
+        (printersRef.current.length > 0 ? printersRef.current : mappedPrinters)
+          .map((p) => p?.name?.toLowerCase())
+          .filter(Boolean) as string[]
+      );
+      const nonFake = rawList.filter((p) => {
+        const name = typeof p === 'string' ? p : p?.name;
+        return name && !isFakeMockPrinter(name);
+      });
+      let visible = nonFake.filter((p) => {
+        const name = typeof p === 'string' ? p : p?.name;
+        if (!name) return false;
+        const lower = name.toLowerCase();
+        return configuredLower.has(lower) || !delSet.has(lower);
+      });
+      if (
+        visible.length === 0 &&
+        nonFake.length > 0 &&
+        printersRef.current.length === 0 &&
+        !justDeletedInSessionRef.current
+      ) {
+        visible = nonFake;
+        if (delSet.size > 0) {
+          saveDeletedPrinterNames(shopId, []);
+          setDeletedNames([]);
+        }
+      }
+      const real = visible
         .map((p) => {
           const name = typeof p === 'string' ? p : p.name;
           return {
@@ -233,19 +273,37 @@ export function WindowsPrinterManager({
           };
         });
 
+      if (mode === 'local' || mode === 'electron') {
+        lastLocalAliveAtRef.current = Date.now();
+      } else {
+        lastCloudAliveAtRef.current = Date.now();
+      }
       agentModeRef.current = mode;
-      setAgentStatus({
-        online: true,
-        mode,
-        hostName,
-        platform,
-        version,
-        lastPingMs,
-        printers: real,
+      setAgentStatus((prev) => {
+        const prevSig = prev.printers.map((x) => `${x.name}:${x.status}:${x.isReady}:${Boolean(x.isDefault)}`).join('|');
+        const nextSig = real.map((x) => `${x.name}:${x.status}:${x.isReady}:${Boolean(x.isDefault)}`).join('|');
+        if (
+          prev.online === true &&
+          prev.mode === mode &&
+          prev.hostName === hostName &&
+          prev.version === version &&
+          prevSig === nextSig
+        ) {
+          return prev;
+        }
+        return {
+          online: true,
+          mode,
+          hostName,
+          platform,
+          version,
+          lastPingMs,
+          printers: real,
+        };
       });
       failedCheckCountRef.current = 0;
       setFailedCheckCount(0);
-      onRelayOnlineChangeRef.current?.(true);
+      emitRelayOnline(true);
 
       if (real.length > 0) {
         const prev = printersRef.current;
@@ -265,11 +323,11 @@ export function WindowsPrinterManager({
             isReady: rp.isReady,
           };
         });
-        const prevSig = prev.map((x) => `${x.name}:${x.status}:${x.isReady}`).join('|');
-        const nextSig = merged.map((x) => `${x.name}:${x.status}:${x.isReady}`).join('|');
-        printersRef.current = merged;
-        setPrinters(merged);
+        const prevSig = prev.map((x) => `${x.name}:${x.status}:${x.isReady}:${Boolean(x.isDefault)}`).join('|');
+        const nextSig = merged.map((x) => `${x.name}:${x.status}:${x.isReady}:${Boolean(x.isDefault)}`).join('|');
         if (prevSig !== nextSig) {
+          printersRef.current = merged;
+          setPrinters(merged);
           onPrintersUpdatedRef.current?.(merged);
           try {
             localStorage.setItem('eaziprints_saved_printers', JSON.stringify(merged));
@@ -278,7 +336,7 @@ export function WindowsPrinterManager({
       }
       return real;
     },
-    [shopId]
+    [shopId, emitRelayOnline]
   );
 
   // 1. REAL-TIME FIRESTORE LISTENER (Works reliably across browsers and embedded frames)
@@ -321,31 +379,46 @@ export function WindowsPrinterManager({
             lastPing,
             data.version || null
           );
-        } else if (agentModeRef.current !== 'local' && agentModeRef.current !== 'electron') {
+        } else if (
+          agentModeRef.current !== 'local' &&
+          agentModeRef.current !== 'electron' &&
+          Date.now() - lastLocalAliveAtRef.current >= 35_000
+        ) {
           agentModeRef.current = 'offline';
-          setAgentStatus((prev) => ({
-            ...prev,
-            online: false,
-            mode: 'offline',
-            lastPingMs: lastPing || null,
-          }));
-          onRelayOnlineChangeRef.current?.(false);
+          setAgentStatus((prev) =>
+            !prev.online && prev.mode === 'offline'
+              ? prev
+              : {
+                  ...prev,
+                  online: false,
+                  mode: 'offline',
+                  lastPingMs: lastPing || null,
+                }
+          );
+          emitRelayOnline(false);
         }
       },
       () => {}
     );
     return () => unsub();
-  }, [shopId, relayDocId, applyDiscoveredPrinters]);
+  }, [shopId, relayDocId, applyDiscoveredPrinters, emitRelayOnline]);
 
   // 2. Manual & periodic check (Local 127.0.0.1 + Firestore Cloud Sync + Electron)
   const checkLiveConnection = useCallback(
     async (manual = false) => {
-      if (manual) setCheckingNow(true);
+      if (manual) {
+        setCheckingNow(true);
+        justDeletedInSessionRef.current = false;
+        if (printersRef.current.length === 0) {
+          saveDeletedPrinterNames(shopId, []);
+          setDeletedNames([]);
+        }
+      }
 
       // Try Direct Local Agent (127.0.0.1:17777) — works on top-level browser tabs
       try {
-        const res = await fetch(`${LOCAL_AGENT_URL}/status`, {
-          signal: AbortSignal.timeout(1500),
+        const res = await fetch(`${LOCAL_AGENT_URL}/status${manual ? '?refresh=1' : ''}`, {
+          signal: AbortSignal.timeout(2500),
         });
         if (res.ok) {
           const data = await res.json();
@@ -358,7 +431,15 @@ export function WindowsPrinterManager({
               Date.now(),
               data.version || null
             );
-            if (shopId && data.cloudSynced === false) {
+            const now = Date.now();
+            const mirrorPrinters =
+              real.length > 0
+                ? real
+                : !justDeletedInSessionRef.current
+                ? printersRef.current.filter((p) => p?.name && !isFakeMockPrinter(p.name))
+                : real;
+            if (shopId && (data.cloudSynced === false || now - lastCloudMirrorAtRef.current >= 45_000)) {
+              lastCloudMirrorAtRef.current = now;
               setDoc(
                 doc(db, 'device_sessions', relayDocId),
                 {
@@ -366,8 +447,8 @@ export function WindowsPrinterManager({
                   hostName: data.hostName || 'Windows PC',
                   platform: data.platform || 'win32',
                   version: data.version || AGENT_VERSION,
-                  lastPing: Date.now(),
-                  printersJson: JSON.stringify(real),
+                  lastPing: now,
+                  printersJson: JSON.stringify(mirrorPrinters),
                 },
                 { merge: true }
               ).catch(() => {});
@@ -436,13 +517,24 @@ export function WindowsPrinterManager({
         } catch {}
       }
 
+      // Grace hysteresis: never flicker offline on a single missed localhost check if verified recently
+      const recentlyVerifiedLocally = Date.now() - lastLocalAliveAtRef.current < 35_000;
+      const recentlyVerifiedCloud = Date.now() - lastCloudAliveAtRef.current < RELAY_ONLINE_TIMEOUT_MS;
+      if (!manual && (recentlyVerifiedLocally || recentlyVerifiedCloud)) {
+        return;
+      }
+
       agentModeRef.current = 'offline';
-      setAgentStatus((prev) => ({
-        ...prev,
-        online: false,
-        mode: 'offline',
-      }));
-      onRelayOnlineChangeRef.current?.(false);
+      setAgentStatus((prev) =>
+        !prev.online && prev.mode === 'offline'
+          ? prev
+          : {
+              ...prev,
+              online: false,
+              mode: 'offline',
+            }
+      );
+      emitRelayOnline(false);
       if (manual) {
         const nextCount = failedCheckCountRef.current + 1;
         failedCheckCountRef.current = nextCount;
@@ -455,7 +547,7 @@ export function WindowsPrinterManager({
         setCheckingNow(false);
       }
     },
-    [shopId, relayDocId, applyDiscoveredPrinters]
+    [shopId, relayDocId, applyDiscoveredPrinters, emitRelayOnline]
   );
 
   // Periodic staleness + localhost check every 8 seconds
@@ -465,7 +557,16 @@ export function WindowsPrinterManager({
     return () => clearInterval(id);
   }, [checkLiveConnection]);
 
+  const resetHiddenOnFreshSetup = () => {
+    justDeletedInSessionRef.current = false;
+    if (loadDeletedPrinterNames(shopId).length > 0) {
+      saveDeletedPrinterNames(shopId, []);
+      setDeletedNames([]);
+    }
+  };
+
   const handleDownloadWindowsCmd = async () => {
+    resetHiddenOnFreshSetup();
     const cmd = await buildWindowsCmdInstaller({
       shopId: shopId || 'shop',
       agentToken: localToken,
@@ -477,6 +578,7 @@ export function WindowsPrinterManager({
   };
 
   const handleDownloadSafeZip = () => {
+    resetHiddenOnFreshSetup();
     const blob = buildWindowsSafeZipBlob({
       shopId: shopId || 'shop',
       agentToken: localToken,
@@ -488,6 +590,7 @@ export function WindowsPrinterManager({
   };
 
   const handleDownloadTinyCmd = () => {
+    resetHiddenOnFreshSetup();
     const cmd = buildWindowsTinyCmdInstaller({
       shopId: shopId || 'shop',
       agentToken: localToken,
@@ -500,6 +603,7 @@ export function WindowsPrinterManager({
 
   const copyCommand = (text: string, key: string, label: string) => {
     if (!text) return;
+    resetHiddenOnFreshSetup();
     navigator.clipboard.writeText(text);
     setCopiedKey(key);
     toast.success(`${label} copied! Paste into terminal and press Enter.`);
@@ -607,6 +711,7 @@ export function WindowsPrinterManager({
   };
 
   const handleDeletePrinter = async (printer: MappedPrinter) => {
+    justDeletedInSessionRef.current = true;
     setDeletingPrinter(printer.id);
     const updatedDeleted = Array.from(new Set([...deletedNames, printer.name.toLowerCase()]));
     setDeletedNames(updatedDeleted);
@@ -637,6 +742,7 @@ export function WindowsPrinterManager({
   };
 
   const handleResetHidden = async () => {
+    justDeletedInSessionRef.current = false;
     setDeletedNames([]);
     saveDeletedPrinterNames(shopId, []);
     if (shopId) {
@@ -665,6 +771,12 @@ export function WindowsPrinterManager({
     if (printers.some((p) => p.name.toLowerCase() === trimmed.toLowerCase())) {
       toast.error('This printer is already connected.');
       return;
+    }
+    const lower = trimmed.toLowerCase();
+    if (deletedNames.includes(lower)) {
+      const nextDel = deletedNames.filter((n) => n !== lower);
+      setDeletedNames(nextDel);
+      saveDeletedPrinterNames(shopId, nextDel);
     }
     const next: MappedPrinter[] = [
       ...printers,
@@ -767,7 +879,7 @@ export function WindowsPrinterManager({
               </div>
               <p className="text-xs text-slate-300 mt-0.5">
                 {agentStatus.online
-                  ? `${agentStatus.hostName || 'Windows PC'}${agentStatus.version ? ` · v${agentStatus.version}` : ''}`
+                  ? `${agentStatus.hostName || 'Windows PC'}${agentStatus.version ? ` · v${agentStatus.version}` : ''} · Stays connected automatically`
                   : 'Use the 1-Click Windows Connector below to connect your printer.'}
               </p>
             </div>

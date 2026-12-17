@@ -17,6 +17,7 @@ export function StoreCart({ user }: { user: User | null }) {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [totals, setTotals] = useState({ subtotal: 0, deliveryCharges: 0, partnerSavingsTotal: 0, total: 0, itemCount: 0 });
   const [isPartner, setIsPartner] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
     checkPartnerStatus(user).then(res => setIsPartner(res.isPartner));
@@ -41,10 +42,10 @@ export function StoreCart({ user }: { user: User | null }) {
   };
 
   const handleClear = () => {
-    if (window.confirm('Are you sure you want to empty your shopping cart?')) {
-      storeService.clearCart('PUBLIC_STORE');
-      refreshCart();
-    }
+    storeService.clearCart('PUBLIC_STORE');
+    setConfirmClear(false);
+    refreshCart();
+    toast.success('Cart cleared');
   };
 
   return (
@@ -64,13 +65,33 @@ export function StoreCart({ user }: { user: User | null }) {
         </div>
 
         {cart.length > 0 && (
-          <button
-            onClick={handleClear}
-            className="text-xs text-rose-600 hover:text-rose-700 font-semibold cursor-pointer flex items-center gap-1 p-1"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Empty Cart</span>
-          </button>
+          confirmClear ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleClear}
+                className="text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold px-3 py-1.5 rounded-lg cursor-pointer"
+              >
+                Confirm Empty
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                className="text-xs text-slate-600 hover:text-slate-800 font-semibold px-2 py-1.5 cursor-pointer"
+              >
+                Keep
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              className="text-xs text-rose-600 hover:text-rose-700 font-semibold cursor-pointer flex items-center gap-1 p-1"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Empty Cart</span>
+            </button>
+          )
         )}
       </div>
 

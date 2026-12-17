@@ -128,9 +128,65 @@ export function hasOrderAlreadyBeenDispatchedOrPrinted(
   return Boolean(order.status && doneStatuses.has(order.status));
 }
 
+const FAKE_PRINTER_PATTERNS = [
+  'epson l3250 (ready)',
+  'hp laserjet (ready)',
+  'demo printer',
+  'mock printer',
+  'virtual printer',
+  'microsoft print to pdf',
+  'microsoft xps',
+  'onenote',
+  'fax',
+  'adobe pdf',
+];
+
+function isNonFakePrinterEntry(p: any): boolean {
+  const name = String(typeof p === 'string' ? p : p?.name || '').trim();
+  if (!name) return false;
+  const lower = name.toLowerCase();
+  return !FAKE_PRINTER_PATTERNS.some((pat) => lower.includes(pat));
+}
+
+export function parseRelayPrinters(
+  relayData: any | null | undefined,
+  fallbackPrinters?: any[] | null
+): any[] {
+  let printers: any[] = [];
+  if (typeof relayData?.printersJson === 'string' && relayData.printersJson.trim()) {
+    try {
+      const parsed = JSON.parse(relayData.printersJson);
+      if (Array.isArray(parsed)) {
+        printers = parsed;
+      } else if (parsed && typeof parsed === 'object' && parsed.name) {
+        printers = [parsed];
+      }
+    } catch {}
+  }
+  if (printers.length === 0 && Array.isArray(relayData?.printers)) {
+    printers = relayData.printers;
+  } else if (
+    printers.length === 0 &&
+    relayData?.printers &&
+    typeof relayData.printers === 'object' &&
+    relayData.printers.name
+  ) {
+    printers = [relayData.printers];
+  }
+  printers = printers.filter(isNonFakePrinterEntry);
+
+  if (printers.length === 0 && Array.isArray(fallbackPrinters) && fallbackPrinters.length > 0) {
+    printers = fallbackPrinters
+      .filter(isNonFakePrinterEntry)
+      .map((p: any) => (typeof p === 'string' ? { name: p, status: 'Ready', isReady: true } : p));
+  }
+  return printers;
+}
+
 export function evaluateRelayPrinterReadiness(
   relayData: any | null | undefined,
-  now: number = Date.now()
+  now: number = Date.now(),
+  fallbackPrinters?: any[] | null
 ): PrinterReadinessState {
   if (!relayData) {
     return {
@@ -156,13 +212,7 @@ export function evaluateRelayPrinterReadiness(
     };
   }
 
-  let printers: any[] = [];
-  if (typeof relayData.printersJson === 'string') {
-    try {
-      const parsed = JSON.parse(relayData.printersJson);
-      if (Array.isArray(parsed)) printers = parsed;
-    } catch {}
-  }
+  const printers = parseRelayPrinters(relayData, fallbackPrinters);
 
   if (printers.length === 0) {
     return {
@@ -750,22 +800,18 @@ async function resolveShopPrinterAndStatus(
       const data = relaySnap.data() as any;
       const lastPing = Number(data?.lastPing || 0);
       const online = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
+      const parsedRelayPrinters = parseRelayPrinters(data, shopPrinters);
       let relayPrinters: any[] = [];
       let printerName = preferredPrinter || '';
-      if (typeof data?.printersJson === 'string') {
-        try {
-          const arr = JSON.parse(data.printersJson);
-          if (Array.isArray(arr) && arr.length > 0) {
-            relayPrinters = arr;
-            if (!printerName) {
-              const ready =
-                arr.find((p: any) => p?.isReady && p?.isDefault) ||
-                arr.find((p: any) => p?.isReady) ||
-                arr[0];
-              printerName = ready?.name || '';
-            }
-          }
-        } catch {}
+      if (parsedRelayPrinters.length > 0) {
+        relayPrinters = parsedRelayPrinters;
+        if (!printerName) {
+          const ready =
+            parsedRelayPrinters.find((p: any) => p?.isReady !== false && p?.isDefault) ||
+            parsedRelayPrinters.find((p: any) => p?.isReady !== false) ||
+            parsedRelayPrinters[0];
+          printerName = ready?.name || '';
+        }
       }
       let existingQueue: any[] = [];
       if (typeof data?.orderQueueJson === 'string') {

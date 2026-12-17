@@ -1,6 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Scale } from 'lucide-react';
+import { APP_WHATSAPP_SUPPORT_URL } from '../constants/contact';
 
 export function TermsAndConditions() {
   return (
@@ -53,15 +54,15 @@ export function TermsAndConditions() {
             All online print transactions are collected and processed securely through EaziPrints's authorized payment gateway infrastructure. By confirming checkout, customers authorize EaziPrints to collect the total payable amount displayed for the print order, and shop partners authorize EaziPrints to receive and reconcile customer payments on their behalf in accordance with applicable settlement schedules.
           </p>
           <p>
-            To keep online checkout fast, reliable, and free of setup friction for print partners, EaziPrints operates a unified payment gateway for all partner counters. In order to cover third-party payment gateway transaction costs and associated processing expenses, a small handling amount is collected directly from the customer within the checkout total, allowing partner shops to retain their configured per-page printing rates without gateway deductions.
+            To keep online checkout fast, reliable, and free of setup friction for print partners, EaziPrints operates a unified payment gateway for all partner counters so customers can complete orders seamlessly in a single checkout step.
           </p>
           <p>
             Print shop partners are not required to maintain an independent payment gateway account. Partners provide a valid UPI ID along with the registered UPI account holder name during onboarding, and EaziPrints settles verified partner print earnings every Sunday to the registered UPI credentials on file. Partners are responsible for keeping their UPI ID and registered account name accurate in Dashboard &rarr; Settlements.
           </p>
 
-          <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">6. Refunds, Cancellations &amp; Quality Guarantee</h2>
+          <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">6. Print Policy, Refunds &amp; Cancellations</h2>
           <p>
-            While automated custom prints cannot be returned once printed, you are fully entitled to free immediate reprints or monetary refunds in cases of printer jams, quality streaks, double billing, or counter shop closures. For complete step-by-step claims guidelines and turnaround timelines, please consult our dedicated{' '}
+            <strong>Print Policy:</strong> No refunds are provided for taking prints. If any problem occurs with your print (such as a printer jam, ink quality issue, wrong print output, or shop counter issue), please connect directly with the <strong>shop owner</strong>. Refunds are provided only for eligible product purchases placed in the <strong>EaziPrints Store</strong>. For full details, please consult our{' '}
             <Link to="/refund" className="text-indigo-600 font-bold underline">
               Refund &amp; Cancellation Policy
             </Link>.
@@ -74,7 +75,7 @@ export function TermsAndConditions() {
 
           <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">8. Printing Policy and Printer Failures</h2>
           <p>
-            While we strive for high reliability, we do not guarantee that your files will be printed perfectly without error. Factors such as printer malfunction, network outages, or paper jams at the destination shop can occur. In the event of a total printer failure preventing job completion, you may request a refund by contacting support.
+            While we strive for high reliability, we do not guarantee that your files will be printed perfectly without error. Factors such as printer malfunction, network outages, or paper jams at the destination shop can occur. Because no refunds are provided for taking prints, if any problem occurs with your print, please connect directly with the shop owner for assistance or a reprint.
           </p>
 
           <h2 className="text-xl font-bold mt-8 mb-4 pb-2 border-b border-slate-100">9. User Responsibilities</h2>
@@ -120,7 +121,18 @@ export function TermsAndConditions() {
             <p><strong>Legal Entity:</strong> EaziPrints Technologies (Operated by Edwin Moothedan)</p>
             <p><strong>Registered Address:</strong> Near Municipal Bus Stand, Thrissur, Kerala - 680001, India</p>
             <p><strong>Customer Support:</strong> <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 font-bold hover:underline">eazi.prints1@gmail.com</a></p>
-            <p><strong>Support Telephone:</strong> +91 94470 12345 (Mon–Sat, 8:00 AM – 9:00 PM IST)</p>
+            <p>
+              <strong>WhatsApp Support:</strong>{' '}
+              <a
+                href={APP_WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-emerald-700 font-bold hover:underline"
+              >
+                Message directly on WhatsApp
+              </a>{' '}
+              (Mon–Sat, 8:00 AM – 9:00 PM IST)
+            </p>
             <p><strong>Website:</strong> <a href="https://eaziprints.in" target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:underline">https://eaziprints.in</a></p>
           </div>
         </div>

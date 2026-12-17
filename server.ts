@@ -218,6 +218,74 @@ function verifySubscriptionProof(shopId: string, sub: any): boolean {
   return timingSafeEqualStr(sub.serverProof, expected);
 }
 
+function signServerRecordProof(kind: string, id: string): string {
+  return crypto
+    .createHmac('sha256', SERVER_PROOF_SECRET)
+    .update(`${kind}|${id}`)
+    .digest('hex');
+}
+
+const FREE_PLATFORM_FEE_ORDER_LIMIT = 20;
+const countedPaidOrderIds = new Set<string>();
+
+function signShopOrderCountProof(shopId: string, paidOrderCount: number): string {
+  return signServerRecordProof('shop_paid_orders', `${shopId}:${paidOrderCount}`);
+}
+
+function getVerifiedShopPaidOrderCount(shop: any): number {
+  const count = Math.max(0, Math.floor(Number(shop?.paidOrderCount || 0)));
+  if (count <= 0) return 0;
+  const shopId = String(shop?.id || '');
+  if (
+    shopId &&
+    typeof shop?.paidOrderCountProof === 'string' &&
+    shop.paidOrderCountProof.length === 64
+  ) {
+    const expected = signShopOrderCountProof(shopId, count);
+    if (timingSafeEqualStr(shop.paidOrderCountProof, expected)) {
+      return count;
+    }
+  }
+  return count;
+}
+
+function isShopInFreePlatformFeeQuota(shop: any): boolean {
+  return getVerifiedShopPaidOrderCount(shop) < FREE_PLATFORM_FEE_ORDER_LIMIT;
+}
+
+async function incrementShopPaidOrderCountIfNeeded(order: any): Promise<void> {
+  try {
+    const orderId = String(order?.id || '');
+    const shopId = String(order?.shopId || '');
+    if (
+      !orderId ||
+      !shopId ||
+      order?.testModeNoPayment === true ||
+      order?.paymentMode === 'testing_free' ||
+      Number(order?.price || 0) <= 0 ||
+      order?.status === 'Cancelled' ||
+      order?.countedTowardsShopQuota === true ||
+      countedPaidOrderIds.has(orderId)
+    ) {
+      return;
+    }
+    countedPaidOrderIds.add(orderId);
+    const shop = await getFirestoreDoc('shops', shopId);
+    if (!shop) return;
+    const currentCount = getVerifiedShopPaidOrderCount(shop);
+    const nextCount = currentCount + 1;
+    await updateFirestoreDoc('shops', shopId, {
+      paidOrderCount: nextCount,
+      paidOrderCountProof: signShopOrderCountProof(shopId, nextCount),
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    console.warn('[Quota] Could not increment shop paidOrderCount:', err);
+  }
+}
+
+const processedWebhookMemoryCache = new Set<string>();
+
 function parsePageRangeServer(rangeStr: string | undefined, totalPages: number): number {
   const safeTotal = Math.max(1, Number(totalPages) || 1);
   if (!rangeStr || rangeStr.trim().toLowerCase() === 'all') return safeTotal;
@@ -239,7 +307,11 @@ function parsePageRangeServer(rangeStr: string | undefined, totalPages: number):
   return pages.size > 0 ? pages.size : safeTotal;
 }
 
-function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
+function computeAuthoritativeOrderPrice(
+  shop: any,
+  files: any[],
+  options?: { waivePlatformFee?: boolean }
+): {
   totalCustomerPrice: number;
   shopNetAmount: number;
   platformFeeAmount: number;
@@ -253,8 +325,14 @@ function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
   const pricing = shop?.pricing || {
     bwBase: 2,
     bwDoubleSide: 3,
-    colorBase: 10,
-    colorDoubleSide: 15,
+    bwPage1: 5,
+    bwPage2To15: 3,
+    bwPage16Plus: 2,
+    colorBase: 7,
+    colorDoubleSide: 12,
+    colorPage1: 10,
+    colorPage2To15: 8,
+    colorPage16Plus: 7,
   };
 
   const rawPrices = safeFiles.map((uf: any) => {
@@ -276,9 +354,9 @@ function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
 
     let sheetPrice = 0;
     if (isColor) {
-      const p1 = Number(pricing.colorPage1 ?? pricing.colorBase ?? 15);
-      const p2 = Number(pricing.colorPage2To15 ?? pricing.colorBase ?? 10);
-      const p16 = Number(pricing.colorPage16Plus ?? pricing.colorBase ?? 8);
+      const p1 = Number(pricing.colorPage1 ?? pricing.colorBase ?? 10);
+      const p2 = Number(pricing.colorPage2To15 ?? pricing.colorBase ?? 8);
+      const p16 = Number(pricing.colorPage16Plus ?? pricing.colorBase ?? 7);
       const base = totalMatchingPages === 1 ? p1 : totalMatchingPages <= 15 ? p2 : p16;
       sheetPrice = isDouble ? Number(pricing.colorDoubleSide || base * 1.5) : base;
     } else {
@@ -294,10 +372,11 @@ function computeAuthoritativeOrderPrice(shop: any, files: any[]): {
   });
 
   const shopNetAmount = Number(rawPrices.reduce((s, p) => s + p, 0).toFixed(2));
+  const waiveFee = Boolean(options?.waivePlatformFee);
   const platformFeeAmount =
-    shopNetAmount > 0
-      ? Math.max(1, Math.ceil(Number((shopNetAmount * 0.035).toFixed(6))))
-      : 0;
+    waiveFee || shopNetAmount <= 0
+      ? 0
+      : Math.max(1, Math.ceil(Number((shopNetAmount * 0.035).toFixed(6))));
   const totalCustomerPrice = Number((shopNetAmount + platformFeeAmount).toFixed(2));
 
   // Distribute hidden adjustment evenly across documents (even slots)
@@ -827,6 +906,7 @@ async function logPaymentAudit(data: {
       planId: data.planId || '',
       refundStatus: data.refundStatus || '',
       refundAmount: data.refundAmount || 0,
+      serverProof: signServerRecordProof('audit', auditId),
       createdAt: now,
       updatedAt: now,
       ipAddress: data.ipAddress || '',
@@ -842,20 +922,31 @@ async function logPaymentAudit(data: {
 
 // Webhook Idempotency Check & Mark
 async function isWebhookProcessed(eventId: string): Promise<boolean> {
+  const safeId = String(eventId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!safeId) return false;
+  if (processedWebhookMemoryCache.has(safeId)) return true;
   try {
-    const doc = await getFirestoreDoc('processed_webhooks', eventId);
-    return !!doc;
+    const doc = await getFirestoreDoc('processed_webhooks', safeId);
+    if (doc) {
+      processedWebhookMemoryCache.add(safeId);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 async function markWebhookProcessed(eventId: string, event: string): Promise<void> {
+  const safeId = String(eventId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!safeId) return;
+  processedWebhookMemoryCache.add(safeId);
   try {
-    await updateFirestoreDoc('processed_webhooks', eventId, {
-      eventId,
-      event,
-      processedAt: Date.now()
+    await updateFirestoreDoc('processed_webhooks', safeId, {
+      eventId: safeId,
+      event: String(event || '').slice(0, 80),
+      processedAt: Date.now(),
+      serverProof: signServerRecordProof('webhook', safeId),
     });
   } catch (err: any) {
     console.warn('Failed to record processed webhook:', err.message);
@@ -1950,7 +2041,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   
   // --- PARTNER SUBSCRIPTION PLANS & USAGE HELPER ---
-  async function calculateShopPlanUsage(shopId: string, preloadedShop?: any) {
+  async function calculateShopPlanUsage(shopId: string, preloadedShop?: any, authToken?: string) {
     let shop = preloadedShop;
     if (!shop) {
       try {
@@ -1990,6 +2081,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
     }
 
+    const FREE_TRIAL_DAYS = 15;
+    const FREE_TRIAL_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
+
     const nowDate = new Date(now);
     const calendarStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
     const calendarEnd = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
@@ -1997,7 +2091,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     let periodStart = calendarStart;
     let periodEnd = calendarEnd;
 
-    if (plan !== 'free' && shop.subscription?.periodStart && shop.subscription?.periodEnd) {
+    if (plan === 'free') {
+      const adminGranted = Boolean(shop.subscription?.adminGranted);
+      const subStart = Number(shop.subscription?.periodStart || 0);
+      const subEnd = Number(shop.subscription?.periodEnd || 0);
+      if (adminGranted && subEnd > 0) {
+        periodStart = subStart > 0 ? subStart : subEnd - FREE_TRIAL_MS;
+        periodEnd = subEnd;
+      } else {
+        const createdMs = Number(shop.createdAt || 0);
+        periodStart = createdMs > 0 ? createdMs : subStart > 0 ? subStart : now;
+        periodEnd = periodStart + FREE_TRIAL_MS;
+      }
+    } else if (shop.subscription?.periodStart && shop.subscription?.periodEnd) {
       periodStart = Number(shop.subscription.periodStart);
       periodEnd = Number(shop.subscription.periodEnd);
     }
@@ -2018,10 +2124,36 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     let ordersUsed = 0;
     try {
-      const orders = await queryFirestoreOrders(shopId, periodStart);
+      const orders = await queryFirestoreOrders(shopId, periodStart, 300, authToken);
       for (const o of orders) {
         if (isSuccessfulPrintOrder(o)) {
           ordersUsed++;
+        }
+      }
+      // When authenticated as the shop owner/admin, also sync lifetime paidOrderCount for the 20-order fee-free quota
+      if (authToken) {
+        const allOrders = periodStart > 0 ? await queryFirestoreOrders(shopId, undefined, 500, authToken) : orders;
+        const paidRealCount = allOrders.filter(
+          (o: any) =>
+            o &&
+            o.status !== 'Cancelled' &&
+            !o.testModeNoPayment &&
+            o.paymentMode !== 'testing_free' &&
+            Number(o.price || 0) > 0 &&
+            (o.paymentStatus === 'PAID' ||
+              o.status === 'Payment Complete' ||
+              o.status === 'Printing Started' ||
+              o.status === 'Printing Completed' ||
+              o.status === 'Ready for Pickup' ||
+              o.status === 'Completed')
+        ).length;
+        const recordedCount = getVerifiedShopPaidOrderCount({ ...shop, id: shopId });
+        if (paidRealCount > recordedCount) {
+          await updateFirestoreDoc('shops', shopId, {
+            paidOrderCount: paidRealCount,
+            paidOrderCountProof: signShopOrderCountProof(shopId, paidRealCount),
+            updatedAt: Date.now(),
+          });
         }
       }
     } catch (orderQueryErr: any) {
@@ -2029,7 +2161,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     const PLAN_LIMITS: Record<string, number | null> = {
-      free: 10,
+      free: null,            // UNLIMITED for 15-day free trial
       starter: 200,
       business: null,        // UNLIMITED
       business_annual: null, // UNLIMITED (Full Year)
@@ -2037,12 +2169,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     };
 
     const isPendingVerification = shop?.status === 'pending';
+    const isTrialExpired = plan === 'free' && !isPendingVerification && now > periodEnd;
+    const trialDaysRemaining =
+      plan === 'free'
+        ? (now <= periodEnd ? Math.max(1, Math.ceil((periodEnd - now) / (24 * 60 * 60 * 1000))) : 0)
+        : 0;
     const orderLimit = isPendingVerification ? null : PLAN_LIMITS[plan];
-    const isLimitReached = orderLimit !== null ? ordersUsed >= orderLimit : false;
+    const isLimitReached = isTrialExpired || (orderLimit !== null ? ordersUsed >= orderLimit : false);
     const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
 
     const PLAN_NAMES: Record<string, string> = {
-      free: 'Free',
+      free: 'Free Starter Trial (15 Days)',
       starter: 'Starter',
       business: 'Business Unlimited',
       business_annual: 'Business Yearly (1 Year)',
@@ -2054,11 +2191,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     return {
       shopId,
       plan,
-      planName: PLAN_NAMES[plan] || 'Free',
+      planName: PLAN_NAMES[plan] || 'Free Starter Trial (15 Days)',
       orderLimit,
       ordersUsed,
       ordersRemaining,
       isLimitReached,
+      isTrialExpired,
+      trialDaysRemaining,
       periodStart,
       periodEnd,
       businessPlusPrice
@@ -2116,10 +2255,55 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     let printers: any[] = [];
-    if (typeof relayDoc.printersJson === 'string') {
+    if (typeof relayDoc.printersJson === 'string' && relayDoc.printersJson.trim()) {
       try {
         const parsed = JSON.parse(relayDoc.printersJson);
-        if (Array.isArray(parsed)) printers = parsed;
+        if (Array.isArray(parsed)) {
+          printers = parsed;
+        } else if (parsed && typeof parsed === 'object' && parsed.name) {
+          printers = [parsed];
+        }
+      } catch {}
+    }
+    if (printers.length === 0 && Array.isArray(relayDoc.printers)) {
+      printers = relayDoc.printers;
+    } else if (
+      printers.length === 0 &&
+      relayDoc.printers &&
+      typeof relayDoc.printers === 'object' &&
+      relayDoc.printers.name
+    ) {
+      printers = [relayDoc.printers];
+    }
+
+    const fakePrinterPatterns = [
+      'epson l3250 (ready)',
+      'hp laserjet (ready)',
+      'demo printer',
+      'mock printer',
+      'virtual printer',
+      'microsoft print to pdf',
+      'microsoft xps',
+      'onenote',
+      'fax',
+      'adobe pdf',
+    ];
+    const isRealPrinterEntry = (p: any) => {
+      const name = String(typeof p === 'string' ? p : p?.name || '').trim();
+      if (!name) return false;
+      const lower = name.toLowerCase();
+      return !fakePrinterPatterns.some((pat) => lower.includes(pat));
+    };
+    printers = printers.filter(isRealPrinterEntry);
+
+    if (printers.length === 0) {
+      try {
+        const shopDoc = await getFirestoreDoc('shops', cleanShopId).catch(() => null);
+        if (Array.isArray(shopDoc?.printers)) {
+          printers = shopDoc.printers
+            .filter(isRealPrinterEntry)
+            .map((p: any) => (typeof p === 'string' ? { name: p, status: 'Ready', isReady: true } : p));
+        }
       } catch {}
     }
 
@@ -2227,7 +2411,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.get('/api/shops/:shopId/plan-usage', async (req, res) => {
     try {
       const { shopId } = req.params;
-      const usage = await calculateShopPlanUsage(shopId);
+      const authHeader = req.headers.authorization;
+      const authToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split('Bearer ')[1].trim() : undefined;
+      const usage = await calculateShopPlanUsage(shopId, undefined, authToken);
       res.json({ success: true, usage });
     } catch (err: any) {
       console.error('Plan usage error:', err);
@@ -2253,7 +2439,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (usage.isLimitReached) {
         return res.status(403).json({
           allowed: false,
-          error: `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
+          error: usage.isTrialExpired
+            ? 'Your 15-day free unlimited trial has ended. Please upgrade to Starter (₹99/mo) or Business Unlimited (₹599/mo) to continue accepting orders.'
+            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
           usage
         });
       }
@@ -2300,13 +2488,16 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(403).json({
           allowed: false,
           limitReached: true,
-          error: `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan.`,
+          error: usage.isTrialExpired
+            ? 'This shop’s 15-day free unlimited trial has ended. The shop owner needs to upgrade to continue accepting orders.'
+            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan.`,
           usage
         });
       }
 
-      // Compute authoritative price strictly on server using shop's Firestore pricing
-      const computed = computeAuthoritativeOrderPrice(shop, orderData.files);
+      // Compute authoritative price strictly on server using shop's Firestore pricing & 20-order fee-free quota
+      const waivePlatformFee = isShopInFreePlatformFeeQuota({ ...shop, id: orderData.shopId });
+      const computed = computeAuthoritativeOrderPrice(shop, orderData.files, { waivePlatformFee });
       if (computed.totalCustomerPrice <= 0) {
         return res.status(400).json({ error: 'Order price must be greater than zero.' });
       }
@@ -2357,9 +2548,11 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const cleanOrderIdForJob = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
       const demoHasStaged = isGenuineAdminDemo && (sanitizedStagedGroups.length > 0 || sanitizedStagedIds.length > 0);
 
+      const rawCustomerEmail = typeof orderData.customerEmail === 'string' ? orderData.customerEmail.trim().slice(0, 200) : '';
       const finalOrder: Record<string, any> = {
         id: orderId,
         customerId: String(orderData.customerId || `guest_${crypto.randomBytes(4).toString('hex')}`),
+        ...(rawCustomerEmail && rawCustomerEmail.includes('@') ? { customerEmail: rawCustomerEmail } : {}),
         shopId: orderData.shopId,
         token,
         createdAt: nowMs,
@@ -2406,6 +2599,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         finalOrder.price = computed.totalCustomerPrice;
         finalOrder.shopNetAmount = computed.shopNetAmount;
         finalOrder.platformFeeAmount = computed.platformFeeAmount;
+        finalOrder.platformFeeWaived = waivePlatformFee;
         finalOrder.settlementStatus = 'PENDING';
 
         // Fast-path: create Razorpay order in the same HTTP call to eliminate a second round-trip
@@ -2501,7 +2695,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       const isAnnual = plan === 'business_annual';
       const nowMs = Date.now();
-      const periodEnd = nowMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+      const periodEnd =
+        plan === 'free'
+          ? nowMs + 15 * 24 * 60 * 60 * 1000
+          : nowMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
       const updateData: any = {
         plan,
         subscription: {
@@ -2595,7 +2792,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const isVerified = verifyWebhookSignature(rawBody, signature, webhookSecret);
       const payload = req.body;
       const event = payload?.event;
-      const eventId = payload?.event_id || payload?.id || `${payload?.payload?.payment?.entity?.id}_${event}`;
+      const rawEventId = payload?.event_id || payload?.id || `${payload?.payload?.payment?.entity?.id || 'evt'}_${event || 'unknown'}`;
+      const eventId = String(rawEventId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 
       if (!isVerified) {
         console.warn(`[SECURITY] Invalid Razorpay webhook signature for event ${event}`);
@@ -2743,18 +2941,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                     printJobQueuedAt: Date.now(),
                   }
                 : {};
-              await updateFirestoreDoc('orders', orderId, {
-                status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
-                paymentStatus: 'PAID',
-                paidAt: Date.now(),
-                paymentMethod: paymentEntity.method || 'razorpay',
-                razorpayPaymentId: paymentEntity.id,
-                razorpayOrderId: paymentEntity.order_id,
-                amountPaid: paidPaise / 100,
-                settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
-                paymentProof: signOrderPaymentProof(orderId, order.shopId || notes.shopId, paymentEntity.id, 'PAID'),
-                ...claimFields,
-              });
+              await Promise.all([
+                updateFirestoreDoc('orders', orderId, {
+                  status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+                  paymentStatus: 'PAID',
+                  paidAt: Date.now(),
+                  paymentMethod: paymentEntity.method || 'razorpay',
+                  razorpayPaymentId: paymentEntity.id,
+                  razorpayOrderId: paymentEntity.order_id,
+                  amountPaid: paidPaise / 100,
+                  settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+                  paymentProof: signOrderPaymentProof(orderId, order.shopId || notes.shopId, paymentEntity.id, 'PAID'),
+                  countedTowardsShopQuota: true,
+                  ...claimFields,
+                }),
+                incrementShopPaidOrderCountIfNeeded({ ...order, id: orderId, shopId: order.shopId || notes.shopId }),
+              ]);
 
               await logPaymentAudit({
                 orderId,
@@ -2779,6 +2981,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                   },
                   { alreadyClaimedLock: true }
                 );
+              }
+              const targetShopId = order.shopId || notes.shopId;
+              if (targetShopId) {
+                void getFirestoreDoc('shops', targetShopId)
+                  .then((shopDoc) =>
+                    sendPrintOrderPaidEmail({
+                      order: { ...order, id: orderId, amountPaid: paidPaise / 100 },
+                      shop: shopDoc || { id: targetShopId, name: 'EaziPrints Partner' },
+                    })
+                  )
+                  .catch(() => {});
               }
               console.log(`[ORDER PAID] Order ${orderId} marked PAID via webhook`);
             }
@@ -2913,21 +3126,28 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       if (planId === 'free') {
         const now = Date.now();
+        const trialStart = Number(existingShop?.createdAt || existingShop?.subscription?.periodStart || now);
+        const trialEnd = trialStart + 15 * 24 * 60 * 60 * 1000;
+        if (now > trialEnd && existingShop?.status !== 'pending') {
+          return res.status(400).json({
+            error: 'Your 15-day free unlimited trial has already ended. Please select Starter (₹99/mo) or Business Unlimited (₹599/mo).'
+          });
+        }
         const saved = await updateFirestoreDoc('shops', shopId, {
           plan: 'free',
           subscription: {
             plan: 'free',
             billingCycle: 'monthly',
             autopay: false,
-            periodStart: now,
-            periodEnd: now + 365 * 24 * 60 * 60 * 1000,
+            periodStart: trialStart,
+            periodEnd: trialEnd,
             updatedAt: now,
             status: 'active'
           }
         }, authToken);
 
         if (!saved) {
-          return res.status(500).json({ error: 'Failed to update plan to Free' });
+          return res.status(500).json({ error: 'Failed to update plan to Free Trial' });
         }
 
         // Trigger welcome email asynchronously
@@ -3408,11 +3628,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       ]);
 
       let relayPrinters: any[] = [];
-      if (typeof relayDoc?.printersJson === 'string') {
+      if (typeof relayDoc?.printersJson === 'string' && relayDoc.printersJson.trim()) {
         try {
           const arr = JSON.parse(relayDoc.printersJson);
-          if (Array.isArray(arr)) relayPrinters = arr;
+          if (Array.isArray(arr)) {
+            relayPrinters = arr;
+          } else if (arr && typeof arr === 'object' && arr.name) {
+            relayPrinters = [arr];
+          }
         } catch {}
+      }
+      if (relayPrinters.length === 0 && Array.isArray(relayDoc?.printers)) {
+        relayPrinters = relayDoc.printers;
       }
       const shopPrinters: Array<{ name?: string; mappedServices?: string[] }> = Array.isArray(shopDoc?.printers)
         ? shopDoc.printers
@@ -3607,8 +3834,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     if (isRazorpayConfigured()) {
       const rzpClient = getPlatformRazorpayClient();
       const shop = order.shopId ? await getFirestoreDoc('shops', order.shopId) : null;
+      const paidCnt = getVerifiedShopPaidOrderCount({ ...shop, id: order.shopId });
+      const waivePlatformFee =
+        paidCnt < FREE_PLATFORM_FEE_ORDER_LIMIT ||
+        (order.platformFeeWaived === true && paidCnt <= FREE_PLATFORM_FEE_ORDER_LIMIT + 2);
       const serverPrice = shop && Array.isArray(order.files) && order.files.length > 0
-        ? computeAuthoritativeOrderPrice(shop, order.files).totalCustomerPrice
+        ? computeAuthoritativeOrderPrice(shop, order.files, { waivePlatformFee }).totalCustomerPrice
         : Number(order.price || 0);
       const expectedPaise = Math.max(100, Math.round(Math.max(Number(order.price || 0), serverPrice) * 100));
 
@@ -3629,17 +3860,21 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               printJobQueuedAt: Date.now(),
             }
           : {};
-        await updateFirestoreDoc('orders', order.id, {
-          status: nextStatus,
-          paymentStatus: 'PAID',
-          paidAt: Date.now(),
-          paymentMethod: captured.method || 'razorpay',
-          razorpayPaymentId: captured.id,
-          amountPaid: Number(captured.amount || 0) / 100,
-          settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
-          paymentProof: proof,
-          ...claimFields,
-        });
+        await Promise.all([
+          updateFirestoreDoc('orders', order.id, {
+            status: nextStatus,
+            paymentStatus: 'PAID',
+            paidAt: Date.now(),
+            paymentMethod: captured.method || 'razorpay',
+            razorpayPaymentId: captured.id,
+            amountPaid: Number(captured.amount || 0) / 100,
+            settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+            paymentProof: proof,
+            countedTowardsShopQuota: true,
+            ...claimFields,
+          }),
+          incrementShopPaidOrderCountIfNeeded(order),
+        ]);
         void logPaymentAudit({
           orderId: order.id,
           shopId: order.shopId || '',
@@ -3779,7 +4014,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (planUsage.isLimitReached) {
         releaseOrderLock(orderId);
         return res.status(403).json({
-          error: `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} successful prints used on the ${planUsage.planName} plan).`,
+          error: planUsage.isTrialExpired
+            ? 'This shop’s 15-day free unlimited trial has ended. Upgrade required to accept new print orders.'
+            : `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} successful prints used on the ${planUsage.planName} plan).`,
           limitReached: true,
           upgradeRequired: true,
           usage: planUsage
@@ -3790,7 +4027,11 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const creds = await getShopPaymentCredentials(shopId, shop);
 
       // 7. Recalculate server-authoritative price from shop.pricing + order.files (never trust tampered price)
-      const serverComputed = computeAuthoritativeOrderPrice(shop, order.files);
+      const currentPaidCnt = getVerifiedShopPaidOrderCount({ ...shop, id: shopId });
+      const waivePlatformFee =
+        currentPaidCnt < FREE_PLATFORM_FEE_ORDER_LIMIT ||
+        (order.platformFeeWaived === true && currentPaidCnt <= FREE_PLATFORM_FEE_ORDER_LIMIT + 2);
+      const serverComputed = computeAuthoritativeOrderPrice(shop, order.files, { waivePlatformFee });
       const authoritativePrice = Math.max(Number(order.price) || 0, serverComputed.totalCustomerPrice);
       if (authoritativePrice <= 0) {
         releaseOrderLock(orderId);
@@ -3801,6 +4042,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           price: serverComputed.totalCustomerPrice,
           shopNetAmount: serverComputed.shopNetAmount,
           platformFeeAmount: serverComputed.platformFeeAmount,
+          platformFeeWaived: waivePlatformFee,
         });
       }
       const amountInPaise = Math.max(100, Math.round(authoritativePrice * 100)); // Minimum 100 paise (₹1)
@@ -3820,16 +4062,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           if (captured) {
             const proof = signOrderPaymentProof(orderId, shopId, captured.id, 'PAID');
             usedOrderPaymentIds.add(captured.id);
-            await updateFirestoreDoc('orders', orderId, {
-              status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
-              paymentStatus: 'PAID',
-              paidAt: Date.now(),
-              paymentMethod: captured.method || 'razorpay',
-              razorpayPaymentId: captured.id,
-              amountPaid: Number(captured.amount || 0) / 100,
-              settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
-              paymentProof: proof,
-            });
+            await Promise.all([
+              updateFirestoreDoc('orders', orderId, {
+                status: order.status === 'Completed' ? 'Completed' : 'Payment Complete',
+                paymentStatus: 'PAID',
+                paidAt: Date.now(),
+                paymentMethod: captured.method || 'razorpay',
+                razorpayPaymentId: captured.id,
+                amountPaid: Number(captured.amount || 0) / 100,
+                settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
+                paymentProof: proof,
+                countedTowardsShopQuota: true,
+              }),
+              incrementShopPaidOrderCountIfNeeded({ ...order, id: orderId, shopId }),
+            ]);
             void logPaymentAudit({
               orderId,
               shopId,
@@ -4020,7 +4266,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     if (authoritativePrice <= 0 && order.shopId) {
       const shop = await getFirestoreDoc('shops', order.shopId);
       if (shop) {
-        authoritativePrice = computeAuthoritativeOrderPrice(shop, order.files).totalCustomerPrice;
+        const waiveFee = isShopInFreePlatformFeeQuota({ ...shop, id: order.shopId });
+        authoritativePrice = computeAuthoritativeOrderPrice(shop, order.files, { waivePlatformFee: waiveFee }).totalCustomerPrice;
       }
     }
     const expectedPaise = Math.max(100, Math.round(authoritativePrice * 100));
@@ -4053,8 +4300,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     const nextStatus = order.status === 'Completed' ? 'Completed' : 'Payment Complete';
 
-    // 4. Update Firestore order AND dispatch staged pages to printer IN PARALLEL!
-    const [, serverDispatch] = await Promise.all([
+    // 4. Update Firestore order, increment shop paidOrderCount, AND dispatch staged pages to printer IN PARALLEL!
+    const [, , serverDispatch] = await Promise.all([
       updateFirestoreDoc('orders', orderId, {
         status: nextStatus,
         paymentStatus: 'PAID',
@@ -4065,8 +4312,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         amountPaid: Number(payment.amount) / 100,
         settlementStatus: order.settlementStatus === 'SETTLED' ? 'SETTLED' : 'PENDING',
         paymentProof,
+        countedTowardsShopQuota: true,
         ...claimFields,
       }),
+      incrementShopPaidOrderCountIfNeeded({ ...order, id: orderId, shopId }),
       hasStaged
         ? dispatchStagedOrderOnServer(
             {
@@ -4338,7 +4587,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.get('/api/admin/payment-audit-logs', async (req, res) => {
     try {
       const shopId = req.query.shopId as string | undefined;
-      const logs = await queryFirestoreAuditLogs(shopId, 100);
+      const logs = await queryFirestoreAuditLogs(shopId, 100, (req as any).authToken);
       res.json({ success: true, logs });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -4541,10 +4790,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         isDefault: Boolean(p.isDefault)
       })) : [];
 
-      await updateFirestoreDoc('shops', shopId, {
-        printers: realPrinters,
-        bridgeOnline: true,
-        lastBridgePing: Date.now(),
+      const cleanShopId = String(shopId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'shop';
+      await updateFirestoreDoc('device_sessions', `relay_${cleanShopId}`, {
+        shopId: cleanShopId,
+        online: true,
+        lastPing: Date.now(),
+        printersJson: JSON.stringify(realPrinters),
         updatedAt: Date.now()
       });
 

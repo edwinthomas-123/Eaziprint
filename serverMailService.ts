@@ -3,6 +3,7 @@ import type { Transporter } from 'nodemailer';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { AGENT_VERSION } from './windowsAgentTemplate.js';
 
 export type MailboxKey = 'sales' | 'info' | 'edwin';
 
@@ -965,7 +966,7 @@ export async function sendShopVerificationEmail(params: {
         </tr>
       </table>
       <p style="margin:0 0 18px 0;">
-        Next step: open your Partner Dashboard to download the one-click Printer Connector (<strong>v4.5.4</strong>) so paid orders print automatically on your A4 Color &amp; B&amp;W printers.
+        Next step: open your Partner Dashboard to download the one-click Printer Connector (<strong>v${escapeHtml(AGENT_VERSION)}</strong>) so paid orders print automatically on your A4 Color &amp; B&amp;W printers.
       </p>
       <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#059669;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
         Go to Shop Dashboard

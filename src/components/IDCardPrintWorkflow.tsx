@@ -566,6 +566,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
           <PerspectiveCrop
             imageSrc={rawFrontImage}
             cardSideTitle="Front Side"
+            onImageChange={(rotatedUrl) => setRawFrontImage(rotatedUrl)}
             onComplete={handleFrontCropComplete}
             onCancel={() => setStep('select_front')}
           />
@@ -652,6 +653,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
           <PerspectiveCrop
             imageSrc={rawBackImage}
             cardSideTitle="Back Side"
+            onImageChange={(rotatedUrl) => setRawBackImage(rotatedUrl)}
             onComplete={handleBackCropComplete}
             onCancel={() => setStep('select_back')}
           />

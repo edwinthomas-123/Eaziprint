@@ -1,6 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, ShieldAlert } from 'lucide-react';
+import { APP_WHATSAPP_SUPPORT_URL } from '../constants/contact';
 
 export function AcceptableUsePolicy() {
   return (
@@ -76,7 +77,17 @@ export function AcceptableUsePolicy() {
             <p className="mb-2"><strong>Business Name:</strong> EaziPrints</p>
             <p className="mb-2"><strong>Operator:</strong> Edwin Moothedan</p>
             <p className="mb-2"><strong>Email:</strong> <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 hover:underline">eazi.prints1@gmail.com</a></p>
-            <p className="mb-2"><strong>Support:</strong> 24/7 Online Support</p>
+            <p className="mb-2">
+              <strong>WhatsApp Support:</strong>{' '}
+              <a
+                href={APP_WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-emerald-700 font-semibold hover:underline"
+              >
+                Message directly on WhatsApp
+              </a>
+            </p>
             <p className="mb-2"><strong>Region:</strong> Kerala, India</p>
             <p><strong>Website:</strong> https://eaziprints.in</p>
           </div>

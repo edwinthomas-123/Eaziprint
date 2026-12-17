@@ -697,6 +697,17 @@ export async function getEaziResponse(
       };
     }
 
+    if (query.includes('refund')) {
+      return {
+        text: `**Refund Policy:**\n\n• **Taking Prints:** We do **not** provide refunds for print orders. If any problem occurs while printing, please **connect directly with the shop owner**.\n• **Store Orders:** Refunds **are provided in the EaziPrints Store** for eligible Store product orders.`,
+        pose: 'support',
+        quickActions: [
+          { id: 'act-refund-policy', label: 'View Refund Policy', path: '/refund' },
+          { id: 'act-contact-support', label: 'Contact Support', path: '/contact' },
+        ],
+      };
+    }
+
     return {
       text: `You can track any active print order using your **6-digit Order Token**! Enter your token on our tracking page to view real-time status.`,
       pose: 'order',

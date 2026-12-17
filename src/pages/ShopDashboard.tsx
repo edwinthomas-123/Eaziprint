@@ -23,7 +23,7 @@ import {
   CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw,
   MessageSquareWarning, X
 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { isShopCurrentlyOpen } from '../utils';
 import { parseResponseJson } from '../utils/api';
 import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
@@ -31,8 +31,8 @@ import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
 import { FilePreviewModal, FilePreviewSource, isImageFile } from '../components/FilePreviewModal';
 import { ShopSettlementsPanel } from '../components/ShopSettlementsPanel';
-import { getOrderSettlementBreakdown } from '../utils/pricingAdjustment';
-import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames } from '../components/WindowsPrinterManager';
+import { getOrderSettlementBreakdown, getFreeTrialStatus } from '../utils/pricingAdjustment';
+import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames, saveDeletedPrinterNames } from '../components/WindowsPrinterManager';
 import {
   LOCAL_AGENT_URL,
   AGENT_VERSION,
@@ -48,11 +48,13 @@ import {
   isPaidOrder,
   isSuccessfulPrintOrder,
   evaluateRelayPrinterReadiness,
+  parseRelayPrinters,
   hasOrderAlreadyBeenDispatchedOrPrinted,
   pickBestPrinterForSettings,
 } from '../utils/printDispatch';
 import { PartnerPlansDashboardView } from '../components/PartnerPlansDashboardView';
 import { playOrderAlertSound, showOrderNotification } from '../utils/notificationService';
+import { calculateTotalTimeSavedMinutes, formatTimeSaved } from '../utils/timeSaved';
 
 // Silent In-Browser Print Helper via hidden iframe
 function printPdfInBrowser(blobUrl: string): Promise<boolean> {
@@ -190,17 +192,29 @@ const DEFAULT_PRICING = {
   bwPage1: 5,
   bwPage2To15: 3,
   bwPage16Plus: 2,
-  colorBase: 10,
-  colorDoubleSide: 15,
-  colorPage1: 15,
-  colorPage2To15: 10,
-  colorPage16Plus: 8,
+  colorBase: 7,
+  colorDoubleSide: 12,
+  colorPage1: 10,
+  colorPage2To15: 8,
+  colorPage16Plus: 7,
 };
 
 type OrderFilter = 'all' | 'waiting' | 'processing' | 'ready' | 'completed';
 
+type DashboardTab = 'overview' | 'companion' | 'payments' | 'pricing' | 'settings' | 'plans';
+
+function resolveTabFromParam(param: string | null): DashboardTab | null {
+  if (!param) return null;
+  if (param === 'printers' || param === 'companion') return 'companion';
+  if (param === 'overview' || param === 'payments' || param === 'pricing' || param === 'settings' || param === 'plans') {
+    return param;
+  }
+  return null;
+}
+
 export function ShopDashboard({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [shop, setShop] = useState<Shop | null>(null);
   const [liveOrders, setLiveOrders] = useState<PrintOrder[]>([]);
   const [olderOrders, setOlderOrders] = useState<PrintOrder[]>([]);
@@ -220,7 +234,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   } | null>(null);
   const [compilingOrderId, setCompilingOrderId] = useState<string | null>(null);
   const [printingFileKey, setPrintingFileKey] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'overview' | 'companion' | 'payments' | 'pricing' | 'settings' | 'plans'>('overview');
+  const [activeTab, setActiveTab] = useState<DashboardTab>(
+    () => resolveTabFromParam(searchParams.get('tab')) ?? 'overview'
+  );
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [partnerSigningIn, setPartnerSigningIn] = useState(false);
 
@@ -275,8 +291,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const [relaySnapshotData, setRelaySnapshotData] = useState<any | null>(null);
   const [printerNowTick, setPrinterNowTick] = useState<number>(() => Date.now());
   const relaySnapshotRef = useRef<any | null>(null);
+  const shopPrintersRef = useRef<any[]>([]);
+  const lastLocalAliveAtRef = useRef<number>(0);
+  const lastCloudMirrorAtRef = useRef<number>(0);
   const lastHandledOrderDoneRef = useRef<string>('');
   const [showBridgeModal, setShowBridgeModal] = useState<boolean>(false);
+
+  const syncBridgeOnlineState = (hintOnline?: boolean) => {
+    const localAlive =
+      Boolean((window as any).electronAPI?.isElectron) ||
+      Date.now() - lastLocalAliveAtRef.current < 35_000;
+    const snapPing = Number(relaySnapshotRef.current?.lastPing || 0);
+    const cloudAlive = snapPing > 0 && Date.now() - snapPing < RELAY_ONLINE_TIMEOUT_MS;
+    const nextOnline = Boolean(hintOnline || localAlive || cloudAlive);
+    setIsBridgeOnline((prev) => (prev === nextOnline ? prev : nextOnline));
+  };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
@@ -290,13 +319,14 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     autoPrintRef.current = autoPrintEnabled;
   }, [autoPrintEnabled]);
 
-  const [autoPrintedCount, setAutoPrintedCount] = useState<number>(() => {
+  const [autoPrintedCount, setAutoPrintedCount] = useState<number>(0);
+
+  useEffect(() => {
     try {
-      return Number(localStorage.getItem('eaziprints_autoprint_count') || 0);
-    } catch (_) {
-      return 0;
-    }
-  });
+      localStorage.removeItem('eaziprints_autoprint_count');
+    } catch (_) {}
+    setAutoPrintedCount(0);
+  }, [shop?.id]);
 
   const printedOrderIdsRef = useRef<Set<string>>(
     new Set(
@@ -429,7 +459,11 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     }
 
     // Hardware readiness gate: Do not dispatch print jobs while printer is crashed, out of paper, jammed, or errored
-    const currentReadiness = evaluateRelayPrinterReadiness(relaySnapshotRef.current, Date.now());
+    const currentReadiness = evaluateRelayPrinterReadiness(
+      relaySnapshotRef.current,
+      Date.now(),
+      shopPrintersRef.current
+    );
     const hasHardwareFault =
       currentReadiness.reasonCode === 'OUT_OF_PAPER' ||
       currentReadiness.reasonCode === 'PAPER_JAM' ||
@@ -518,11 +552,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           updatedAt: Date.now()
         }).catch(() => {});
 
-        setAutoPrintedCount(prev => {
-          const next = prev + 1;
-          try { localStorage.setItem('eaziprints_autoprint_count', String(next)); } catch (_) {}
-          return next;
-        });
+        setAutoPrintedCount(prev => prev + 1);
 
         toast.success(`Order #${order.token} printing on ${dispatch.printerName || displayPrinter}.`, { id: toastId });
       } else if (dispatch.needsAgentUpdate) {
@@ -542,7 +572,11 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const fileEntry = order.files?.[fileIndex];
     if (!fileEntry) return;
 
-    const currentReadiness = evaluateRelayPrinterReadiness(relaySnapshotRef.current, Date.now());
+    const currentReadiness = evaluateRelayPrinterReadiness(
+      relaySnapshotRef.current,
+      Date.now(),
+      shopPrintersRef.current
+    );
     const hasHardwareFault =
       currentReadiness.reasonCode === 'OUT_OF_PAPER' ||
       currentReadiness.reasonCode === 'PAPER_JAM' ||
@@ -853,6 +887,37 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     return () => clearInterval(timer);
   }, [user, shop?.id, orders]);
 
+  // Sync shop's verified paidOrderCount (for the 20-order fee-free quota) if missing or behind
+  const lastQuotaSyncCountRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!user || !shop?.id) return;
+    const realPaidLoadedCount = orders.filter(
+      (ord) =>
+        isPaidOrder(ord) &&
+        !ord.testModeNoPayment &&
+        ord.paymentMode !== 'testing_free' &&
+        Number(ord.price || 0) > 0
+    ).length;
+    const recorded = Number(shop.paidOrderCount ?? -1);
+    if (recorded >= realPaidLoadedCount && recorded >= 0) return;
+    if (lastQuotaSyncCountRef.current === realPaidLoadedCount) return;
+    lastQuotaSyncCountRef.current = realPaidLoadedCount;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const idToken = await user.getIdToken();
+        if (cancelled) return;
+        await fetch(`/api/shops/${encodeURIComponent(shop.id)}/plan-usage`, {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, shop?.id, shop?.paidOrderCount, orders]);
+
   // Real-Time Firestore Relay Sync + Local Agent Check
   useEffect(() => {
     const t = setInterval(() => setPrinterNowTick(Date.now()), 10_000);
@@ -867,16 +932,31 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       (snap) => {
         if (!snap.exists()) {
           relaySnapshotRef.current = null;
-          setRelaySnapshotData(null);
-          setIsBridgeOnline(false);
+          setRelaySnapshotData((prev: any) => (prev === null ? prev : null));
+          syncBridgeOnlineState(false);
           return;
         }
         const data = snap.data() as any;
-        relaySnapshotRef.current = data;
-        setRelaySnapshotData(data);
         const lastPing = Number(data?.lastPing || 0);
-        const online = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
-        setIsBridgeOnline(online);
+        const cloudOnline = lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS;
+        const localStillAlive =
+          Boolean((window as any).electronAPI?.isElectron) ||
+          Date.now() - lastLocalAliveAtRef.current < 35_000;
+
+        // If local agent was just verified live and Firestore ping is missing/stale, keep local live snapshot
+        if (!cloudOnline && localStillAlive && relaySnapshotRef.current) {
+          relaySnapshotRef.current = {
+            ...data,
+            ...relaySnapshotRef.current,
+            lastPing: Math.max(lastPing, lastLocalAliveAtRef.current),
+          };
+        } else {
+          relaySnapshotRef.current = data;
+          setRelaySnapshotData(data);
+        }
+
+        const online = cloudOnline || localStillAlive;
+        syncBridgeOnlineState(online);
         if (data?.version) setAgentVersion(String(data.version));
         setLastAgentError(String(data?.lastOrderError || ''));
 
@@ -888,42 +968,50 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
               toast.error(String(data.lastOrderError), { duration: 7000 });
             } else if (data?.lastOrderMessage) {
               toast.success(String(data.lastOrderMessage));
-              setAutoPrintedCount((prev) => {
-                const next = prev + 1;
-                try { localStorage.setItem('eaziprints_autoprint_count', String(next)); } catch (_) {}
-                return next;
-              });
+              setAutoPrintedCount((prev) => prev + 1);
             }
           }
         }
 
         if (online) {
-          const deletedSet = new Set(loadDeletedPrinterNames(shop.id));
-          let parsed: any[] = [];
-          try {
-            if (typeof data.printersJson === 'string') {
-              const p = JSON.parse(data.printersJson);
-              parsed = Array.isArray(p) ? p : p ? [p] : [];
-            }
-          } catch {}
-          const cleaned = parsed
-            .filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()))
-            .map((p: any) => ({
-              id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
-              name: p.name,
-              colorMode: 'both' as PrinterColorMode,
-              mappedServices: ['Black & White Printing', 'Color Printing'],
-              testPrinted: true,
-            }));
+          const savedShopNames = new Set(
+            shopPrintersRef.current.map((p: any) => String(p?.name || '').trim().toLowerCase()).filter(Boolean)
+          );
+          const rawDeleted = loadDeletedPrinterNames(shop.id);
+          const prunedDeleted = rawDeleted.filter((n) => !savedShopNames.has(n));
+          if (prunedDeleted.length !== rawDeleted.length) {
+            saveDeletedPrinterNames(shop.id, prunedDeleted);
+          }
+          const deletedSet = new Set(prunedDeleted);
+          const nonFake = parseRelayPrinters(data);
+          let visibleRaw = nonFake.filter((p: any) => !deletedSet.has(p.name.toLowerCase()));
+          if (visibleRaw.length === 0 && nonFake.length > 0 && shopPrintersRef.current.length === 0) {
+            visibleRaw = nonFake;
+            saveDeletedPrinterNames(shop.id, []);
+          }
+          const cleaned = visibleRaw.map((p: any) => ({
+            id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+            name: p.name,
+            colorMode: 'both' as PrinterColorMode,
+            mappedServices: ['Black & White Printing', 'Color Printing'],
+            testPrinted: true,
+            isDefault: Boolean(p.isDefault),
+            status: p.status,
+            isReady: p.isReady,
+          }));
           if (cleaned.length > 0) {
+            let nextMergedForSync: any[] | null = null;
             setEditPrinters((prev) => {
-              const prevNames = prev.map((x) => x.name).join('|');
-              const nextNames = cleaned.map((x: any) => x.name).join('|');
-              if (prevNames === nextNames) return prev;
+              const prevSig = prev
+                .map((x: any) => `${x.name}:${Boolean(x.isDefault)}:${x.status || ''}:${x.isReady !== false}`)
+                .join('|');
+              const nextSig = cleaned
+                .map((x: any) => `${x.name}:${Boolean(x.isDefault)}:${x.status || ''}:${x.isReady !== false}`)
+                .join('|');
               const prevMap = new Map<string, (typeof prev)[number]>(
                 prev.map((x) => [x.name.toLowerCase(), x])
               );
-              return cleaned.map((c: any) => {
+              const merged = cleaned.map((c: any) => {
                 const existing = prevMap.get(c.name.toLowerCase());
                 if (!existing) return c;
                 const mode = getPrinterColorMode(existing);
@@ -934,7 +1022,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                   mappedServices: mappedServicesForColorMode(mode),
                 };
               });
+              nextMergedForSync = merged;
+              try {
+                localStorage.setItem('eaziprints_saved_printers', JSON.stringify(merged));
+              } catch (_) {}
+              if (prevSig === nextSig) return prev;
+              return merged;
             });
+            if (nextMergedForSync && shopPrintersRef.current.length === 0) {
+              shopPrintersRef.current = nextMergedForSync;
+              setDoc(
+                doc(db, 'shops', shop.id),
+                { printers: nextMergedForSync, paperSizes: ['A4'], updatedAt: Date.now() },
+                { merge: true }
+              ).catch(() => {});
+            }
           }
         }
       },
@@ -951,30 +1053,54 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
       // 1. Check Self-Contained Local Printer Agent (127.0.0.1:17777)
       try {
-        const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(1500) });
+        const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(2500) });
         if (res.ok && isMounted) {
           const data = await res.json();
           if (data?.ok) {
-            setIsBridgeOnline(true);
+            const now = Date.now();
+            lastLocalAliveAtRef.current = now;
+            syncBridgeOnlineState(true);
             if (data.version) setAgentVersion(String(data.version));
             if (data.lastOrderError) setLastAgentError(String(data.lastOrderError));
-            const filteredRaw = (data.printers || []).filter(
-              (p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase())
+            const savedShopNames = new Set(
+              shopPrintersRef.current.map((p: any) => String(p?.name || '').trim().toLowerCase()).filter(Boolean)
             );
+            const nonFakeRaw = (data.printers || []).filter(
+              (p: any) => p?.name && !isFakeMockPrinter(p.name)
+            );
+            let filteredRaw = nonFakeRaw.filter(
+              (p: any) => savedShopNames.has(p.name.toLowerCase()) || !deletedSet.has(p.name.toLowerCase())
+            );
+            if (filteredRaw.length === 0 && nonFakeRaw.length > 0 && shopPrintersRef.current.length === 0) {
+              filteredRaw = nonFakeRaw;
+              saveDeletedPrinterNames(shop?.id || '', []);
+            }
+            const effectivePrinters =
+              filteredRaw.length > 0
+                ? filteredRaw
+                : shopPrintersRef.current.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
+            const nextPrintersJson = JSON.stringify(effectivePrinters);
             const syntheticRelay = {
               shopId: shop?.id || data.shopId || '',
               hostName: data.hostName || 'Windows PC',
               platform: data.platform || 'win32',
               version: data.version || AGENT_VERSION,
-              lastPing: Date.now(),
-              printersJson: JSON.stringify(filteredRaw),
+              lastPing: now,
+              printersJson: nextPrintersJson,
             };
             const curPing = Number(relaySnapshotRef.current?.lastPing || 0);
-            if (!curPing || Date.now() - curPing >= RELAY_ONLINE_TIMEOUT_MS || data.cloudSynced === false) {
+            const printersChanged = relaySnapshotRef.current?.printersJson !== nextPrintersJson;
+            if (!curPing || now - curPing >= 20_000 || printersChanged || data.cloudSynced === false) {
               relaySnapshotRef.current = { ...(relaySnapshotRef.current || {}), ...syntheticRelay };
               setRelaySnapshotData((prev: any) => ({ ...(prev || {}), ...syntheticRelay }));
             }
-            if (shop?.id && data.cloudSynced === false) {
+            if (
+              shop?.id &&
+              (data.cloudSynced === false ||
+                (printersChanged && effectivePrinters.length > 0) ||
+                now - lastCloudMirrorAtRef.current >= 45_000)
+            ) {
+              lastCloudMirrorAtRef.current = now;
               setDoc(doc(db, 'device_sessions', getRelayDocId(shop.id)), syntheticRelay, { merge: true }).catch(() => {});
             }
             const cleaned = filteredRaw
@@ -984,16 +1110,23 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 colorMode: 'both' as PrinterColorMode,
                 mappedServices: ['Black & White Printing', 'Color Printing'],
                 testPrinted: true,
+                isDefault: Boolean(p.isDefault),
+                status: p.status,
+                isReady: p.isReady,
               }));
             if (cleaned.length > 0) {
+              let nextMergedForSync: any[] | null = null;
               setEditPrinters((prev) => {
-                const prevNames = prev.map((x) => x.name).join('|');
-                const nextNames = cleaned.map((x: any) => x.name).join('|');
-                if (prevNames === nextNames) return prev;
+                const prevSig = prev
+                  .map((x: any) => `${x.name}:${Boolean(x.isDefault)}:${x.status || ''}:${x.isReady !== false}`)
+                  .join('|');
+                const nextSig = cleaned
+                  .map((x: any) => `${x.name}:${Boolean(x.isDefault)}:${x.status || ''}:${x.isReady !== false}`)
+                  .join('|');
                 const prevMap = new Map<string, (typeof prev)[number]>(
                   prev.map((x) => [x.name.toLowerCase(), x])
                 );
-                return cleaned.map((c: any) => {
+                const merged = cleaned.map((c: any) => {
                   const existing = prevMap.get(c.name.toLowerCase());
                   if (!existing) return c;
                   const mode = getPrinterColorMode(existing);
@@ -1004,7 +1137,23 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                     mappedServices: mappedServicesForColorMode(mode),
                   };
                 });
+                nextMergedForSync = merged;
+                if (prevSig !== nextSig) {
+                  try {
+                    localStorage.setItem('eaziprints_saved_printers', JSON.stringify(merged));
+                  } catch (_) {}
+                  return merged;
+                }
+                return prev;
               });
+              if (shop?.id && nextMergedForSync && shopPrintersRef.current.length === 0) {
+                shopPrintersRef.current = nextMergedForSync;
+                setDoc(
+                  doc(db, 'shops', shop.id),
+                  { printers: nextMergedForSync, paperSizes: ['A4'], updatedAt: Date.now() },
+                  { merge: true }
+                ).catch(() => {});
+              }
             }
             return;
           }
@@ -1017,14 +1166,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         try {
           const res = await electronAPI.getWindowsPrinters();
           if (res?.success && res.printers && isMounted) {
+            lastLocalAliveAtRef.current = Date.now();
             const real = res.printers.filter((p: any) => !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
             if (real.length > 0) {
               handlePrintersImportedDashboard(real, false);
             }
-            setIsBridgeOnline(true);
+            syncBridgeOnlineState(true);
             return;
           }
         } catch (_) {}
+      }
+
+      if (isMounted) {
+        syncBridgeOnlineState();
       }
     };
 
@@ -1057,17 +1211,85 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       setLogoLoadFailed(false);
       setEditCover(shop.coverImage || null);
       setEditServices(shop.services || ['Black & White Printing', 'Color Printing']);
+      const rawDeleted = loadDeletedPrinterNames(shop.id);
       if (shop.printers && shop.printers.length > 0) {
-        const cleaned = shop.printers.filter(p => !isFakeMockPrinter(p.name));
-        setEditPrinters(cleaned);
+        const cleaned = shop.printers.filter((p) => p?.name && !isFakeMockPrinter(p.name));
+        const configuredNames = new Set(cleaned.map((p) => p.name.toLowerCase()));
+        const nextDeleted = rawDeleted.filter((n) => !configuredNames.has(n));
+        if (nextDeleted.length !== rawDeleted.length) {
+          saveDeletedPrinterNames(shop.id, nextDeleted);
+        }
+        shopPrintersRef.current = cleaned;
+        setEditPrinters((prev) => {
+          const prevMap = new Map(prev.map((x) => [x.name.toLowerCase(), x]));
+          const merged = cleaned.map((p: any) => {
+            const live = prevMap.get(p.name.toLowerCase()) as any;
+            return {
+              ...p,
+              status: p.status ?? live?.status,
+              isReady: p.isReady ?? live?.isReady,
+              isDefault: p.isDefault ?? live?.isDefault,
+            };
+          });
+          const prevSig = prev.map((x: any) => `${x.id}:${x.name}:${getPrinterColorMode(x)}:${x.status || ''}:${x.isReady !== false}`).join('|');
+          const nextSig = merged.map((x: any) => `${x.id}:${x.name}:${getPrinterColorMode(x)}:${x.status || ''}:${x.isReady !== false}`).join('|');
+          if (prevSig === nextSig) return prev;
+          try {
+            localStorage.setItem('eaziprints_saved_printers', JSON.stringify(merged));
+          } catch (_) {}
+          return merged;
+        });
         if (cleaned.length !== shop.printers.length) {
           setDoc(doc(db, 'shops', shop.id), { printers: cleaned, updatedAt: Date.now() }, { merge: true }).catch(() => {});
-          try {
-            localStorage.setItem('eaziprints_saved_printers', JSON.stringify(cleaned));
-          } catch (_) {}
         }
       } else {
-        setEditPrinters([]);
+        const deletedSet = new Set(rawDeleted);
+        shopPrintersRef.current = [];
+        let fallbackPrinters: typeof editPrinters = [];
+        // Check live relay snapshot first, then localStorage
+        const relayRaw = relaySnapshotRef.current;
+        const nonFakeRelay = parseRelayPrinters(relayRaw);
+        if (nonFakeRelay.length > 0) {
+          const filteredRelay = nonFakeRelay.filter((p: any) => !deletedSet.has(p.name.toLowerCase()));
+          const useRelay = filteredRelay.length > 0 ? filteredRelay : nonFakeRelay;
+          fallbackPrinters = useRelay.map((p: any) => ({
+            id: p.id || `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
+            name: p.name,
+            colorMode: 'both' as PrinterColorMode,
+            mappedServices: ['Black & White Printing', 'Color Printing'],
+            testPrinted: true,
+            isDefault: Boolean(p.isDefault),
+            status: p.status,
+            isReady: p.isReady,
+          }));
+        }
+        if (fallbackPrinters.length === 0) {
+          try {
+            const savedLocal = localStorage.getItem('eaziprints_saved_printers');
+            if (savedLocal) {
+              const parsed = JSON.parse(savedLocal);
+              if (Array.isArray(parsed)) {
+                fallbackPrinters = parsed.filter(
+                  (p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase())
+                );
+              }
+            }
+          } catch (_) {}
+        }
+        if (fallbackPrinters.length > 0) {
+          shopPrintersRef.current = fallbackPrinters;
+          setEditPrinters((prev) => {
+            const prevSig = prev.map((x: any) => `${x.id}:${x.name}:${getPrinterColorMode(x)}`).join('|');
+            const nextSig = fallbackPrinters.map((x: any) => `${x.id}:${x.name}:${getPrinterColorMode(x)}`).join('|');
+            return prevSig === nextSig ? prev : fallbackPrinters;
+          });
+          try {
+            localStorage.setItem('eaziprints_saved_printers', JSON.stringify(fallbackPrinters));
+          } catch (_) {}
+          setDoc(doc(db, 'shops', shop.id), { printers: fallbackPrinters, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+        } else {
+          setEditPrinters((prev) => (prev.length === 0 ? prev : []));
+        }
       }
       setEditOpeningHours(shop.openingHours || { open: '09:00', close: '18:00' });
       setEditWorkingDays(shop.workingDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
@@ -1109,6 +1331,21 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       setShowAdminRequestModal(false);
     }
   }, [shop?.id, shop?.status, shop?.adminVerificationRequest?.id, shop?.adminVerificationRequest?.message, shop?.adminRequestDismissedId, dismissedAdminReqId]);
+
+  // Sync activeTab with URL ?tab= query param (e.g., /dashboard?tab=printers)
+  useEffect(() => {
+    const requested = resolveTabFromParam(searchParams.get('tab'));
+    if (requested) {
+      setActiveTab(requested);
+    }
+  }, [searchParams]);
+
+  const selectTab = (tab: DashboardTab) => {
+    setActiveTab(tab);
+    if (searchParams.has('tab') || searchParams.has('onboarding')) {
+      setSearchParams({}, { replace: true });
+    }
+  };
 
   // Never allow unverified shops to remain on the subscription Plans tab
   const isVerifiedForPricing = isShopVerifiedForPricing(shop, user?.email);
@@ -1154,15 +1391,18 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       const existingNames = new Set(prev.map(p => p.name.toLowerCase()));
       const filtered = newPrinters.filter(np => !existingNames.has(np.name.toLowerCase()));
       const combined = [...prev, ...filtered].filter(p => !isFakeMockPrinter(p.name));
+      shopPrintersRef.current = combined;
       try {
         localStorage.setItem('eaziprints_saved_printers', JSON.stringify(combined));
       } catch (_) {}
-      if (user?.uid) {
-        setDoc(doc(db, 'shops', user.uid), { printers: combined, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+      const targetShopId = shop?.id || user?.uid;
+      if (targetShopId) {
+        setDoc(doc(db, 'shops', targetShopId), { printers: combined, updatedAt: Date.now() }, { merge: true }).catch(() => {});
       }
       return combined;
     });
-    setIsBridgeOnline(true);
+    lastLocalAliveAtRef.current = Date.now();
+    syncBridgeOnlineState(true);
     if (showToast) {
       toast.success(`Connected ${newPrinters.length} printer(s)! Hardware Spooler active.`);
     }
@@ -1175,15 +1415,18 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
     // 1. Check Self-Contained Local Agent (127.0.0.1:17777)
     try {
-      const res = await fetch(`${LOCAL_AGENT_URL}/status`, { signal: AbortSignal.timeout(1800) });
+      const res = await fetch(`${LOCAL_AGENT_URL}/status?refresh=1`, { signal: AbortSignal.timeout(2500) });
       if (res.ok) {
         const data = await res.json();
         if (data?.ok) {
-          setIsBridgeOnline(true);
-          const real = (data.printers || []).filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
-          if (real.length > 0) {
-            handlePrintersImportedDashboard(real, false);
-            toast.success(`Printer Ready! Found ${real.length} physical printer${real.length === 1 ? '' : 's'}.`, { id: toastId });
+          lastLocalAliveAtRef.current = Date.now();
+          syncBridgeOnlineState(true);
+          const parsed = parseRelayPrinters(data);
+          const real = parsed.filter((p: any) => !deletedSet.has(p.name.toLowerCase()));
+          if (real.length > 0 || parsed.length > 0) {
+            const effective = real.length > 0 ? real : parsed;
+            handlePrintersImportedDashboard(effective, false);
+            toast.success(`Printer Ready! Found ${effective.length} physical printer${effective.length === 1 ? '' : 's'}.`, { id: toastId });
             setIsScanning(false);
             return;
           }
@@ -1200,14 +1443,12 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           const lastPing = Number(data?.lastPing || 0);
           if (lastPing > 0 && Date.now() - lastPing < RELAY_ONLINE_TIMEOUT_MS) {
             setIsBridgeOnline(true);
-            let parsed: any[] = [];
-            try {
-              parsed = JSON.parse(String(data?.printersJson || '[]'));
-            } catch (_) {}
-            const real = parsed.filter((p: any) => p?.name && !isFakeMockPrinter(p.name) && !deletedSet.has(p.name.toLowerCase()));
-            if (real.length > 0) {
-              handlePrintersImportedDashboard(real, false);
-              toast.success(`Printer Ready! Connected (${real.length} physical printer${real.length === 1 ? '' : 's'}).`, { id: toastId });
+            const parsed = parseRelayPrinters(data, shopPrintersRef.current);
+            const real = parsed.filter((p: any) => !deletedSet.has(p.name.toLowerCase()));
+            const effective = real.length > 0 ? real : parsed;
+            if (effective.length > 0) {
+              handlePrintersImportedDashboard(effective, false);
+              toast.success(`Printer Ready! Connected (${effective.length} physical printer${effective.length === 1 ? '' : 's'}).`, { id: toastId });
               setIsScanning(false);
               return;
             }
@@ -1285,37 +1526,6 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     toast('No active printer connector detected yet. Opening printer setup.', { id: toastId });
     setShowBridgeModal(true);
     setIsScanning(false);
-  };
-
-  const addPrinterDashboard = () => {
-    const name = window.prompt("Enter your connected physical printer model name (e.g. Canon G2010, EPSON L3210, HP LaserJet 1020):");
-    if (!name || !name.trim()) return;
-    const trimmed = name.trim();
-    if (isFakeMockPrinter(trimmed)) {
-      toast.error("Please enter a real physical printer model name.");
-      return;
-    }
-    const newPrn = {
-      id: `prn_${Date.now()}_${Math.random().toString(36).substring(7)}`,
-      name: trimmed,
-      colorMode: 'both' as PrinterColorMode,
-      mappedServices: ['Black & White Printing', 'Color Printing'],
-      testPrinted: false
-    };
-    const updated = [...editPrinters, newPrn];
-    setEditPrinters(updated);
-    try {
-      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(updated));
-      localStorage.setItem('eaziprints_bridge_online', 'true');
-      setIsBridgeOnline(true);
-    } catch (_) {}
-    if (shop?.id) {
-      setDoc(doc(db, 'shops', shop.id), { printers: updated, updatedAt: Date.now() }, { merge: true })
-        .then(() => toast.success(`Added connected printer "${trimmed}"!`))
-        .catch((e) => console.error("Error updating printers:", e));
-    } else {
-      toast.success(`Added connected printer "${trimmed}"!`);
-    }
   };
 
   const removePrinterDashboard = (id: string) => {
@@ -1552,18 +1762,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const paidOrders = orders.filter(isPaidOrder);
 
   // Live hardware printer readiness (evaluated from active relay heartbeat + hardware fault codes)
-  const printerReadiness = evaluateRelayPrinterReadiness(relaySnapshotData, printerNowTick);
+  const configuredPrintersFallback = editPrinters.length > 0 ? editPrinters : shop?.printers;
+  const printerReadiness = evaluateRelayPrinterReadiness(
+    relaySnapshotData,
+    printerNowTick,
+    configuredPrintersFallback
+  );
 
-  // Metrics (always show the shop's exact earnings from verified paid orders only)
-  const todayRevenue = paidOrders.reduce((acc, curr) => {
-    const breakdown = getOrderSettlementBreakdown(curr);
-    return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
-  }, 0);
-
-  const waitingOrders = paidOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
-  const processingOrders = paidOrders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
-  const readyOrders = paidOrders.filter(o => o.status === 'Ready for Pickup');
-  
   const isToday = (timestamp?: number) => {
     if (!timestamp) return false;
     const d = new Date(timestamp);
@@ -1572,27 +1777,57 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
            d.getMonth() === now.getMonth() &&
            d.getFullYear() === now.getFullYear();
   };
-  const completedToday = paidOrders.filter(o => o.status === 'Completed' && isToday(o.createdAt));
+
+  // Metrics (show today's exact shop earnings from verified paid orders only)
+  const todayRevenue = paidOrders
+    .filter((curr) => isToday((curr as any).paidAt || curr.createdAt))
+    .reduce((acc, curr) => {
+      const breakdown = getOrderSettlementBreakdown(curr);
+      return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
+    }, 0);
+
+  const waitingOrders = paidOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
+  const processingOrders = paidOrders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
+  const readyOrders = paidOrders.filter(o => o.status === 'Ready for Pickup');
+  const completedOrdersAll = paidOrders.filter(o => o.status === 'Completed');
+  const completedToday = completedOrdersAll.filter(o => isToday(o.createdAt));
+
+  const totalTimeSavedMinutes = calculateTotalTimeSavedMinutes(paidOrders);
+  const todayTimeSavedMinutes = calculateTotalTimeSavedMinutes(
+    paidOrders.filter((curr) => isToday((curr as any).paidAt || curr.createdAt))
+  );
+  const totalTimeSavedLabel = formatTimeSaved(totalTimeSavedMinutes);
+  const todayTimeSavedLabel = formatTimeSaved(todayTimeSavedMinutes);
 
   // Plan limits: count ONLY successfully printed orders (never failed or unpaid attempts)
   const activePlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
+  const freeTrial = getFreeTrialStatus(shop);
   const now = new Date();
   const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const billingCycleStart = shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
-    ? shop.subscription.periodStart
-    : startOfCurrentMonth;
+  const billingCycleStart =
+    activePlanId === 'free'
+      ? freeTrial.trialStart
+      : shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
+      ? shop.subscription.periodStart
+      : startOfCurrentMonth;
   const currentMonthBillableOrders = paidOrders.filter(
     o => (o.createdAt || 0) >= billingCycleStart && isSuccessfulPrintOrder(o)
   );
   const ordersUsed = currentMonthBillableOrders.length;
   const orderLimit = isVerifiedForPricing ? currentPlanConfig.orderLimit : null;
   const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
-  const isMonthlyLimitReached = isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit;
-  const usagePercent = orderLimit !== null ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100)) : 100;
+  const isTrialExpired = isVerifiedForPricing && activePlanId === 'free' && freeTrial.isExpired;
+  const isMonthlyLimitReached = isTrialExpired || (isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit);
+  const usagePercent =
+    activePlanId === 'free'
+      ? Math.min(100, Math.max(8, Math.round(((15 - freeTrial.daysRemaining) / 15) * 100)))
+      : orderLimit !== null
+      ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100))
+      : 100;
 
-  // Retain only the latest 5 paid orders per shop in active queue (older orders have their files auto-cleaned)
-  const retainedOrders = paidOrders.slice(0, 5);
+  // Show all loaded paid orders (older orders beyond the latest 5 have files purged, while order rows stay browsable via Load Older Orders)
+  const retainedOrders = paidOrders;
   const filteredOrders = retainedOrders.filter(o => {
     if (orderFilter === 'waiting') return o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded';
     if (orderFilter === 'processing') return o.status === 'Printing Started' || o.status === 'Printing Completed';
@@ -1734,8 +1969,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         shopId={shop.id}
         shopName={shop.name}
         shopCity={shop.city || shop.district || ''}
-        connectedPrinterName={editPrinters[0]?.name}
-        isPrinterOnline={isBridgeOnline}
+        connectedPrinterName={editPrinters[0]?.name || printerReadiness.printerName}
+        isPrinterOnline={isBridgeOnline || printerReadiness.online}
       />
 
       {/* Admin Verification Details Request Auto-Popup Modal */}
@@ -1939,20 +2174,26 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
         {isVerifiedForPricing ? (
           <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-500">Plan Usage</span>
               <button
                 onClick={() => setActiveTab('plans')}
-                className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer"
+                className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer truncate"
               >
-                {currentPlanConfig.name}
+                {activePlanId === 'free' ? '15-Day Free' : currentPlanConfig.name}
               </button>
             </div>
             <div className="mt-1">
               <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1 tabular-nums">
                 <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
-                <span className="text-[11px] text-slate-400 font-normal">
-                  {orderLimit === null ? 'High Volume' : `${ordersRemaining} left`}
+                <span className={`text-[11px] font-medium ${isTrialExpired ? 'text-rose-600' : 'text-slate-400'}`}>
+                  {activePlanId === 'free'
+                    ? isTrialExpired
+                      ? 'Trial ended'
+                      : `${freeTrial.daysRemaining}d free left`
+                    : orderLimit === null
+                    ? 'Unlimited'
+                    : `${ordersRemaining} left`}
                 </span>
               </div>
               <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
@@ -1976,10 +2217,29 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         )}
       </div>
 
+      {/* MINIMAL TIME SAVED BAR */}
+      <div className="bg-white px-4 py-2.5 rounded-xl border border-slate-200/80 shadow-xs flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs text-slate-600 min-w-0">
+          <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <span className="truncate">
+            You saved{' '}
+            <strong className="font-semibold text-slate-900 tabular-nums">
+              {totalTimeSavedLabel}
+            </strong>{' '}
+            with our app
+          </span>
+        </div>
+        {todayTimeSavedMinutes > 0 && (
+          <span className="text-[11px] text-slate-400 font-medium tabular-nums whitespace-nowrap shrink-0">
+            {todayTimeSavedLabel} today
+          </span>
+        )}
+      </div>
+
       {/* SINGLE-ROW NAVIGATION TABS */}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200/80 pb-2">
         <button
-          onClick={() => setActiveTab('overview')}
+          onClick={() => selectTab('overview')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
             activeTab === 'overview'
               ? 'bg-slate-900 text-white shadow-xs'
@@ -1998,7 +2258,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </button>
 
         <button
-          onClick={() => setActiveTab('companion')}
+          onClick={() => selectTab('companion')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
             activeTab === 'companion'
               ? 'bg-slate-900 text-white shadow-xs'
@@ -2011,7 +2271,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </button>
 
         <button
-          onClick={() => setActiveTab('payments')}
+          onClick={() => selectTab('payments')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
             activeTab === 'payments'
               ? 'bg-slate-900 text-white shadow-xs'
@@ -2026,7 +2286,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </button>
 
         <button
-          onClick={() => setActiveTab('pricing')}
+          onClick={() => selectTab('pricing')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
             activeTab === 'pricing'
               ? 'bg-slate-900 text-white shadow-xs'
@@ -2038,7 +2298,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </button>
 
         <button
-          onClick={() => setActiveTab('settings')}
+          onClick={() => selectTab('settings')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
             activeTab === 'settings'
               ? 'bg-slate-900 text-white shadow-xs'
@@ -2051,7 +2311,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
         {isVerifiedForPricing && (
           <button
-            onClick={() => setActiveTab('plans')}
+            onClick={() => selectTab('plans')}
             className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               activeTab === 'plans'
                 ? 'bg-slate-900 text-white shadow-xs'
@@ -2083,7 +2343,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold text-slate-900 truncate">
-                      {editPrinters.length > 0 ? editPrinters[0]?.name : 'No Printer Connected'}
+                      {editPrinters[0]?.name || printerReadiness.printerName || 'No Printer Connected'}
                     </span>
                     <span className={`text-[11px] font-semibold whitespace-nowrap ${
                       printerReadiness.ready
@@ -2119,9 +2379,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
                 {isBridgeOnline ? (
                   <>
-                    {editPrinters.length > 0 && (
+                    {(editPrinters.length > 0 || Boolean(printerReadiness.printerName)) && (
                       <button
-                        onClick={() => testPrintDashboard(editPrinters[0]?.id)}
+                        onClick={() => testPrintDashboard(editPrinters[0]?.id || `prn_${printerReadiness.printerName.replace(/[^a-zA-Z0-9]/g, '_')}`)}
                         className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition cursor-pointer whitespace-nowrap"
                       >
                         Test Page
@@ -2189,7 +2449,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 { id: 'waiting', label: 'Waiting', count: waitingOrders.length },
                 { id: 'processing', label: 'Printing', count: processingOrders.length },
                 { id: 'ready', label: 'Ready', count: readyOrders.length },
-                { id: 'completed', label: 'Completed', count: completedToday.length },
+                { id: 'completed', label: 'Completed', count: completedOrdersAll.length },
               ].map(tab => (
                 <button
                   key={tab.id}
@@ -2500,7 +2760,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           <WindowsPrinterManager
             shopId={shop.id}
             mappedPrinters={editPrinters}
-            onRelayOnlineChange={setIsBridgeOnline}
+            onRelayOnlineChange={(online) => syncBridgeOnlineState(online)}
             onPrintersUpdated={(printers) => {
               const normalized = printers.map((p) => {
                 const mode = getPrinterColorMode(p);
@@ -2512,6 +2772,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                   testPrinted: Boolean(p.testPrinted),
                 };
               });
+              shopPrintersRef.current = normalized;
               setEditPrinters(normalized);
               try {
                 localStorage.setItem('eaziprints_saved_printers', JSON.stringify(normalized));
@@ -2602,13 +2863,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
 
             <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
               <span className="text-[11px] font-semibold text-slate-500 block">Color Single Side</span>
-              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage1 || 15}</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage1 || 10}</span>
               <span className="text-[10px] text-slate-400">per sheet</span>
             </div>
 
             <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80">
               <span className="text-[11px] font-semibold text-slate-500 block">Color Bulk (16+ Pages)</span>
-              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage16Plus || 8}</span>
+              <span className="text-2xl font-bold text-slate-900 mt-1 block">₹{pricing.colorPage16Plus || 7}</span>
               <span className="text-[10px] text-slate-400">discounted rate</span>
             </div>
           </div>
@@ -2919,10 +3180,14 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         shopId={shop.id}
         shopName={shop.name}
         mappedPrinters={editPrinters}
-        onRelayOnlineChange={setIsBridgeOnline}
+        onRelayOnlineChange={(online) => syncBridgeOnlineState(online)}
         onPrintersImported={handlePrintersImportedDashboard}
         onPrintersUpdated={(printers) => {
+          shopPrintersRef.current = printers;
           setEditPrinters(printers);
+          try {
+            localStorage.setItem('eaziprints_saved_printers', JSON.stringify(printers));
+          } catch (_) {}
           setDoc(doc(db, 'shops', shop.id), { printers, updatedAt: Date.now() }, { merge: true }).catch(() => {});
         }}
       />

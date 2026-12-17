@@ -16,11 +16,11 @@ const DEFAULT_PRICING = {
   bwPage1: 5,
   bwPage2To15: 3,
   bwPage16Plus: 2,
-  colorBase: 10,
-  colorDoubleSide: 15,
-  colorPage1: 15,
-  colorPage2To15: 10,
-  colorPage16Plus: 8,
+  colorBase: 7,
+  colorDoubleSide: 12,
+  colorPage1: 10,
+  colorPage2To15: 8,
+  colorPage16Plus: 7,
 };
 
 type PricingKey = keyof typeof DEFAULT_PRICING;
@@ -114,7 +114,7 @@ export function ShopPricing({ user }: { user: User | null }) {
     if (!shop) return;
     setSaving(true);
     try {
-      await setDoc(doc(db, 'shops', shop.id), { pricing }, { merge: true });
+      await setDoc(doc(db, 'shops', shop.id), { pricing, updatedAt: Date.now() }, { merge: true });
       toast.success('Print rates saved.');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `shops/${shop.id}`);
@@ -132,9 +132,9 @@ export function ShopPricing({ user }: { user: User | null }) {
     const bwPage2To15 = pricing.bwPage2To15 ?? pricing.bwBase ?? 3;
     const bwPage16Plus = pricing.bwPage16Plus ?? pricing.bwBase ?? 2;
     
-    const colorPage1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
-    const colorPage2To15 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
-    const colorPage16Plus = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+    const colorPage1 = pricing.colorPage1 ?? pricing.colorBase ?? 10;
+    const colorPage2To15 = pricing.colorPage2To15 ?? pricing.colorBase ?? 8;
+    const colorPage16Plus = pricing.colorPage16Plus ?? pricing.colorBase ?? 7;
 
     let sheetPrice = 0;
     if (isColor) {
@@ -243,6 +243,7 @@ export function ShopPricing({ user }: { user: User | null }) {
 
             <div className="flex items-center gap-3">
               <button
+                type="button"
                 onClick={handleSave}
                 disabled={saving}
                 className="bg-slate-900 hover:bg-slate-800 text-white font-semibold py-2.5 px-5 rounded-xl text-xs transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -342,7 +343,7 @@ export function ShopPricing({ user }: { user: User | null }) {
                         inputMode="decimal"
                         value={getInputValue('colorPage1')} 
                         onChange={e => handleInputChange('colorPage1', e.target.value)}
-                        onBlur={() => handleInputBlur('colorPage1', 15)}
+                        onBlur={() => handleInputBlur('colorPage1', 10)}
                         className="w-full bg-white border border-slate-200/90 rounded-xl p-2.5 focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none font-black text-slate-900 shadow-2xs transition" 
                       />
                     </div>
@@ -358,7 +359,7 @@ export function ShopPricing({ user }: { user: User | null }) {
                         inputMode="decimal"
                         value={getInputValue('colorPage2To15')} 
                         onChange={e => handleInputChange('colorPage2To15', e.target.value)}
-                        onBlur={() => handleInputBlur('colorPage2To15', 10)}
+                        onBlur={() => handleInputBlur('colorPage2To15', 8)}
                         className="w-full bg-white border border-slate-200/90 rounded-xl p-2.5 focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none font-black text-slate-900 shadow-2xs transition" 
                       />
                     </div>
@@ -374,7 +375,7 @@ export function ShopPricing({ user }: { user: User | null }) {
                         inputMode="decimal"
                         value={getInputValue('colorPage16Plus')} 
                         onChange={e => handleInputChange('colorPage16Plus', e.target.value)}
-                        onBlur={() => handleInputBlur('colorPage16Plus', 8)}
+                        onBlur={() => handleInputBlur('colorPage16Plus', 7)}
                         className="w-full bg-white border border-slate-200/90 rounded-xl p-2.5 focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none font-black text-slate-900 shadow-2xs transition" 
                       />
                     </div>
@@ -444,7 +445,7 @@ export function ShopPricing({ user }: { user: User | null }) {
                             inputMode="decimal"
                             value={getInputValue('colorDoubleSide')} 
                             onChange={e => handleInputChange('colorDoubleSide', e.target.value)}
-                            onBlur={() => handleInputBlur('colorDoubleSide', 15)}
+                            onBlur={() => handleInputBlur('colorDoubleSide', 12)}
                             className="w-full bg-slate-50/70 border border-slate-200 rounded-xl p-2.5 focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-xs font-black text-slate-900 shadow-2xs transition" 
                           />
                         </div>
@@ -458,7 +459,7 @@ export function ShopPricing({ user }: { user: User | null }) {
                             inputMode="decimal"
                             value={getInputValue('colorBase')} 
                             onChange={e => handleInputChange('colorBase', e.target.value)}
-                            onBlur={() => handleInputBlur('colorBase', 10)}
+                            onBlur={() => handleInputBlur('colorBase', 7)}
                             className="w-full bg-slate-50/70 border border-slate-200 rounded-xl p-2.5 focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-xs font-black text-slate-900 shadow-2xs transition" 
                           />
                         </div>

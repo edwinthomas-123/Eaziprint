@@ -1,6 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Shield } from 'lucide-react';
+import { APP_WHATSAPP_SUPPORT_URL } from '../constants/contact';
 
 export function PrivacyPolicy() {
   return (
@@ -118,7 +119,18 @@ export function PrivacyPolicy() {
             <p><strong>Legal Entity:</strong> EaziPrints Technologies (Operated by Edwin Moothedan)</p>
             <p><strong>Registered Office:</strong> Near Municipal Bus Stand, Thrissur, Kerala - 680001, India</p>
             <p><strong>Official Support Email:</strong> <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 font-bold hover:underline">eazi.prints1@gmail.com</a></p>
-            <p><strong>Privacy Helpline:</strong> +91 94470 12345 (Mon–Sat, 8:00 AM – 9:00 PM IST)</p>
+            <p>
+              <strong>WhatsApp Support:</strong>{' '}
+              <a
+                href={APP_WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-emerald-700 font-bold hover:underline"
+              >
+                Message directly on WhatsApp
+              </a>{' '}
+              (Mon–Sat, 8:00 AM – 9:00 PM IST)
+            </p>
             <p><strong>Website:</strong> <a href="https://eaziprints.in" target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:underline">https://eaziprints.in</a></p>
           </div>
         </div>

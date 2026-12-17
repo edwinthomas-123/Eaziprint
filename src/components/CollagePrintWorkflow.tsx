@@ -207,15 +207,21 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     if (!shop || totalSheets === 0) return 0;
     const pricing = shop.pricing || {
       bwBase: 2,
-      colorBase: 10,
+      bwPage1: 5,
+      bwPage2To15: 3,
+      bwPage16Plus: 2,
+      colorBase: 7,
+      colorPage1: 10,
+      colorPage2To15: 8,
+      colorPage16Plus: 7,
     };
 
     const totalPages = totalSheets * copies;
     let baseRate: number;
     if (colorMode === 'Color') {
-      const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 15;
-      const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 10;
-      const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 8;
+      const p1 = pricing.colorPage1 ?? pricing.colorBase ?? 10;
+      const p2 = pricing.colorPage2To15 ?? pricing.colorBase ?? 8;
+      const p16 = pricing.colorPage16Plus ?? pricing.colorBase ?? 7;
       baseRate = totalPages === 1 ? p1 : totalPages <= 15 ? p2 : p16;
     } else {
       const p1 = pricing.bwPage1 ?? pricing.bwBase ?? 5;
@@ -256,11 +262,10 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     sheetImgs: CollageImage[],
     options: {
       scaleFactor: number;
-      showSlotGuides: boolean;
     }
   ) => {
     const { pageW, pageH } = getPageDimensionsMm(orientation);
-    const { scaleFactor, showSlotGuides } = options;
+    const { scaleFactor } = options;
     const canvasW = Math.round(pageW * scaleFactor);
     const canvasH = Math.round(pageH * scaleFactor);
 
@@ -305,22 +310,6 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
       const imgEl = loadedImgs[idx];
 
       if (!imgItem || !imgEl) {
-        if (showSlotGuides) {
-          ctx.save();
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillRect(cellX, cellY, cellW, cellH);
-          ctx.strokeStyle = '#cbd5e1';
-          ctx.lineWidth = Math.max(1, scaleFactor * 0.4);
-          ctx.setLineDash([scaleFactor * 2, scaleFactor * 1.5]);
-          ctx.strokeRect(cellX + 1, cellY + 1, cellW - 2, cellH - 2);
-          ctx.setLineDash([]);
-          ctx.fillStyle = '#94a3b8';
-          ctx.font = `600 ${Math.max(10, Math.round(Math.min(cellW, cellH) * 0.12))}px sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText('Empty', cellX + cellW / 2, cellY + cellH / 2);
-          ctx.restore();
-        }
         continue;
       }
 
@@ -335,12 +324,6 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
         ctx.shadowBlur = 6;
         ctx.fillRect(cellX, cellY, cellW, cellH);
         ctx.shadowColor = 'transparent';
-
-        if (showSlotGuides) {
-          ctx.strokeStyle = '#e2e8f0';
-          ctx.lineWidth = Math.max(1, scaleFactor * 0.35);
-          ctx.strokeRect(cellX, cellY, cellW, cellH);
-        }
 
         const photoAreaX = cellX + cardPad;
         const photoAreaY = cellY + cardPad;
@@ -367,16 +350,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
           customPhotoScale
         );
       } else {
-        // Subtle light slot boundary on live preview only (printed PDF stays pure white)
-        if (showSlotGuides) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(cellX, cellY, cellW, cellH);
-          ctx.strokeStyle = '#e2e8f0';
-          ctx.lineWidth = Math.max(1, scaleFactor * 0.35);
-          ctx.strokeRect(cellX, cellY, cellW, cellH);
-        }
-
-        // Small breathing room inside cell in 'fit' mode (except edge-to-edge) so full images stay crisp inside their own equal area
+        // Small breathing room inside cell in 'fit' mode (except edge-to-edge) without any outlines or divider lines
         const innerPad =
           (fitMode === 'fit' || fitMode === 'custom') && borderStyle === 'neat'
             ? Math.round(1.2 * scaleFactor)
@@ -416,7 +390,6 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     let cancelled = false;
     renderSheetToCanvas(canvas, currentSheetImages, {
       scaleFactor: 3,
-      showSlotGuides: true,
     }).catch((err) => {
       if (!cancelled) console.warn('Live collage preview render note:', err);
     });
@@ -467,7 +440,6 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
         const sheetImgs = images.slice(s * effectivePerPage, (s + 1) * effectivePerPage);
         await renderSheetToCanvas(canvas, sheetImgs, {
           scaleFactor: 6,
-          showSlotGuides: false,
         });
 
         // Export page image to PDF

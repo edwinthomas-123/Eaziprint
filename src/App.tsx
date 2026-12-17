@@ -7,7 +7,7 @@ import { lazy, Suspense, useEffect, useState, ComponentType } from 'react';
 import { BrowserRouter, HashRouter, Routes, Route, Link, useLocation, useNavigate } from 'react-router-dom';
 import { Toaster, toast } from 'react-hot-toast';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { Store, LogOut, Loader2 } from 'lucide-react';
+import { Store, LogOut, Loader2, MessageCircle } from 'lucide-react';
 import { auth, signInWithGoogle, logOut } from './firebase';
 import { adminService, DEFAULT_ADMIN_EMAILS } from './services/adminService';
 import { EaziPrintAppIcon } from './components/EaziPrintAppIcon';
@@ -16,6 +16,7 @@ import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
 import { unlockPageScroll } from './utils/razorpay';
 import { Track } from './pages/Track';
+import { APP_WHATSAPP_SUPPORT_URL } from './constants/contact';
 
 function isChunkLoadError(err: unknown): boolean {
   const msg = String((err as any)?.message || err || '');
@@ -421,6 +422,15 @@ function AppContent() {
             <Link to="/terms" className="hover:text-slate-900 transition-colors">Terms</Link>
             <Link to="/refund" className="hover:text-slate-900 transition-colors">Refunds</Link>
             <Link to="/contact" className="hover:text-slate-900 transition-colors">Contact</Link>
+            <a
+              href={APP_WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-emerald-700 font-semibold hover:text-emerald-800 transition-colors"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </a>
             <Link to="/faq" className="hover:text-slate-900 transition-colors">FAQ</Link>
           </div>
         </div>

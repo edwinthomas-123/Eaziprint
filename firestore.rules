@@ -35,10 +35,12 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isVerifiedUser() && (
-        request.auth.token.email.lower() == 'edwinmoothedan2006@gmail.com' ||
-        exists(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower()))
-      );
+      return isVerifiedUser() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string && (
+          request.auth.token.email.lower() == 'edwinmoothedan2006@gmail.com' ||
+          exists(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower()))
+        );
     }
 
     function isOwner(userId) {
@@ -48,8 +50,16 @@ service cloud.firestore {
     function isShopOwnerDoc(shopId) {
       return isOwner(shopId) || (
         isAuthenticated() &&
-        resource != null &&
-        existing().ownerId == request.auth.uid
+        resource != null && (
+          existing().ownerId == request.auth.uid || (
+            isVerifiedUser() &&
+            'email' in request.auth.token &&
+            request.auth.token.email is string &&
+            'email' in existing() &&
+            existing().email is string &&
+            existing().email.lower() == request.auth.token.email.lower()
+          )
+        )
       );
     }
 
@@ -92,26 +102,36 @@ service cloud.firestore {
           'plan', 'subscription', 'businessPlusPrice', 'status', 'approvedAt', 'approvedBy',
           'rejectionReason', 'isOpen', 'rating', 'testDemoUntil', 'settlementHistory',
           'adminVerificationRequest', 'adminRequestDismissedId', 'autoPrintEnabled',
-          'bridgeOnline', 'lastBridgePing', 'createdAt', 'updatedAt'
+          'bridgeOnline', 'lastBridgePing', 'paidOrderCount', 'paidOrderCountProof',
+          // Legacy gateway fields kept read-only in schema so older shop docs are not locked out of updates
+          'phonepeMerchantId', 'phonepeSaltKey', 'phonepeSaltIndex',
+          'razorpayKeySecret', 'razorpayWebhookSecret', 'razorpayAccountId',
+          'createdAt', 'updatedAt'
         ]) &&
         (!('name' in data) || (data.name is string && data.name.size() <= 160)) &&
         (!('ownerId' in data) || (data.ownerId is string && isValidId(data.ownerId))) &&
-        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
-        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
-        (!('address' in data) || (data.address is string && data.address.size() <= 500)) &&
-        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
-        (!('district' in data) || (data.district is string && data.district.size() <= 120)) &&
-        (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 12)) &&
-        (!('mapLink' in data) || (data.mapLink is string && data.mapLink.size() <= 1000)) &&
-        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
-        (!('upiName' in data) || (data.upiName is string && data.upiName.size() <= 160)) &&
-        (!('razorpayKeyId' in data) || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 80)) &&
+        (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 200)) &&
+        (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 500)) &&
+        (!('city' in data) || data.city == null || (data.city is string && data.city.size() <= 120)) &&
+        (!('district' in data) || data.district == null || (data.district is string && data.district.size() <= 120)) &&
+        (!('pinCode' in data) || data.pinCode == null || (data.pinCode is string && data.pinCode.size() <= 12)) &&
+        (!('mapLink' in data) || data.mapLink == null || (data.mapLink is string && data.mapLink.size() <= 1000)) &&
+        (!('upiId' in data) || data.upiId == null || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('upiName' in data) || data.upiName == null || (data.upiName is string && data.upiName.size() <= 160)) &&
+        (!('upiEnabled' in data) || data.upiEnabled is bool) &&
+        (!('razorpayKeyId' in data) || data.razorpayKeyId == null || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 80)) &&
+        (!('hasConfiguredRazorpay' in data) || data.hasConfiguredRazorpay is bool) &&
         (!('isOpen' in data) || data.isOpen is bool) &&
         (!('razorpayEnabled' in data) || data.razorpayEnabled is bool) &&
+        (!('cashOnCounterEnabled' in data) || data.cashOnCounterEnabled is bool) &&
+        (!('autoPrintEnabled' in data) || data.autoPrintEnabled is bool) &&
         (!('services' in data) || (data.services is list && data.services.size() <= 20)) &&
         (!('paperSizes' in data) || (data.paperSizes is list && data.paperSizes.size() <= 10)) &&
         (!('printers' in data) || (data.printers is list && data.printers.size() <= 25)) &&
         (!('workingDays' in data) || (data.workingDays is list && data.workingDays.size() <= 7)) &&
+        (!('paidOrderCount' in data) || (data.paidOrderCount is int && data.paidOrderCount >= 0 && data.paidOrderCount <= 10000000)) &&
+        (!('paidOrderCountProof' in data) || (data.paidOrderCountProof is string && data.paidOrderCountProof.size() == 64)) &&
         (!('plan' in data) || (data.plan is string && data.plan in ['free', 'starter', 'business', 'business_annual', 'business_plus'])) &&
         (!('status' in data) || (data.status is string && data.status in ['pending', 'approved', 'rejected']));
     }
@@ -119,12 +139,12 @@ service cloud.firestore {
     function isValidOrderPayload(data) {
       return data.keys().hasAll(['shopId', 'status', 'price', 'token', 'createdAt']) &&
         data.keys().hasOnly([
-          'id', 'shopId', 'customerId', 'status', 'paymentStatus', 'paymentMode',
+          'id', 'shopId', 'customerId', 'customerEmail', 'status', 'paymentStatus', 'paymentMode',
           'settlementStatus', 'settledAt', 'settlementBatchId', 'settlementReference', 'settledBy',
-          'price', 'estimatedPrice', 'shopNetAmount', 'platformFeeAmount', 'amountPaid',
+          'price', 'estimatedPrice', 'shopNetAmount', 'platformFeeAmount', 'platformFeeWaived', 'amountPaid',
           'token', 'files', 'settings', 'createdAt', 'updatedAt', 'paidAt',
           'paymentMethod', 'razorpayOrderId', 'razorpayPaymentId', 'razorpayMerchantId',
-          'paymentInitiatedAt', 'paymentProof', 'testModeNoPayment',
+          'paymentInitiatedAt', 'paymentProof', 'testModeNoPayment', 'countedTowardsShopQuota',
           'refundStatus', 'refundedAt',
           'stagedPageDocIds', 'stagedPrintGroups', 'stagedCopiesForDriver',
           'printJobDispatched', 'printJobId', 'printJobQueuedAt',
@@ -133,6 +153,9 @@ service cloud.firestore {
         ]) &&
         isValidId(data.shopId) &&
         (!('customerId' in data) || (data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128)) &&
+        (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 200)) &&
+        (!('platformFeeWaived' in data) || data.platformFeeWaived is bool) &&
+        (!('countedTowardsShopQuota' in data) || data.countedTowardsShopQuota is bool) &&
         data.status is string &&
         data.status in ['Uploaded', 'Waiting', 'Payment Complete', 'Printing Started', 'Printing Completed', 'Ready for Pickup', 'Completed', 'Cancelled'] &&
         data.price is number && data.price >= 0 && data.price <= 500000 &&
@@ -228,6 +251,36 @@ service cloud.firestore {
         data.createdAt is number;
     }
 
+    function isValidSettlementRequestPayload(data) {
+      return data.keys().hasAll(['id', 'shopId', 'upiId', 'upiName', 'grossAmount', 'expressFee', 'netPayoutAmount', 'orderCount', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'shopId', 'shopName', 'upiId', 'upiName',
+          'grossAmount', 'expressFee', 'netPayoutAmount',
+          'orderCount', 'orderIds', 'status', 'requestedBy',
+          'createdAt', 'updatedAt', 'settledAt', 'settledBy',
+          'settlementBatchId', 'reference', 'adminNote'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.shopId) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 120 &&
+        data.upiName is string && data.upiName.size() >= 2 && data.upiName.size() <= 160 &&
+        data.grossAmount is number && data.grossAmount > 5 && data.grossAmount <= 1000000 &&
+        data.expressFee is number && data.expressFee == 5 &&
+        data.netPayoutAmount is number && data.netPayoutAmount > 0 && data.netPayoutAmount <= data.grossAmount &&
+        data.orderCount is int && data.orderCount >= 1 && data.orderCount <= 10000 &&
+        (!('orderIds' in data) || (data.orderIds is list && data.orderIds.size() <= 250)) &&
+        data.status is string && data.status in ['pending', 'settled', 'rejected'] &&
+        (!('requestedBy' in data) || (data.requestedBy is string && data.requestedBy.size() <= 128)) &&
+        (!('settledAt' in data) || data.settledAt is number) &&
+        (!('settledBy' in data) || (data.settledBy is string && data.settledBy.size() <= 200)) &&
+        (!('settlementBatchId' in data) || (data.settlementBatchId is string && data.settlementBatchId.size() <= 80)) &&
+        (!('reference' in data) || (data.reference is string && data.reference.size() <= 120)) &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 400)) &&
+        data.createdAt is number &&
+        data.updatedAt is number;
+    }
+
     // =====================================================
     // SHOPS COLLECTION
     // =====================================================
@@ -235,7 +288,11 @@ service cloud.firestore {
       allow list: if true;
       allow get: if isValidId(shopId);
 
-      allow create: if isValidId(shopId) && isValidShopPayload(incoming()) && (
+      allow create: if isValidId(shopId) && isValidShopPayload(incoming()) &&
+        !incoming().keys().hasAny([
+          'phonepeMerchantId', 'phonepeSaltKey', 'phonepeSaltIndex',
+          'razorpayKeySecret', 'razorpayWebhookSecret', 'razorpayAccountId'
+        ]) && (
         isSuperAdmin() || (
           isOwner(shopId) &&
           (!('ownerId' in incoming()) || incoming().ownerId == request.auth.uid) &&
@@ -245,7 +302,9 @@ service cloud.firestore {
           !('approvedBy' in incoming()) &&
           !('approvedAt' in incoming()) &&
           !('settlementHistory' in incoming()) &&
-          !('businessPlusPrice' in incoming())
+          !('businessPlusPrice' in incoming()) &&
+          !('paidOrderCount' in incoming()) &&
+          !('paidOrderCountProof' in incoming())
         )
       );
 
@@ -254,19 +313,41 @@ service cloud.firestore {
           isShopOwnerDoc(shopId) &&
           (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-          !incoming().diff(existing()).affectedKeys().hasAny([
-            'status',
-            'approvedAt',
-            'approvedBy',
-            'rejectionReason',
-            'testDemoUntil',
-            'settlementHistory',
-            'businessPlusPrice'
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phone', 'email', 'address', 'city', 'district', 'pinCode',
+            'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
+            'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
+            'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
+            'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
+            'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'updatedAt'
           ]) &&
           (
             !incoming().diff(existing()).affectedKeys().hasAny(['plan', 'subscription']) ||
             hasValidPaidPlanProof()
           )
+        ) || (
+          !isAuthenticated() &&
+          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription', 'updatedAt']) &&
+          incoming().plan in ['starter', 'business', 'business_annual', 'business_plus'] &&
+          'subscription' in incoming() &&
+          incoming().subscription is map &&
+          incoming().subscription.serverProof is string &&
+          incoming().subscription.serverProof.size() == 64 &&
+          incoming().subscription.razorpayPaymentId is string &&
+          incoming().subscription.razorpayPaymentId.size() > 5 &&
+          incoming().subscription.razorpayPaymentId.size() <= 80
+        ) || (
+          !isAuthenticated() &&
+          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['paidOrderCount', 'paidOrderCountProof', 'updatedAt']) &&
+          incoming().paidOrderCount is int &&
+          incoming().paidOrderCount >= existing().get('paidOrderCount', 0) &&
+          incoming().paidOrderCount <= 10000000 &&
+          incoming().paidOrderCountProof is string &&
+          incoming().paidOrderCountProof.size() == 64
         )
       );
 
@@ -361,7 +442,7 @@ service cloud.firestore {
                 'razorpayPaymentId', 'razorpayOrderId', 'razorpayMerchantId',
                 'paymentInitiatedAt', 'amountPaid', 'settlementStatus', 'paymentProof',
                 'refundStatus', 'refundedAt',
-                'price', 'shopNetAmount', 'platformFeeAmount',
+                'price', 'shopNetAmount', 'platformFeeAmount', 'platformFeeWaived', 'countedTowardsShopQuota',
                 'stagedPageDocIds', 'stagedPrintGroups', 'stagedCopiesForDriver',
                 'printJobDispatched', 'printJobId', 'printJobQueuedAt',
                 'autoPrinted', 'printedAt', 'printedOnPrinter', 'autoPrintError',
@@ -474,13 +555,38 @@ service cloud.firestore {
     // AUDIT TRAILS & PRIVATE SHOP SETTINGS
     // =====================================================
     match /payment_audit_logs/{logId} {
-      allow get, create, update, delete: if isValidId(logId) && isSuperAdmin();
-      allow list: if isSuperAdmin();
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(logId) && (
+        isSuperAdmin() || (
+          !isAuthenticated() &&
+          incoming().keys().hasAll(['id', 'orderId', 'shopId', 'amount', 'paymentStatus', 'createdAt', 'serverProof']) &&
+          incoming().id == logId &&
+          incoming().orderId is string && incoming().orderId.size() <= 128 &&
+          incoming().shopId is string && incoming().shopId.size() <= 128 &&
+          incoming().amount is number && incoming().amount >= 0 && incoming().amount <= 1000000 &&
+          incoming().paymentStatus is string && incoming().paymentStatus.size() <= 40 &&
+          incoming().createdAt is number &&
+          incoming().serverProof is string && incoming().serverProof.size() == 64
+        )
+      );
+      allow update, delete: if isValidId(logId) && isSuperAdmin();
     }
 
     match /processed_webhooks/{eventId} {
-      allow get, create, update, delete: if isValidId(eventId) && isSuperAdmin();
+      allow get: if isValidId(eventId);
       allow list: if isSuperAdmin();
+      allow create: if isValidId(eventId) && (
+        isSuperAdmin() || (
+          !isAuthenticated() &&
+          incoming().keys().hasAll(['eventId', 'event', 'processedAt', 'serverProof']) &&
+          incoming().keys().hasOnly(['eventId', 'event', 'processedAt', 'serverProof']) &&
+          incoming().eventId == eventId &&
+          incoming().event is string && incoming().event.size() <= 80 &&
+          incoming().processedAt is number &&
+          incoming().serverProof is string && incoming().serverProof.size() == 64
+        )
+      );
+      allow update, delete: if isValidId(eventId) && isSuperAdmin();
     }
 
     match /shop_private_settings/{shopId} {
@@ -533,6 +639,34 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow create, update: if isValidId(campaignId) && isSuperAdmin() && isValidMailCampaignPayload(incoming());
       allow delete: if isValidId(campaignId) && isSuperAdmin();
+    }
+
+    // =====================================================
+    // EARLY SETTLEMENT REQUESTS (24h Express ₹5 Charge)
+    // =====================================================
+    match /settlement_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isSuperAdmin() ||
+        (isAuthenticated() && resource != null && (existing().shopId == request.auth.uid || existing().requestedBy == request.auth.uid))
+      );
+      allow list: if isSuperAdmin() || (
+        isAuthenticated() && (existing().shopId == request.auth.uid || existing().requestedBy == request.auth.uid)
+      );
+      allow create: if isValidId(requestId) && isValidSettlementRequestPayload(incoming()) && (
+        isSuperAdmin() || (
+          isAuthenticated() &&
+          incoming().id == requestId &&
+          incoming().status == 'pending' &&
+          incoming().expressFee == 5 &&
+          incoming().requestedBy == request.auth.uid &&
+          (
+            incoming().shopId == request.auth.uid ||
+            get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerId == request.auth.uid
+          )
+        )
+      );
+      allow update: if isValidId(requestId) && isValidSettlementRequestPayload(incoming()) && isSuperAdmin();
+      allow delete: if isValidId(requestId) && isSuperAdmin();
     }
 
     // =====================================================

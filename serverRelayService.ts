@@ -378,21 +378,18 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
       state.lastHeartbeat = Date.now();
       state.printers = filtered;
 
-      // Only write to Firestore when printer list changes or every 60s to save quota
+      // Persist printer snapshot in device_sessions/relay_<shopId> when printer list changes
       if (prevSignature !== nextSignature) {
+        const cleanShopId = shopId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'shop';
         try {
-          await deps.updateFirestoreDoc('shops', shopId, {
-            printers: filtered.map((p) => ({
-              id: p.id,
-              name: p.name,
-              mappedServices: p.mappedServices || ['Black & White Printing', 'Color Printing', 'Photo Printing'],
-              testPrinted: true,
-              isDefault: Boolean(p.isDefault),
-              connectionType: p.connectionType || 'Local',
-            })),
-            bridgeOnline: true,
-            lastBridgePing: state.lastHeartbeat,
-            relayHost: hostName,
+          await deps.updateFirestoreDoc('device_sessions', `relay_${cleanShopId}`, {
+            shopId: cleanShopId,
+            online: true,
+            hostName,
+            platform,
+            version,
+            lastPing: state.lastHeartbeat,
+            printersJson: JSON.stringify(filtered),
             updatedAt: Date.now(),
           });
         } catch (_) {}
@@ -481,11 +478,12 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
           job.error = errorMsg;
         }
       } else if (jobId && VALID_SHOP_ID_RE.test(jobId)) {
-        const orderStatus = status === 'failed' ? 'Print Error' : 'Printing Started';
+        const isFailed = status === 'failed';
         await deps.updateFirestoreDoc('orders', jobId, {
-          status: orderStatus,
-          autoPrinted: status !== 'failed',
-          printedAt: Date.now(),
+          status: isFailed ? 'Payment Complete' : 'Printing Started',
+          autoPrinted: !isFailed,
+          ...(isFailed && errorMsg ? { autoPrintError: errorMsg } : {}),
+          ...(isFailed ? {} : { printedAt: Date.now() }),
           updatedAt: Date.now(),
         });
       }

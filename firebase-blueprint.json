@@ -16,11 +16,14 @@
         "mapLink": { "type": "string", "maxLength": 1000 },
         "upiId": { "type": "string", "maxLength": 120 },
         "upiName": { "type": "string", "maxLength": 160 },
+        "upiEnabled": { "type": "boolean" },
         "plan": { "type": "string", "enum": ["free", "starter", "business", "business_annual", "business_plus"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "isOpen": { "type": "boolean" },
         "razorpayEnabled": { "type": "boolean" },
         "razorpayKeyId": { "type": "string", "maxLength": 80 },
+        "paidOrderCount": { "type": "number" },
+        "paidOrderCountProof": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" }
       }
@@ -45,6 +48,7 @@
         "id": { "type": "string", "maxLength": 128 },
         "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "customerId": { "type": "string", "maxLength": 128 },
+        "customerEmail": { "type": "string", "format": "email", "maxLength": 200 },
         "status": {
           "type": "string",
           "enum": ["Uploaded", "Waiting", "Payment Complete", "Printing Started", "Printing Completed", "Ready for Pickup", "Completed", "Cancelled"]
@@ -52,6 +56,8 @@
         "paymentStatus": { "type": "string", "maxLength": 40 },
         "settlementStatus": { "type": "string", "maxLength": 40 },
         "price": { "type": "number" },
+        "platformFeeWaived": { "type": "boolean" },
+        "countedTowardsShopQuota": { "type": "boolean" },
         "token": { "type": "string", "maxLength": 24 },
         "razorpayOrderId": { "type": "string", "maxLength": 80 },
         "razorpayPaymentId": { "type": "string", "maxLength": 80 },
@@ -76,6 +82,7 @@
         "currency": { "type": "string", "maxLength": 12 },
         "paymentStatus": { "type": "string", "maxLength": 40 },
         "source": { "type": "string", "maxLength": 60 },
+        "serverProof": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" }
       },
@@ -88,7 +95,8 @@
       "properties": {
         "eventId": { "type": "string", "maxLength": 128 },
         "event": { "type": "string", "maxLength": 80 },
-        "processedAt": { "type": "number" }
+        "processedAt": { "type": "number" },
+        "serverProof": { "type": "string", "maxLength": 64 }
       },
       "required": ["eventId", "event", "processedAt"]
     },
@@ -257,6 +265,33 @@
         "createdAt": { "type": "number" }
       },
       "required": ["mailbox", "subject", "headline", "totalRecipients", "createdAt"]
+    },
+    "SettlementRequest": {
+      "title": "SettlementRequest",
+      "description": "Shop owner request for early 24-hour UPI settlement with ₹5 express charge",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "upiName": { "type": "string", "maxLength": 160 },
+        "grossAmount": { "type": "number" },
+        "expressFee": { "type": "number" },
+        "netPayoutAmount": { "type": "number" },
+        "orderCount": { "type": "number" },
+        "orderIds": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["pending", "settled", "rejected"] },
+        "requestedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "settledAt": { "type": "number" },
+        "settledBy": { "type": "string", "maxLength": 200 },
+        "settlementBatchId": { "type": "string", "maxLength": 80 },
+        "reference": { "type": "string", "maxLength": 120 },
+        "adminNote": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "shopId", "upiId", "upiName", "grossAmount", "expressFee", "netPayoutAmount", "orderCount", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -323,6 +358,10 @@
     "mail_campaigns/{campaignId}": {
       "schema": "MailCampaign",
       "description": "Admin-only sales and product update email broadcast history"
+    },
+    "settlement_requests/{requestId}": {
+      "schema": "SettlementRequest",
+      "description": "Shop early settlement requests (₹5 express charge, 24h credit)"
     }
   }
 }
