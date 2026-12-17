@@ -25,8 +25,11 @@ import {
   getRelayDocId,
   getOrCreateLocalAgentToken,
   buildWindowsCmdInstaller,
+  buildWindowsTinyCmdInstaller,
+  buildWindowsSafeZipBlob,
   buildWindowsOneLinePowerShell,
   triggerFileDownload,
+  triggerBlobDownload,
 } from '../utils/printerConnectorScripts';
 
 import {
@@ -143,6 +146,7 @@ export function WindowsPrinterManager({
   const [manualPrinterMode, setManualPrinterMode] = useState<PrinterColorMode>('both');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [deletedNames, setDeletedNames] = useState<string[]>(() => loadDeletedPrinterNames(shopId));
+  const [showAlternateMethods, setShowAlternateMethods] = useState(false);
 
   const [winOneLiner, setWinOneLiner] = useState<string>('');
 
@@ -452,9 +456,31 @@ export function WindowsPrinterManager({
       agentToken: localToken,
       origin,
     });
-    triggerFileDownload('Connect-EaziPrints-Printer.cmd', cmd, 'application/octet-stream');
+    triggerFileDownload('Connect-EaziPrints-Printer.cmd', cmd, 'text/plain;charset=utf-8');
     setDownloadedOnce(true);
     toast.success('Downloaded! Double-click "Connect-EaziPrints-Printer.cmd" to connect.');
+  };
+
+  const handleDownloadSafeZip = () => {
+    const blob = buildWindowsSafeZipBlob({
+      shopId: shopId || 'shop',
+      agentToken: localToken,
+      origin,
+    });
+    triggerBlobDownload('EaziPrints-Printer-Setup.zip', blob);
+    setDownloadedOnce(true);
+    toast.success('ZIP downloaded! Right-click -> Extract All, then open Connect-EaziPrints-Printer.cmd.');
+  };
+
+  const handleDownloadTinyCmd = () => {
+    const cmd = buildWindowsTinyCmdInstaller({
+      shopId: shopId || 'shop',
+      agentToken: localToken,
+      origin,
+    });
+    triggerFileDownload('Connect-EaziPrints-Lite.cmd', cmd, 'text/plain;charset=utf-8');
+    setDownloadedOnce(true);
+    toast.success('Lite 1 KB connector downloaded! Double-click "Connect-EaziPrints-Lite.cmd".');
   };
 
   const copyCommand = (text: string, key: string, label: string) => {
@@ -692,7 +718,7 @@ export function WindowsPrinterManager({
 
   const needsAgentUpdate = agentStatus.online && agentStatus.version !== AGENT_VERSION;
   const installerVisible = !agentStatus.online || needsAgentUpdate || showInstaller;
-  const showCopyPasteFallback = !agentStatus.online && failedCheckCount >= 2;
+  const showCopyPasteFallback = !agentStatus.online && (showAlternateMethods || failedCheckCount >= 1);
 
   return (
     <div className="space-y-4">
@@ -843,6 +869,21 @@ export function WindowsPrinterManager({
               </button>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+              <span className="text-slate-500">
+                Windows SmartScreen popup? Click <strong>More info</strong> &rarr; <strong>Run anyway</strong>.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAlternateMethods((v) => !v)}
+                className="font-semibold text-indigo-700 hover:text-indigo-800 underline underline-offset-2 cursor-pointer"
+              >
+                {showAlternateMethods
+                  ? 'Hide alternative methods'
+                  : "Window didn't open / Antivirus blocked?"}
+              </button>
+            </div>
+
             {downloadedOnce && failedCheckCount === 0 && !agentStatus.online && (
               <p className="text-xs text-indigo-700 bg-indigo-50 border border-indigo-100 rounded-xl px-3.5 py-2">
                 File downloaded! Double-click <strong>Connect-EaziPrints-Printer.cmd</strong> in your Downloads folder, then click <strong>Check Connection</strong>.
@@ -853,42 +894,77 @@ export function WindowsPrinterManager({
               <div className="flex items-start gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span>
-                  Still not connected (attempt 1 of 2). Make sure you double-clicked the downloaded file, then click <strong>Check Connection</strong> once more.
+                  Still not connected. If the file didn&apos;t open or Antivirus blocked it, use the <strong>Safe ZIP</strong>, <strong>Tiny 1 KB .cmd</strong>, or <strong>Copy-Paste PowerShell</strong> option below.
                 </span>
               </div>
             )}
           </div>
 
-          {/* Backup Copy-Paste Method — shown automatically after 2 failed checks */}
+          {/* Alternative & Antivirus-Safe Methods */}
           {showCopyPasteFallback && (
-            <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 p-5 space-y-3.5 animate-fade-in">
+            <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 p-5 space-y-4 animate-fade-in">
               <div className="flex items-start gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0 mt-0.5">
                   <Terminal className="w-4 h-4" />
                 </div>
                 <div>
                   <h4 className="font-bold text-white text-sm">
-                    Backup Method: Copy &amp; Paste in PowerShell
+                    Works on Every Shop PC (Antivirus / Security Bypass Options)
                   </h4>
                   <p className="text-xs text-slate-300 mt-0.5">
-                    1-Click didn&apos;t connect after 2 tries? Open <strong>PowerShell</strong> from the Windows Start menu, paste this line, and press <strong>Enter</strong>.
+                    If your Antivirus or Windows blocked the standard <code>.cmd</code> file, use one of these lightweight methods instead:
                   </p>
                 </div>
               </div>
 
-              <div className="bg-slate-950 border border-slate-700 rounded-xl p-2.5 flex items-center justify-between gap-2">
-                <code className="text-[11px] font-mono text-emerald-300 truncate select-all flex-1">
-                  {winOneLiner ? `${winOneLiner.slice(0, 80)}...` : 'Preparing command...'}
-                </code>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  disabled={!winOneLiner}
-                  onClick={() => copyCommand(winOneLiner, 'win', 'PowerShell command')}
-                  className="shrink-0 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  onClick={handleDownloadSafeZip}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-left transition cursor-pointer"
                 >
-                  {copiedKey === 'win' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedKey === 'win' ? 'Copied' : 'Copy Command'}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs text-white">Download Safe ZIP (.zip)</span>
+                    <Download className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Extract &amp; open tiny 1 KB .cmd inside (avoids browser warnings).
+                  </p>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadTinyCmd}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs text-white">Tiny Lite (.cmd · 1.4 KB)</span>
+                    <Download className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Lightweight 1.4 KB loader for strict PC scanners.
+                  </p>
+                </button>
+              </div>
+
+              <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                <p className="text-xs text-slate-300">
+                  <strong>Fastest Zero-File Method:</strong> Open <strong>PowerShell</strong> from the Windows Start menu, paste this line, and press <strong>Enter</strong>:
+                </p>
+                <div className="bg-slate-950 border border-slate-700 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                  <code className="text-[11px] font-mono text-emerald-300 truncate select-all flex-1">
+                    {winOneLiner ? `${winOneLiner.slice(0, 80)}...` : 'Preparing command...'}
+                  </code>
+                  <button
+                    type="button"
+                    disabled={!winOneLiner}
+                    onClick={() => copyCommand(winOneLiner, 'win', 'PowerShell command')}
+                    className="shrink-0 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {copiedKey === 'win' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedKey === 'win' ? 'Copied' : 'Copy Command'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

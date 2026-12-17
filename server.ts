@@ -28,6 +28,16 @@ import {
   MailboxKey,
 } from './serverMailService.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
+import {
+  AGENT_VERSION as WIN_AGENT_VERSION,
+  safeAgentId,
+  safeAgentToken,
+  safeAgentOrigin,
+  buildWindowsAgentPs1Core,
+  buildWindowsSelfContainedCmdCore,
+  buildWindowsZipLauncherCmd,
+  buildWindowsTinyCmd,
+} from './windowsAgentTemplate.js';
 
 function loadFirebaseRuntimeConfig(): Record<string, any> {
   let loaded: Record<string, any> = {};
@@ -5361,6 +5371,92 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       res.download(filePath, 'print-bridge.js');
     } else {
       res.status(404).send('Bridge script not found');
+    }
+  });
+
+  // Universal Windows Printer Connector v4.6.0 Endpoints (PS1, Self-Contained CMD, ~1KB Lite CMD, Safe ZIP)
+  const buildAgentParamsFromReq = (req: express.Request) => {
+    const shopId = safeAgentId(String(req.query.shopId || 'shop'));
+    const agentToken = safeAgentToken(String(req.query.token || ''));
+    const host = String(req.get('x-forwarded-host') || req.get('host') || 'eaziprints.com')
+      .split(',')[0]
+      .trim()
+      .replace(/[^a-zA-Z0-9.:-]/g, '');
+    const proto =
+      req.protocol === 'https' || String(req.get('x-forwarded-proto') || '').includes('https')
+        ? 'https'
+        : 'http';
+    const origin = safeAgentOrigin(
+      host ? `${proto}://${host}` : cleanEnvValue(process.env.APP_URL) || 'https://eaziprints.com'
+    );
+    return {
+      shopId,
+      agentToken,
+      origin,
+      projectId: String(config.projectId || ''),
+      firestoreDatabaseId: String(config.firestoreDatabaseId || '(default)'),
+      apiKey: String(config.apiKey || ''),
+    };
+  };
+
+  app.get('/api/agent/windows.ps1', (req, res) => {
+    const p = buildAgentParamsFromReq(req);
+    const ps1 = buildWindowsAgentPs1Core(p).replace(/\r?\n/g, '\r\n');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(ps1);
+  });
+
+  app.get('/api/agent/windows.cmd', (req, res) => {
+    const p = buildAgentParamsFromReq(req);
+    const cmd = buildWindowsSelfContainedCmdCore(p);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="EaziPrints-Printer-Connector-v${WIN_AGENT_VERSION}.cmd"`
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(cmd);
+  });
+
+  app.get('/api/agent/windows-lite.cmd', (req, res) => {
+    const p = buildAgentParamsFromReq(req);
+    const psUrl = `${p.origin}/api/agent/windows.ps1?shopId=${encodeURIComponent(p.shopId)}&token=${encodeURIComponent(p.agentToken)}`;
+    const cmd = buildWindowsTinyCmd(psUrl);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="Connect-EaziPrints-Lite.cmd"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(cmd);
+  });
+
+  app.get('/api/agent/windows.zip', (req, res) => {
+    try {
+      const p = buildAgentParamsFromReq(req);
+      const zip = new AdmZip();
+      zip.addFile(
+        'Connect-EaziPrints-Printer.cmd',
+        Buffer.from(buildWindowsZipLauncherCmd().replace(/\r?\n/g, '\r\n'), 'utf8')
+      );
+      zip.addFile(
+        'eaziprints-agent.ps1',
+        Buffer.from(buildWindowsAgentPs1Core(p).replace(/\r?\n/g, '\r\n'), 'utf8')
+      );
+      const readme = [
+        `EAZIPRINTS PRINTER CONNECTOR v${WIN_AGENT_VERSION}`,
+        '==========================================',
+        '1. Right-click this ZIP -> Extract All (do not run from inside ZIP).',
+        '2. Double-click "Connect-EaziPrints-Printer.cmd" inside the extracted folder.',
+        '3. If Windows shows "Windows protected your PC", click More info -> Run anyway.',
+        '4. Return to your browser and click Check Connection.',
+      ].join('\r\n');
+      zip.addFile('READ-ME-FIRST.txt', Buffer.from(readme, 'utf8'));
+      const buf = zip.toBuffer();
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="EaziPrints-Printer-Setup.zip"');
+      res.setHeader('Content-Length', buf.length.toString());
+      res.send(buf);
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to build Windows printer setup ZIP' });
     }
   });
 

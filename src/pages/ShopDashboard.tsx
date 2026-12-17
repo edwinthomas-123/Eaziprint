@@ -622,7 +622,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const token = getOrCreateLocalAgentToken(shop.id);
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     const cmd = await buildWindowsCmdInstaller({ shopId: shop.id, agentToken: token, origin });
-    triggerFileDownload(`EaziPrints-Printer-Connector-v${AGENT_VERSION}.cmd`, cmd, 'application/octet-stream');
+    triggerFileDownload(`EaziPrints-Printer-Connector-v${AGENT_VERSION}.cmd`, cmd, 'text/plain;charset=utf-8');
     toast.success(`Downloaded Connector v${AGENT_VERSION}! Double-click it to finish updating.`);
   };
 
