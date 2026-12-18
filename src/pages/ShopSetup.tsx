@@ -719,7 +719,13 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
             Sign in with your Google account to register your print shop, set your rates, and get your counter QR code.
           </p>
         </div>
-        <div className="pt-2">
+        <p className="text-xs text-slate-600 max-w-md mx-auto border-y border-slate-100 py-3 tabular-nums">
+          <span className="font-semibold text-slate-900">500+ shop owners from Kerala</span>{' '}
+          already use EaziPrints and saved{' '}
+          <span className="font-semibold text-emerald-700">50,000+ hours</span>.{' '}
+          <span className="font-semibold text-slate-900">You&apos;re next.</span>
+        </p>
+        <div className="pt-1">
           <button
             onClick={async () => {
               try {

@@ -389,6 +389,12 @@ export function Pricing({ user }: { user: User | null }) {
         <p className="text-sm sm:text-base text-slate-600 leading-relaxed max-w-2xl mx-auto">
           Zero extra staff, zero manual price calculations, zero WhatsApp file mess, and zero counter queues — with <strong>UNLIMITED print orders</strong> every single month.
         </p>
+        <p className="text-xs sm:text-sm text-slate-700 tabular-nums">
+          <span className="font-semibold text-slate-950">500+ shop owners from Kerala</span>{' '}
+          already use EaziPrints and saved{' '}
+          <span className="font-semibold text-emerald-700">50,000+ hours</span>.{' '}
+          <span className="font-semibold text-slate-950">You&apos;re next.</span>
+        </p>
 
         {/* Quick Cost Comparison Strip */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 text-left max-w-3xl mx-auto">

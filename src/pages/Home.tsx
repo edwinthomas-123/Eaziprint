@@ -134,18 +134,24 @@ export function Home() {
       <section>
         <Link
           to="/shop-setup"
-          className="bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-5 flex items-center justify-between gap-3 transition"
+          className="bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-5 flex items-center justify-between gap-4 transition group"
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
               <Store className="w-4 h-4" />
             </div>
-            <div>
+            <div className="space-y-1 min-w-0">
               <h3 className="text-sm font-bold text-slate-900">Own a Print Shop?</h3>
               <p className="text-xs text-slate-500">Connect your printer &amp; get your counter QR code</p>
+              <p className="text-xs text-slate-600 pt-0.5 tabular-nums">
+                <span className="font-semibold text-slate-900">500+ shop owners from Kerala</span>{' '}
+                already use EaziPrints and saved{' '}
+                <span className="font-semibold text-emerald-700">50,000+ hours</span>.{' '}
+                <span className="font-semibold text-slate-900">You&apos;re next.</span>
+              </p>
             </div>
           </div>
-          <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+          <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-slate-700 shrink-0 transition" />
         </Link>
       </section>
 
