@@ -16,6 +16,7 @@ import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, S
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
 import { AdminMailCenter } from '../components/admin/AdminMailCenter';
+import { AdminWhatsAppCenter } from '../components/admin/AdminWhatsAppCenter';
 import {
   TEST_DEMO_DURATION_MS,
   getTestDemoRemainingMs,
@@ -34,7 +35,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [updatingPin, setUpdatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'whatsapp' | 'settings'>('overview');
 
   // Data states
   const [stats, setStats] = useState<GlobalPlatformStats | null>(null);
@@ -1047,6 +1048,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
           { id: 'store', label: 'B2B Store Controls' },
           { id: 'audit', label: `Payment Audit Trail (${auditLogs.length})` },
           { id: 'mail', label: 'Mail & Updates' },
+          { id: 'whatsapp', label: 'WhatsApp Campaigns' },
           { id: 'settings', label: 'System & Super Admins' },
         ].map((tab) => (
           <button
@@ -2385,6 +2387,14 @@ export function MasterAdmin({ user }: { user: User | null }) {
           mailStatus={mailStatus}
           onRefreshMailStatus={loadMailStatus}
           onAnnouncementSynced={loadDashboard}
+        />
+      )}
+
+      {/* TAB 6B: OFFICIAL META WHATSAPP CAMPAIGNS */}
+      {activeTab === 'whatsapp' && (
+        <AdminWhatsAppCenter
+          userEmail={user?.email || ''}
+          getAdminHeaders={getAdminHeaders}
         />
       )}
 

@@ -24,7 +24,8 @@
     "nodemailer": "^10.0.14",
     "razorpay": "^2.9.8",
     "react": "^19.0.1",
-    "react-dom": "^19.0.1"
+    "react-dom": "^19.0.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

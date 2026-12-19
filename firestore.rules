@@ -281,6 +281,108 @@ service cloud.firestore {
         data.updatedAt is number;
     }
 
+    function isValidWaPhone(phone) {
+      return phone is string && phone.size() >= 8 && phone.size() <= 15 && phone.matches('^[0-9]{8,15}$');
+    }
+
+    function isValidWaLeadPayload(data, phone) {
+      return data.keys().hasAll(['phone', 'optedIn', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['phone', 'name', 'shopName', 'city', 'language', 'optedIn', 'sourceFile', 'createdAt', 'updatedAt']) &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 160)) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('language' in data) || (data.language is string && data.language.size() <= 16)) &&
+        data.optedIn is bool &&
+        (!('sourceFile' in data) || (data.sourceFile is string && data.sourceFile.size() <= 160)) &&
+        data.createdAt is number &&
+        data.updatedAt is number;
+    }
+
+    function isValidWaOptOutPayload(data, phone) {
+      return data.keys().hasAll(['phone', 'reason', 'optedOutAt']) &&
+        data.keys().hasOnly(['phone', 'reason', 'sourceText', 'campaignId', 'serverProof', 'optedOutAt']) &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        data.reason is string && data.reason in ['reply_stop', 'quick_reply_button', 'admin_manual', 'meta_blocked'] &&
+        (!('sourceText' in data) || (data.sourceText is string && data.sourceText.size() <= 240)) &&
+        (!('campaignId' in data) || (data.campaignId is string && data.campaignId.size() <= 128)) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.optedOutAt is number;
+    }
+
+    function isValidWaTemplateCachePayload(data, templateKey) {
+      return data.keys().hasAll(['key', 'name', 'language', 'status', 'syncedAt']) &&
+        data.keys().hasOnly(['key', 'name', 'language', 'category', 'status', 'qualityScore', 'bodyText', 'footerText', 'headerFormat', 'variableCount', 'buttons', 'syncedAt']) &&
+        data.key is string && data.key == templateKey && data.key.size() <= 160 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.language is string && data.language.size() >= 2 && data.language.size() <= 20 &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 40)) &&
+        data.status is string && data.status.size() <= 40 &&
+        (!('qualityScore' in data) || (data.qualityScore is string && data.qualityScore.size() <= 40)) &&
+        (!('bodyText' in data) || (data.bodyText is string && data.bodyText.size() <= 2000)) &&
+        (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 200)) &&
+        (!('headerFormat' in data) || (data.headerFormat is string && data.headerFormat.size() <= 40)) &&
+        (!('variableCount' in data) || (data.variableCount is number && data.variableCount >= 0 && data.variableCount <= 30)) &&
+        (!('buttons' in data) || (data.buttons is list && data.buttons.size() <= 10)) &&
+        data.syncedAt is number;
+    }
+
+    function isValidWaCampaignPayload(data, campaignId) {
+      return data.keys().hasAll(['id', 'name', 'templateName', 'templateLanguage', 'status', 'optInConfirmed', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'templateName', 'templateLanguage', 'templateCategory',
+          'headerMediaUrl', 'variableMapping', 'fallbackValues', 'status',
+          'sendIntervalMs', 'dailyCap', 'estimatedCostInr', 'counts',
+          'optInConfirmed', 'lastError', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == campaignId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 160 &&
+        data.templateLanguage is string && data.templateLanguage.size() >= 2 && data.templateLanguage.size() <= 20 &&
+        (!('templateCategory' in data) || (data.templateCategory is string && data.templateCategory.size() <= 40)) &&
+        (!('headerMediaUrl' in data) || (data.headerMediaUrl is string && data.headerMediaUrl.size() <= 1000)) &&
+        (!('variableMapping' in data) || (data.variableMapping is list && data.variableMapping.size() <= 20)) &&
+        (!('fallbackValues' in data) || (data.fallbackValues is list && data.fallbackValues.size() <= 20)) &&
+        data.status is string && data.status in ['draft', 'queued', 'running', 'paused', 'completed', 'cancelled', 'halted_error'] &&
+        (!('sendIntervalMs' in data) || (data.sendIntervalMs is number && data.sendIntervalMs >= 500 && data.sendIntervalMs <= 60000)) &&
+        (!('dailyCap' in data) || (data.dailyCap is number && data.dailyCap >= 1 && data.dailyCap <= 100000)) &&
+        (!('estimatedCostInr' in data) || (data.estimatedCostInr is number && data.estimatedCostInr >= 0 && data.estimatedCostInr <= 10000000)) &&
+        (!('counts' in data) || data.counts is map) &&
+        data.optInConfirmed is bool &&
+        (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500)) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200)) &&
+        data.createdAt is number &&
+        data.updatedAt is number;
+    }
+
+    function isValidWaRecipientPayload(data, phone) {
+      return data.keys().hasAll(['phone', 'status', 'updatedAt']) &&
+        data.keys().hasOnly(['phone', 'name', 'shopName', 'city', 'resolvedParams', 'status', 'wamid', 'errorCode', 'errorMessage', 'attempts', 'updatedAt']) &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 160)) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('resolvedParams' in data) || (data.resolvedParams is list && data.resolvedParams.size() <= 20)) &&
+        data.status is string && data.status in ['queued', 'processing', 'sent', 'delivered', 'read', 'failed', 'skipped'] &&
+        (!('wamid' in data) || (data.wamid is string && data.wamid.size() <= 200)) &&
+        (!('errorCode' in data) || (data.errorCode is string && data.errorCode.size() <= 40)) &&
+        (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400)) &&
+        (!('attempts' in data) || (data.attempts is number && data.attempts >= 0 && data.attempts <= 20)) &&
+        data.updatedAt is number;
+    }
+
+    function isValidWaReceiptPayload(data) {
+      return data.keys().hasAll(['wamid', 'status', 'updatedAt']) &&
+        data.keys().hasOnly(['wamid', 'phone', 'status', 'errorCode', 'errorMessage', 'serverProof', 'updatedAt']) &&
+        data.wamid is string && data.wamid.size() >= 1 && data.wamid.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
+        data.status is string && data.status in ['sent', 'delivered', 'read', 'failed'] &&
+        (!('errorCode' in data) || (data.errorCode is string && data.errorCode.size() <= 40)) &&
+        (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400)) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.updatedAt is number;
+    }
+
     // =====================================================
     // SHOPS COLLECTION
     // =====================================================
@@ -667,6 +769,70 @@ service cloud.firestore {
       );
       allow update: if isValidId(requestId) && isValidSettlementRequestPayload(incoming()) && isSuperAdmin();
       allow delete: if isValidId(requestId) && isSuperAdmin();
+    }
+
+    // =====================================================
+    // WHATSAPP CAMPAIGN MANAGER (Strictly Super Admin Only)
+    // =====================================================
+    match /wa_leads/{phone} {
+      allow get: if isValidWaPhone(phone) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidWaPhone(phone) && isSuperAdmin() && isValidWaLeadPayload(incoming(), phone);
+      allow delete: if isValidWaPhone(phone) && isSuperAdmin();
+    }
+
+    match /wa_opt_outs/{phone} {
+      allow get: if isValidWaPhone(phone) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidWaPhone(phone) && isValidWaOptOutPayload(incoming(), phone) && (
+        isSuperAdmin() || (
+          !isAuthenticated() &&
+          'serverProof' in incoming() &&
+          incoming().serverProof is string &&
+          incoming().serverProof.size() == 64
+        )
+      );
+      allow update: if isValidWaPhone(phone) && isSuperAdmin() && isValidWaOptOutPayload(incoming(), phone);
+      allow delete: if isValidWaPhone(phone) && isSuperAdmin();
+    }
+
+    match /wa_templates_cache/{templateKey} {
+      allow get: if isValidId(templateKey) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(templateKey) && isSuperAdmin() && isValidWaTemplateCachePayload(incoming(), templateKey);
+      allow delete: if isValidId(templateKey) && isSuperAdmin();
+    }
+
+    match /wa_campaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(campaignId) && isSuperAdmin() && isValidWaCampaignPayload(incoming(), campaignId);
+      allow delete: if isValidId(campaignId) && isSuperAdmin();
+
+      match /recipients/{phone} {
+        allow get: if isValidId(campaignId) && isValidWaPhone(phone) && isSuperAdmin() &&
+          exists(/databases/$(database)/documents/wa_campaigns/$(campaignId));
+        allow list: if isValidId(campaignId) && isSuperAdmin() &&
+          exists(/databases/$(database)/documents/wa_campaigns/$(campaignId));
+        allow create, update: if isValidId(campaignId) && isValidWaPhone(phone) && isSuperAdmin() &&
+          exists(/databases/$(database)/documents/wa_campaigns/$(campaignId)) &&
+          isValidWaRecipientPayload(incoming(), phone);
+        allow delete: if isValidId(campaignId) && isSuperAdmin();
+      }
+    }
+
+    match /wa_message_receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(receiptId) && isValidWaReceiptPayload(incoming()) && (
+        isSuperAdmin() || (
+          !isAuthenticated() &&
+          'serverProof' in incoming() &&
+          incoming().serverProof is string &&
+          incoming().serverProof.size() == 64
+        )
+      );
+      allow delete: if isValidId(receiptId) && isSuperAdmin();
     }
 
     // =====================================================

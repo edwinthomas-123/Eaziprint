@@ -292,6 +292,111 @@
         "adminNote": { "type": "string", "maxLength": 400 }
       },
       "required": ["id", "shopId", "upiId", "upiName", "grossAmount", "expressFee", "netPayoutAmount", "orderCount", "status", "createdAt", "updatedAt"]
+    },
+    "WaLead": {
+      "title": "WaLead",
+      "description": "Super-admin-only WhatsApp marketing lead keyed by normalized E.164 phone number",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "maxLength": 16 },
+        "optedIn": { "type": "boolean" },
+        "sourceFile": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["phone", "optedIn", "createdAt", "updatedAt"]
+    },
+    "WaOptOut": {
+      "title": "WaOptOut",
+      "description": "Permanent suppression list for WhatsApp leads who opted out via STOP reply or admin action",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "reason": { "type": "string", "enum": ["reply_stop", "quick_reply_button", "admin_manual", "meta_blocked"] },
+        "sourceText": { "type": "string", "maxLength": 240 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "optedOutAt": { "type": "number" }
+      },
+      "required": ["phone", "reason", "optedOutAt"]
+    },
+    "WaTemplateCache": {
+      "title": "WaTemplateCache",
+      "description": "Cached metadata for Meta-approved WhatsApp message templates synced from WABA",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 160 },
+        "name": { "type": "string", "maxLength": 160 },
+        "language": { "type": "string", "maxLength": 20 },
+        "category": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 40 },
+        "qualityScore": { "type": "string", "maxLength": 40 },
+        "bodyText": { "type": "string", "maxLength": 2000 },
+        "footerText": { "type": "string", "maxLength": 200 },
+        "headerFormat": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "number" }
+      },
+      "required": ["key", "name", "language", "status", "syncedAt"]
+    },
+    "WaCampaign": {
+      "title": "WaCampaign",
+      "description": "Super-admin-only WhatsApp template campaign record and aggregate delivery counts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "templateName": { "type": "string", "maxLength": 160 },
+        "templateLanguage": { "type": "string", "maxLength": 20 },
+        "templateCategory": { "type": "string", "maxLength": 40 },
+        "headerMediaUrl": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["draft", "queued", "running", "paused", "completed", "cancelled", "halted_error"] },
+        "sendIntervalMs": { "type": "number" },
+        "dailyCap": { "type": "number" },
+        "estimatedCostInr": { "type": "number" },
+        "optInConfirmed": { "type": "boolean" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name", "templateName", "templateLanguage", "status", "optInConfirmed", "createdAt", "updatedAt"]
+    },
+    "WaCampaignRecipient": {
+      "title": "WaCampaignRecipient",
+      "description": "Per-recipient delivery state inside a WhatsApp campaign subcollection",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["queued", "processing", "sent", "delivered", "read", "failed", "skipped"] },
+        "wamid": { "type": "string", "maxLength": 200 },
+        "errorCode": { "type": "string", "maxLength": 40 },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "attempts": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["phone", "status", "updatedAt"]
+    },
+    "WaMessageReceipt": {
+      "title": "WaMessageReceipt",
+      "description": "Webhook-recorded Meta WhatsApp message status receipt keyed by wamid hash",
+      "type": "object",
+      "properties": {
+        "wamid": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["sent", "delivered", "read", "failed"] },
+        "errorCode": { "type": "string", "maxLength": 40 },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["wamid", "status", "updatedAt"]
     }
   },
   "firestore": {
@@ -362,6 +467,30 @@
     "settlement_requests/{requestId}": {
       "schema": "SettlementRequest",
       "description": "Shop early settlement requests (₹5 express charge, 24h credit)"
+    },
+    "wa_leads/{phone}": {
+      "schema": "WaLead",
+      "description": "Admin-only WhatsApp marketing leads imported from Excel/CSV"
+    },
+    "wa_opt_outs/{phone}": {
+      "schema": "WaOptOut",
+      "description": "Permanent WhatsApp STOP/opt-out suppression list"
+    },
+    "wa_templates_cache/{templateKey}": {
+      "schema": "WaTemplateCache",
+      "description": "Cached Meta WhatsApp approved templates"
+    },
+    "wa_campaigns/{campaignId}": {
+      "schema": "WaCampaign",
+      "description": "Admin-only WhatsApp promotional campaigns"
+    },
+    "wa_campaigns/{campaignId}/recipients/{phone}": {
+      "schema": "WaCampaignRecipient",
+      "description": "Per-recipient delivery status for a WhatsApp campaign"
+    },
+    "wa_message_receipts/{receiptId}": {
+      "schema": "WaMessageReceipt",
+      "description": "Signed Meta webhook status receipts for reconciliation"
     }
   }
 }

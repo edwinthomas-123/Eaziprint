@@ -27,6 +27,19 @@ import {
   fetchStalwartInbox,
   MailboxKey,
 } from './serverMailService.js';
+import {
+  getWhatsAppEnvConfig,
+  getWhatsAppStatus,
+  syncTemplatesFromMeta,
+  sendWhatsAppTemplateMessage,
+  verifyMetaWebhookSignature,
+  runCampaignWorker,
+  controlCampaignWorker,
+  isCampaignWorkerRunning,
+  reconcileCampaignReceipts,
+  handleMetaWebhookEvents,
+  normalizeWaPhone,
+} from './serverWhatsAppService.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 import {
   AGENT_VERSION as WIN_AGENT_VERSION,
@@ -6172,6 +6185,186 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ==========================================
+  // OFFICIAL META WHATSAPP CLOUD API (ADMIN & WEBHOOK)
+  // ==========================================
+  const getWaFirestoreHelpers = () => ({
+    projectId: config.projectId,
+    databaseId: config.firestoreDatabaseId || '(default)',
+    apiKey: config.apiKey,
+    getDoc: getFirestoreDoc,
+    updateDoc: updateFirestoreDoc,
+    encodeValue: encodeFirestoreValue,
+    decodeDoc: decodeFirestoreDoc,
+    generateProof: (payload: string) =>
+      crypto.createHmac('sha256', SERVER_PROOF_SECRET).update(payload).digest('hex'),
+  });
+
+  app.get('/api/admin/whatsapp/status', async (_req, res) => {
+    try {
+      const status = await getWhatsAppStatus();
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read WhatsApp status' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/templates/sync', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const result = await syncTemplatesFromMeta();
+      if (!result.success || !result.templates) {
+        return res.status(400).json({ success: false, error: result.error || 'Template sync failed' });
+      }
+      const fsHelpers = getWaFirestoreHelpers();
+      // Cache templates in Firestore for fast admin browsing & worker header detection
+      await Promise.all(
+        result.templates.slice(0, 80).map((tpl) =>
+          fsHelpers.updateDoc('wa_templates_cache', tpl.key, tpl, authToken).catch(() => null)
+        )
+      );
+      res.json({ success: true, templates: result.templates, count: result.templates.length });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Template sync failed' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/send-test', async (req, res) => {
+    try {
+      const { to, templateName, templateLanguage, bodyParams, headerMediaUrl, headerFormat } = req.body || {};
+      if (!to || !templateName) {
+        return res.status(400).json({ success: false, error: 'Recipient phone and templateName are required.' });
+      }
+      const normalizedTo = normalizeWaPhone(to);
+      if (!normalizedTo) {
+        return res.status(400).json({ success: false, error: 'Enter a valid mobile number (e.g. 9847012345 or 919847012345).' });
+      }
+      const result = await sendWhatsAppTemplateMessage({
+        to: normalizedTo,
+        templateName: String(templateName).trim(),
+        templateLanguage: String(templateLanguage || 'en').trim(),
+        bodyParams: Array.isArray(bodyParams) ? bodyParams.map((p: any) => String(p ?? '')) : [],
+        headerMediaUrl: typeof headerMediaUrl === 'string' ? headerMediaUrl : '',
+        headerFormat: typeof headerFormat === 'string' ? headerFormat : 'NONE',
+      });
+      if (!result.ok) {
+        return res.status(400).json({
+          success: false,
+          errorCode: result.errorCode,
+          error: result.errorMessage || 'Failed to send test message',
+        });
+      }
+      res.json({ success: true, wamid: result.wamid, to: normalizedTo });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Test send error' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/campaigns/:id/start', async (req: any, res) => {
+    try {
+      const campaignId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!campaignId) return res.status(400).json({ success: false, error: 'Invalid campaign ID' });
+      const fsHelpers = getWaFirestoreHelpers();
+      const campaign = await fsHelpers.getDoc('wa_campaigns', campaignId, req.authToken);
+      if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found' });
+      if (!campaign.optInConfirmed) {
+        return res.status(400).json({ success: false, error: 'Opt-in confirmation is required before launching.' });
+      }
+      const startRes = await runCampaignWorker({
+        fs: fsHelpers,
+        campaignId,
+        authToken: req.authToken,
+      });
+      res.json({ success: true, ...startRes });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to start campaign' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/campaigns/:id/pause', async (req: any, res) => {
+    try {
+      const campaignId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!campaignId) return res.status(400).json({ success: false, error: 'Invalid campaign ID' });
+      const signaled = controlCampaignWorker(campaignId, 'pause');
+      const fsHelpers = getWaFirestoreHelpers();
+      await fsHelpers.updateDoc('wa_campaigns', campaignId, { status: 'paused', updatedAt: Date.now() }, req.authToken);
+      res.json({ success: true, signaled, status: 'paused' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to pause campaign' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/campaigns/:id/cancel', async (req: any, res) => {
+    try {
+      const campaignId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!campaignId) return res.status(400).json({ success: false, error: 'Invalid campaign ID' });
+      const signaled = controlCampaignWorker(campaignId, 'cancel');
+      const fsHelpers = getWaFirestoreHelpers();
+      await fsHelpers.updateDoc('wa_campaigns', campaignId, { status: 'cancelled', updatedAt: Date.now() }, req.authToken);
+      res.json({ success: true, signaled, status: 'cancelled' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to cancel campaign' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/campaigns/:id/reconcile', async (req: any, res) => {
+    try {
+      const campaignId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!campaignId) return res.status(400).json({ success: false, error: 'Invalid campaign ID' });
+      const result = await reconcileCampaignReceipts({
+        fs: getWaFirestoreHelpers(),
+        campaignId,
+        authToken: req.authToken,
+      });
+      res.json({
+        success: true,
+        workerRunning: isCampaignWorkerRunning(campaignId),
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to reconcile delivery receipts' });
+    }
+  });
+
+  // Meta Webhook Verification (GET)
+  app.get('/api/webhooks/whatsapp', (req, res) => {
+    const cfg = getWhatsAppEnvConfig();
+    const mode = String(req.query['hub.mode'] || '');
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+    if (cfg.verifyToken && mode === 'subscribe' && timingSafeEqualStr(token, cfg.verifyToken)) {
+      return res.status(200).type('text/plain').send(challenge);
+    }
+    return res.status(403).send('Forbidden');
+  });
+
+  // Meta Webhook Event Receiver (POST) — raw body HMAC-SHA256 verified
+  app.post('/api/webhooks/whatsapp', async (req: any, res) => {
+    try {
+      const cfg = getWhatsAppEnvConfig();
+      if (!cfg.appSecret) {
+        return res.status(503).json({ error: 'WHATSAPP_APP_SECRET is not configured on server' });
+      }
+      const sig = String(req.headers['x-hub-signature-256'] || '');
+      const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+      if (!verifyMetaWebhookSignature(rawBody, sig, cfg.appSecret)) {
+        console.warn('[WA WEBHOOK] Rejected invalid X-Hub-Signature-256 signature');
+        return res.status(403).send('Invalid signature');
+      }
+      const outcome = await handleMetaWebhookEvents({
+        fs: getWaFirestoreHelpers(),
+        payload: req.body,
+      });
+      console.log(
+        `[WA WEBHOOK] Processed event: ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s)`
+      );
+      return res.status(200).send('EVENT_RECEIVED');
+    } catch (err: any) {
+      console.error('[WA WEBHOOK] Error:', err?.message || err);
+      return res.status(500).send('Webhook processing error');
     }
   });
 

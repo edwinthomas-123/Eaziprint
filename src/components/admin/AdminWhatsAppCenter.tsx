@@ -1,0 +1,2016 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
+import toast from 'react-hot-toast';
+import {
+  AlertCircle,
+  Ban,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileSpreadsheet,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Square,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { db } from '../../firebase';
+import {
+  WaCampaignRecord,
+  WaLeadRecord,
+  WaOptOutRecord,
+  WaRecipientRecord,
+  WaTemplateRecord,
+  downloadCsv,
+  estimateCampaignCostInr,
+  formatWaLanguage,
+  normalizeWaPhoneClient,
+  parseOptInFlag,
+  resolveTemplateBodyPreview,
+  templateHasOptOutHint,
+} from '../../utils/whatsappUtils';
+
+type WaSubTab = 'campaigns' | 'leads' | 'templates' | 'optouts' | 'setup';
+
+interface SampleTemplate {
+  label: string;
+  name: string;
+  language: string;
+  category: string;
+  body: string;
+  footer: string;
+  buttons: string[];
+}
+
+interface WaStatusResponse {
+  configured: boolean;
+  connected: boolean;
+  wabaConfigured: boolean;
+  webhookConfigured: boolean;
+  missingVars: string[];
+  graphVersion: string;
+  phoneNumberIdMasked?: string;
+  verifiedName?: string;
+  displayPhoneNumber?: string;
+  qualityRating?: string;
+  messagingLimitTier?: string;
+  error?: string;
+  sampleTemplates?: SampleTemplate[];
+}
+
+interface Props {
+  userEmail: string;
+  getAdminHeaders: () => Promise<Record<string, string>>;
+}
+
+const DEFAULT_FALLBACK_SAMPLES: SampleTemplate[] = [
+  {
+    label: 'Malayalam (ml) — Partner Onboarding Offer',
+    name: 'eaziprints_partner_offer_ml',
+    language: 'ml',
+    category: 'MARKETING',
+    body: 'നമസ്കാരം {{1}}, {{2}} ലെ പ്രിന്റിംഗ് ജോലികൾ ഇനി എളുപ്പമാക്കാം! EaziPrints ഉപയോഗിച്ച് കസ്റ്റമേഴ്സ് QR സ്കാൻ ചെയ്ത് ഫയൽ അപ്‌ലോഡ് ചെയ്യും, പേയ്‌മെന്റും ഓട്ടോ-പ്രിന്റിംഗും തനിയെ നടക്കും. കൂടുതൽ അറിയാൻ മറുപടി നൽകുക.',
+    footer: 'മെസ്സേജുകൾ വേണ്ടെങ്കിൽ STOP എന്ന് മറുപടി നൽകുക',
+    buttons: ['കൂടുതൽ അറിയാം', 'Stop Promotions'],
+  },
+  {
+    label: 'English (en) — Partner Onboarding Offer',
+    name: 'eaziprints_partner_offer_en',
+    language: 'en',
+    category: 'MARKETING',
+    body: 'Hi {{1}}, simplify counter printing at {{2}} with EaziPrints. Customers scan your QR, upload files, pay directly, and jobs auto-print with zero WhatsApp clutter.',
+    footer: 'Reply STOP to unsubscribe',
+    buttons: ['See Demo', 'Stop Promotions'],
+  },
+];
+
+const LEAD_FIELD_OPTIONS = [
+  { value: 'name', label: 'Owner Name' },
+  { value: 'shopName', label: 'Shop Name' },
+  { value: 'city', label: 'City / District' },
+  { value: 'phone', label: 'Phone Number' },
+  { value: 'static', label: 'Custom Static Text' },
+];
+
+export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
+  const [subTab, setSubTab] = useState<WaSubTab>('campaigns');
+  const [status, setStatus] = useState<WaStatusResponse | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(true);
+
+  const [leads, setLeads] = useState<WaLeadRecord[]>([]);
+  const [optOuts, setOptOuts] = useState<WaOptOutRecord[]>([]);
+  const [templates, setTemplates] = useState<WaTemplateRecord[]>([]);
+  const [campaigns, setCampaigns] = useState<WaCampaignRecord[]>([]);
+  const [loadingData, setLoadingData] = useState(true);
+
+  // Leads import state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importFileName, setImportFileName] = useState('');
+  const [rawRows, setRawRows] = useState<Array<Record<string, unknown>>>([]);
+  const [excelHeaders, setExcelHeaders] = useState<string[]>([]);
+  const [colMap, setColMap] = useState({
+    phone: '',
+    name: '',
+    shopName: '',
+    city: '',
+    language: '',
+    optedIn: '',
+  });
+  const [importing, setImporting] = useState(false);
+  const [leadSearch, setLeadSearch] = useState('');
+  const [leadFilter, setLeadFilter] = useState<'all' | 'opted_in' | 'suppressed'>('all');
+
+  // Opt-out manual add
+  const [manualOptOutPhone, setManualOptOutPhone] = useState('');
+  const [manualOptOutNote, setManualOptOutNote] = useState('');
+  const [addingOptOut, setAddingOptOut] = useState(false);
+
+  // Template sync
+  const [syncingTemplates, setSyncingTemplates] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Campaign composer
+  const [showComposer, setShowComposer] = useState(false);
+  const [campaignName, setCampaignName] = useState('');
+  const [audienceMode, setAudienceMode] = useState<'all_opted' | 'ml' | 'en' | 'city'>('all_opted');
+  const [audienceCity, setAudienceCity] = useState('');
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState('');
+  const [variableMapping, setVariableMapping] = useState<string[]>(['name', 'shopName']);
+  const [fallbackValues, setFallbackValues] = useState<string[]>(['Friend', 'your print shop']);
+  const [headerMediaUrl, setHeaderMediaUrl] = useState('');
+  const [sendIntervalSec, setSendIntervalSec] = useState(1.5);
+  const [dailyCap, setDailyCap] = useState(250);
+  const [optInConfirmed, setOptInConfirmed] = useState(false);
+  const [testPhone, setTestPhone] = useState('');
+  const [sendingTest, setSendingTest] = useState(false);
+  const [launchingCampaign, setLaunchingCampaign] = useState(false);
+
+  // Selected campaign recipients drawer/table
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [recipients, setRecipients] = useState<WaRecipientRecord[]>([]);
+  const [loadingRecipients, setLoadingRecipients] = useState(false);
+  const [recipientFilter, setRecipientFilter] = useState<
+    'all' | 'sent' | 'delivered' | 'read' | 'failed' | 'skipped' | 'queued'
+  >('all');
+  const [actingCampaignId, setActingCampaignId] = useState<string | null>(null);
+
+  const loadStatus = useCallback(async () => {
+    setLoadingStatus(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/status', { headers });
+      const data = await resp.json();
+      if (resp.ok) {
+        setStatus(data);
+      } else {
+        setStatus({
+          configured: false,
+          connected: false,
+          wabaConfigured: false,
+          webhookConfigured: false,
+          missingVars: [],
+          graphVersion: 'v21.0',
+          error: data?.error || 'Could not load WhatsApp status',
+        });
+      }
+    } catch (err: any) {
+      setStatus({
+        configured: false,
+        connected: false,
+        wabaConfigured: false,
+        webhookConfigured: false,
+        missingVars: [],
+        graphVersion: 'v21.0',
+        error: err?.message || 'Network error',
+      });
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [getAdminHeaders]);
+
+  const loadFirestoreData = useCallback(async () => {
+    setLoadingData(true);
+    try {
+      const [leadsSnap, optOutsSnap, tplSnap, campSnap] = await Promise.all([
+        getDocs(query(collection(db, 'wa_leads'), orderBy('updatedAt', 'desc'), limit(500))),
+        getDocs(query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), limit(500))),
+        getDocs(query(collection(db, 'wa_templates_cache'), limit(100))),
+        getDocs(query(collection(db, 'wa_campaigns'), orderBy('createdAt', 'desc'), limit(50))),
+      ]);
+      setLeads(leadsSnap.docs.map((d) => ({ ...(d.data() as WaLeadRecord), phone: d.id })));
+      setOptOuts(optOutsSnap.docs.map((d) => ({ ...(d.data() as WaOptOutRecord), phone: d.id })));
+      setTemplates(tplSnap.docs.map((d) => ({ ...(d.data() as WaTemplateRecord), key: d.id })));
+      setCampaigns(campSnap.docs.map((d) => ({ ...(d.data() as WaCampaignRecord), id: d.id })));
+    } catch (err: any) {
+      console.error('Failed to load WhatsApp Firestore collections:', err);
+      toast.error(err?.message || 'Could not load WhatsApp data');
+    } finally {
+      setLoadingData(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadStatus();
+    loadFirestoreData();
+  }, [loadStatus, loadFirestoreData]);
+
+  const optOutPhoneSet = useMemo(() => new Set(optOuts.map((o) => o.phone)), [optOuts]);
+
+  const approvedTemplates = useMemo(
+    () => templates.filter((t) => String(t.status || '').toUpperCase() === 'APPROVED'),
+    [templates]
+  );
+
+  const selectedTemplate = useMemo(
+    () => approvedTemplates.find((t) => t.key === selectedTemplateKey) || null,
+    [approvedTemplates, selectedTemplateKey]
+  );
+
+  useEffect(() => {
+    if (!selectedTemplate) return;
+    const count = Math.max(0, Number(selectedTemplate.variableCount || 0));
+    setVariableMapping((prev) => {
+      const defaults = ['name', 'shopName', 'city', 'phone'];
+      return Array.from({ length: count }, (_, idx) => prev[idx] || defaults[idx] || 'static');
+    });
+    setFallbackValues((prev) => {
+      const defaults = ['Friend', 'your print shop', 'Kerala', ''];
+      return Array.from({ length: count }, (_, idx) => prev[idx] ?? defaults[idx] ?? '');
+    });
+  }, [selectedTemplate]);
+
+  const availableCities = useMemo(() => {
+    const s = new Set<string>();
+    leads.forEach((l) => {
+      if (l.city && l.city.trim()) s.add(l.city.trim());
+    });
+    return Array.from(s).sort();
+  }, [leads]);
+
+  const audienceLeads = useMemo(() => {
+    return leads.filter((l) => {
+      if (!l.optedIn) return false;
+      if (optOutPhoneSet.has(l.phone)) return false;
+      if (audienceMode === 'ml') return String(l.language || '').toLowerCase().startsWith('ml');
+      if (audienceMode === 'en') {
+        const lang = String(l.language || 'en').toLowerCase();
+        return !lang || lang.startsWith('en');
+      }
+      if (audienceMode === 'city' && audienceCity) {
+        return (l.city || '').trim().toLowerCase() === audienceCity.trim().toLowerCase();
+      }
+      return true;
+    });
+  }, [leads, optOutPhoneSet, audienceMode, audienceCity]);
+
+  const filteredLeads = useMemo(() => {
+    const q = leadSearch.trim().toLowerCase();
+    return leads.filter((l) => {
+      const suppressed = optOutPhoneSet.has(l.phone);
+      if (leadFilter === 'opted_in' && (!l.optedIn || suppressed)) return false;
+      if (leadFilter === 'suppressed' && !suppressed && l.optedIn) return false;
+      if (!q) return true;
+      return (
+        l.phone.includes(q) ||
+        (l.name || '').toLowerCase().includes(q) ||
+        (l.shopName || '').toLowerCase().includes(q) ||
+        (l.city || '').toLowerCase().includes(q)
+      );
+    });
+  }, [leads, optOutPhoneSet, leadSearch, leadFilter]);
+
+  const parsePreview = useMemo(() => {
+    if (!rawRows.length || !colMap.phone) {
+      return { valid: [] as WaLeadRecord[], invalidCount: 0, duplicateCount: 0, suppressedCount: 0 };
+    }
+    const seen = new Set<string>();
+    const valid: WaLeadRecord[] = [];
+    let invalidCount = 0;
+    let duplicateCount = 0;
+    let suppressedCount = 0;
+    const now = Date.now();
+
+    for (const row of rawRows) {
+      const normPhone = normalizeWaPhoneClient(row[colMap.phone]);
+      if (!normPhone) {
+        invalidCount++;
+        continue;
+      }
+      if (seen.has(normPhone)) {
+        duplicateCount++;
+        continue;
+      }
+      seen.add(normPhone);
+      if (optOutPhoneSet.has(normPhone)) suppressedCount++;
+      valid.push({
+        phone: normPhone,
+        name: String(colMap.name ? row[colMap.name] ?? '' : '').trim().slice(0, 160),
+        shopName: String(colMap.shopName ? row[colMap.shopName] ?? '' : '').trim().slice(0, 160),
+        city: String(colMap.city ? row[colMap.city] ?? '' : '').trim().slice(0, 120),
+        language:
+          String(colMap.language ? row[colMap.language] ?? '' : '')
+            .trim()
+            .toLowerCase()
+            .slice(0, 16) || 'ml',
+        optedIn: colMap.optedIn ? parseOptInFlag(row[colMap.optedIn]) : true,
+        sourceFile: importFileName.slice(0, 160),
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    return { valid, invalidCount, duplicateCount, suppressedCount };
+  }, [rawRows, colMap, importFileName, optOutPhoneSet]);
+
+  const handleSpreadsheetFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheet = workbook.SheetNames[0];
+      if (!firstSheet) {
+        toast.error('No sheet found inside that file.');
+        return;
+      }
+      const sheet = workbook.Sheets[firstSheet];
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      if (!rows.length) {
+        toast.error('The uploaded sheet has no data rows.');
+        return;
+      }
+      const headers = Object.keys(rows[0]);
+      setImportFileName(file.name);
+      setRawRows(rows.slice(0, 2000));
+      setExcelHeaders(headers);
+
+      // Smart header matching
+      const pick = (terms: string[]) =>
+        headers.find((h) => terms.some((t) => h.toLowerCase().includes(t))) || '';
+      setColMap({
+        phone: pick(['phone', 'mobile', 'whatsapp', 'number', 'contact', 'tel']),
+        name: pick(['owner', 'name', 'person', 'contact name']),
+        shopName: pick(['shop', 'business', 'store', 'press', 'company']),
+        city: pick(['city', 'district', 'town', 'place', 'location']),
+        language: pick(['lang', 'language', 'ml']),
+        optedIn: pick(['opt', 'consent', 'agree', 'permission']),
+      });
+      toast.success(`Loaded ${rows.length} rows from ${file.name}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not read spreadsheet file.');
+    }
+  };
+
+  const handleSaveImportedLeads = async () => {
+    if (!parsePreview.valid.length) {
+      toast.error('Map the Phone column so at least one valid number is found.');
+      return;
+    }
+    setImporting(true);
+    try {
+      const BATCH_LIMIT = 400;
+      for (let i = 0; i < parsePreview.valid.length; i += BATCH_LIMIT) {
+        const batch = writeBatch(db);
+        for (const lead of parsePreview.valid.slice(i, i + BATCH_LIMIT)) {
+          batch.set(doc(db, 'wa_leads', lead.phone), lead, { merge: true });
+        }
+        await batch.commit();
+      }
+      toast.success(`Saved ${parsePreview.valid.length} leads to Firestore.`);
+      setRawRows([]);
+      setExcelHeaders([]);
+      setImportFileName('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      await loadFirestoreData();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save imported leads.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleToggleLeadOptIn = async (lead: WaLeadRecord) => {
+    try {
+      await updateDoc(doc(db, 'wa_leads', lead.phone), {
+        optedIn: !lead.optedIn,
+        updatedAt: Date.now(),
+      });
+      setLeads((prev) =>
+        prev.map((l) => (l.phone === lead.phone ? { ...l, optedIn: !lead.optedIn } : l))
+      );
+      toast.success(!lead.optedIn ? 'Lead marked opted-in.' : 'Lead paused from campaigns.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not update lead.');
+    }
+  };
+
+  const handleDeleteLead = async (phone: string) => {
+    try {
+      await deleteDoc(doc(db, 'wa_leads', phone));
+      setLeads((prev) => prev.filter((l) => l.phone !== phone));
+      toast.success('Lead removed.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not remove lead.');
+    }
+  };
+
+  const handleSyncTemplates = async () => {
+    setSyncingTemplates(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/templates/sync', {
+        method: 'POST',
+        headers,
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.success) {
+        toast.error(data?.error || 'Could not sync templates from Meta.');
+        return;
+      }
+      setTemplates(data.templates || []);
+      toast.success(`Synced ${data.count || 0} template(s) from Meta.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Template sync failed.');
+    } finally {
+      setSyncingTemplates(false);
+    }
+  };
+
+  const resolveParamsForLead = (lead: Partial<WaLeadRecord>) => {
+    const count = Math.max(0, Number(selectedTemplate?.variableCount || 0));
+    return Array.from({ length: count }, (_, idx) => {
+      const field = variableMapping[idx] || 'static';
+      const fallback = (fallbackValues[idx] || '').trim();
+      if (field === 'static') return fallback || '-';
+      const raw = String((lead as any)[field] || '').trim();
+      return raw || fallback || '-';
+    });
+  };
+
+  const previewSampleLead: Partial<WaLeadRecord> = audienceLeads[0] || {
+    name: 'Rahul',
+    shopName: 'Kochi Print Point',
+    city: 'Ernakulam',
+    phone: '919847012345',
+  };
+
+  const livePreviewParams = resolveParamsForLead(previewSampleLead);
+  const livePreviewBody = selectedTemplate
+    ? resolveTemplateBodyPreview(selectedTemplate.bodyText || '', livePreviewParams)
+    : '';
+
+  const handleSendTest = async () => {
+    if (!selectedTemplate) {
+      toast.error('Select an approved template first.');
+      return;
+    }
+    const cleanPhone = normalizeWaPhoneClient(testPhone);
+    if (!cleanPhone) {
+      toast.error('Enter your WhatsApp number (e.g. 9847012345).');
+      return;
+    }
+    setSendingTest(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/send-test', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: cleanPhone,
+          templateName: selectedTemplate.name,
+          templateLanguage: selectedTemplate.language,
+          bodyParams: livePreviewParams,
+          headerMediaUrl: headerMediaUrl.trim(),
+          headerFormat: selectedTemplate.headerFormat || 'NONE',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.success) {
+        toast.error(data?.error || 'Test message failed.');
+        return;
+      }
+      toast.success(`Test sent to +${data.to}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Test send error.');
+    } finally {
+      setSendingTest(false);
+    }
+  };
+
+  const handleLaunchCampaign = async () => {
+    if (!selectedTemplate) {
+      toast.error('Select an approved Meta template.');
+      return;
+    }
+    if (!campaignName.trim()) {
+      toast.error('Give your campaign a short name.');
+      return;
+    }
+    if (!audienceLeads.length) {
+      toast.error('No eligible opted-in leads match this audience.');
+      return;
+    }
+    if (!optInConfirmed) {
+      toast.error('Confirm that these leads have opted in to WhatsApp updates.');
+      return;
+    }
+    if (
+      selectedTemplate.headerFormat &&
+      ['IMAGE', 'DOCUMENT', 'VIDEO'].includes(selectedTemplate.headerFormat.toUpperCase()) &&
+      !/^https:\/\//i.test(headerMediaUrl.trim())
+    ) {
+      toast.error(`This template requires an HTTPS ${selectedTemplate.headerFormat.toLowerCase()} URL.`);
+      return;
+    }
+
+    setLaunchingCampaign(true);
+    try {
+      const campaignId = `wac_${Date.now()}`;
+      const now = Date.now();
+      const estimatedCost = estimateCampaignCostInr(audienceLeads.length, selectedTemplate.category);
+      const campaignDoc: WaCampaignRecord = {
+        id: campaignId,
+        name: campaignName.trim().slice(0, 160),
+        templateName: selectedTemplate.name,
+        templateLanguage: selectedTemplate.language,
+        templateCategory: selectedTemplate.category || 'MARKETING',
+        ...(headerMediaUrl.trim() ? { headerMediaUrl: headerMediaUrl.trim().slice(0, 1000) } : {}),
+        variableMapping,
+        fallbackValues,
+        status: 'queued',
+        sendIntervalMs: Math.max(800, Math.min(30000, Math.round(sendIntervalSec * 1000))),
+        dailyCap: Math.max(1, Math.min(100000, Math.round(dailyCap))),
+        estimatedCostInr: estimatedCost,
+        counts: {
+          total: audienceLeads.length,
+          queued: audienceLeads.length,
+          processing: 0,
+          sent: 0,
+          delivered: 0,
+          read: 0,
+          failed: 0,
+          skipped: 0,
+        },
+        optInConfirmed: true,
+        lastError: '',
+        createdBy: userEmail || 'admin',
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await setDoc(doc(db, 'wa_campaigns', campaignId), campaignDoc);
+
+      const BATCH_LIMIT = 400;
+      for (let i = 0; i < audienceLeads.length; i += BATCH_LIMIT) {
+        const batch = writeBatch(db);
+        for (const lead of audienceLeads.slice(i, i + BATCH_LIMIT)) {
+          const rec: WaRecipientRecord = {
+            phone: lead.phone,
+            name: lead.name || '',
+            shopName: lead.shopName || '',
+            city: lead.city || '',
+            resolvedParams: resolveParamsForLead(lead),
+            status: 'queued',
+            attempts: 0,
+            updatedAt: now,
+          };
+          batch.set(doc(db, 'wa_campaigns', campaignId, 'recipients', lead.phone), rec);
+        }
+        await batch.commit();
+      }
+
+      const headers = await getAdminHeaders();
+      const resp = await fetch(`/api/admin/whatsapp/campaigns/${campaignId}/start`, {
+        method: 'POST',
+        headers,
+      });
+      const startRes = await resp.json();
+      if (!resp.ok || !startRes.success) {
+        toast.error(startRes?.error || 'Campaign saved, but failed to start worker.');
+      } else {
+        toast.success(`Campaign launched for ${audienceLeads.length} leads.`);
+      }
+
+      setShowComposer(false);
+      setCampaignName('');
+      setOptInConfirmed(false);
+      await loadFirestoreData();
+      setSelectedCampaignId(campaignId);
+      await loadRecipients(campaignId);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to launch campaign.');
+    } finally {
+      setLaunchingCampaign(false);
+    }
+  };
+
+  const loadRecipients = useCallback(async (campaignId: string) => {
+    setLoadingRecipients(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'wa_campaigns', campaignId, 'recipients'), limit(500))
+      );
+      setRecipients(snap.docs.map((d) => ({ ...(d.data() as WaRecipientRecord), phone: d.id })));
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not load campaign recipients.');
+    } finally {
+      setLoadingRecipients(false);
+    }
+  }, []);
+
+  const handleCampaignAction = async (
+    campaignId: string,
+    action: 'start' | 'pause' | 'cancel' | 'reconcile'
+  ) => {
+    setActingCampaignId(campaignId);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch(`/api/admin/whatsapp/campaigns/${campaignId}/${action}`, {
+        method: 'POST',
+        headers,
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.success) {
+        toast.error(data?.error || `Failed to ${action} campaign.`);
+        return;
+      }
+      if (action === 'reconcile') {
+        toast.success(`Synced delivery receipts (${data.updated || 0} updated).`);
+      } else if (action === 'start') {
+        toast.success('Campaign resumed.');
+      } else if (action === 'pause') {
+        toast.success('Campaign paused.');
+      } else {
+        toast.success('Campaign cancelled.');
+      }
+      await loadFirestoreData();
+      if (selectedCampaignId === campaignId) await loadRecipients(campaignId);
+    } catch (err: any) {
+      toast.error(err?.message || 'Action failed.');
+    } finally {
+      setActingCampaignId(null);
+    }
+  };
+
+  const handleAddManualOptOut = async () => {
+    const cleanPhone = normalizeWaPhoneClient(manualOptOutPhone);
+    if (!cleanPhone) {
+      toast.error('Enter a valid phone number.');
+      return;
+    }
+    setAddingOptOut(true);
+    try {
+      const rec: WaOptOutRecord = {
+        phone: cleanPhone,
+        reason: 'admin_manual',
+        sourceText: manualOptOutNote.trim().slice(0, 220) || 'Added manually by admin',
+        optedOutAt: Date.now(),
+      };
+      await setDoc(doc(db, 'wa_opt_outs', cleanPhone), rec);
+      setManualOptOutPhone('');
+      setManualOptOutNote('');
+      toast.success(`Added +${cleanPhone} to opt-out list.`);
+      await loadFirestoreData();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to add opt-out.');
+    } finally {
+      setAddingOptOut(false);
+    }
+  };
+
+  const handleRemoveOptOut = async (phone: string) => {
+    try {
+      await deleteDoc(doc(db, 'wa_opt_outs', phone));
+      setOptOuts((prev) => prev.filter((o) => o.phone !== phone));
+      toast.success('Removed from suppression list.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not remove opt-out.');
+    }
+  };
+
+  const copyText = (text: string, key: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedKey(key);
+      toast.success('Copied');
+      setTimeout(() => setCopiedKey(null), 1500);
+    });
+  };
+
+  const selectedCampaign = useMemo(
+    () => campaigns.find((c) => c.id === selectedCampaignId) || null,
+    [campaigns, selectedCampaignId]
+  );
+
+  const filteredRecipients = useMemo(() => {
+    if (recipientFilter === 'all') return recipients;
+    return recipients.filter((r) => r.status === recipientFilter);
+  }, [recipients, recipientFilter]);
+
+  const activeLeadsCount = useMemo(
+    () => leads.filter((l) => l.optedIn && !optOutPhoneSet.has(l.phone)).length,
+    [leads, optOutPhoneSet]
+  );
+
+  const sampleTemplates = status?.sampleTemplates?.length
+    ? status.sampleTemplates
+    : DEFAULT_FALLBACK_SAMPLES;
+  const webhookUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/api/webhooks/whatsapp`;
+
+  return (
+    <div className="space-y-6">
+      {/* Workspace Header & Connection Summary */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-lg font-bold text-slate-900 tracking-tight">
+              WhatsApp Campaigns
+            </h2>
+            <p className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums">
+              <span>
+                {loadingStatus
+                  ? 'Checking Meta API…'
+                  : status?.connected
+                  ? `Connected · ${status.verifiedName || status.displayPhoneNumber || status.phoneNumberIdMasked}`
+                  : status?.configured
+                  ? `Meta error: ${status.error || 'Check credentials'}`
+                  : 'Not connected yet'}
+              </span>
+              {status?.qualityRating && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={
+                      status.qualityRating === 'GREEN'
+                        ? 'text-emerald-700 font-semibold'
+                        : status.qualityRating === 'YELLOW'
+                        ? 'text-amber-700 font-semibold'
+                        : 'text-rose-700 font-semibold'
+                    }
+                  >
+                    Quality: {status.qualityRating}
+                  </span>
+                </>
+              )}
+              {status?.messagingLimitTier && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Tier: {status.messagingLimitTier.replace('TIER_', '')}/24h</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span>Malayalam (ml) &amp; English supported</span>
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                loadStatus();
+                loadFirestoreData();
+              }}
+              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('campaigns');
+                setShowComposer(true);
+              }}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New Campaign</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Summary Metric Row (hairline separated, no nested cards) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 border-t border-slate-100 pt-4 tabular-nums">
+          <div>
+            <p className="text-xs text-slate-500">Eligible Leads</p>
+            <p className="text-xl font-bold text-slate-900 mt-0.5">{activeLeadsCount}</p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">Approved Templates</p>
+            <p className="text-xl font-bold text-slate-900 mt-0.5">{approvedTemplates.length}</p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">Opt-Outs Blocked</p>
+            <p className="text-xl font-bold text-rose-700 mt-0.5">{optOuts.length}</p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">Campaigns Run</p>
+            <p className="text-xl font-bold text-slate-900 mt-0.5">{campaigns.length}</p>
+          </div>
+        </div>
+
+        {/* Sub-tab Segmented Bar */}
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto w-fit max-w-full">
+          {[
+            { id: 'campaigns', label: 'Campaigns' },
+            { id: 'leads', label: `Leads (${leads.length})` },
+            { id: 'templates', label: `Templates (${templates.length})` },
+            { id: 'optouts', label: `Opt-Outs (${optOuts.length})` },
+            { id: 'setup', label: 'Setup Guide' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id as WaSubTab)}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition whitespace-nowrap cursor-pointer ${
+                subTab === t.id
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Warning banner when Meta secrets are missing */}
+      {!loadingStatus && status && !status.configured && subTab !== 'setup' && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Meta WhatsApp Cloud API credentials are not configured yet.</p>
+              <p className="text-amber-800 mt-0.5">
+                You can import Excel leads right now, then open the Setup Guide to add your Meta tokens.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('setup')}
+            className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0 cursor-pointer whitespace-nowrap"
+          >
+            Open Setup Guide
+          </button>
+        </div>
+      )}
+
+      {/* ==================== TAB 1: CAMPAIGNS ==================== */}
+      {subTab === 'campaigns' && (
+        <div className="space-y-6">
+          {showComposer && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-6">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Create WhatsApp Campaign</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Only Meta-approved templates (English or Malayalam) can initiate promotional messages.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowComposer(false)}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-900 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="lg:col-span-2 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Campaign Name
+                      </label>
+                      <input
+                        type="text"
+                        value={campaignName}
+                        onChange={(e) => setCampaignName(e.target.value)}
+                        placeholder="Kerala Print Shops — Dec Offer"
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 focus:border-slate-400 outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Audience
+                      </label>
+                      <select
+                        value={audienceMode}
+                        onChange={(e) => setAudienceMode(e.target.value as any)}
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 focus:border-slate-400 outline-none bg-white"
+                      >
+                        <option value="all_opted">All Opted-In Leads</option>
+                        <option value="ml">Malayalam Leads (ml)</option>
+                        <option value="en">English Leads (en)</option>
+                        <option value="city">Filter by City / District</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {audienceMode === 'city' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        City / District
+                      </label>
+                      <select
+                        value={audienceCity}
+                        onChange={(e) => setAudienceCity(e.target.value)}
+                        className="w-full sm:w-64 px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none"
+                      >
+                        <option value="">Select city…</option>
+                        {availableCities.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs font-semibold text-slate-700">
+                        Approved Meta Template
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleSyncTemplates}
+                        disabled={syncingTemplates}
+                        className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${syncingTemplates ? 'animate-spin' : ''}`} />
+                        <span>Sync Templates</span>
+                      </button>
+                    </div>
+                    {approvedTemplates.length === 0 ? (
+                      <p className="text-xs text-slate-500 border border-slate-200 rounded-lg p-3">
+                        No approved templates synced yet. Open the Setup Guide to create a Malayalam or English template in Meta Business Manager, then click Sync Templates.
+                      </p>
+                    ) : (
+                      <select
+                        value={selectedTemplateKey}
+                        onChange={(e) => setSelectedTemplateKey(e.target.value)}
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none"
+                      >
+                        <option value="">Choose an approved template…</option>
+                        {approvedTemplates.map((tpl) => (
+                          <option key={tpl.key} value={tpl.key}>
+                            {tpl.name} — {formatWaLanguage(tpl.language)} · {tpl.category}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  {selectedTemplate &&
+                    ['IMAGE', 'DOCUMENT', 'VIDEO'].includes(
+                      String(selectedTemplate.headerFormat || '').toUpperCase()
+                    ) && (
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          Header {selectedTemplate.headerFormat} HTTPS URL
+                        </label>
+                        <input
+                          type="url"
+                          value={headerMediaUrl}
+                          onChange={(e) => setHeaderMediaUrl(e.target.value)}
+                          placeholder="https://example.com/offer-banner.jpg"
+                          className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 outline-none"
+                        />
+                      </div>
+                    )}
+
+                  {selectedTemplate && Number(selectedTemplate.variableCount || 0) > 0 && (
+                    <div className="space-y-2.5 pt-1">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Template Variable Mapping
+                      </p>
+                      {Array.from({ length: Number(selectedTemplate.variableCount || 0) }).map(
+                        (_, idx) => (
+                          <div key={idx} className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                            <span className="text-xs font-mono text-slate-600">
+                              {`{{${idx + 1}}}`}
+                            </span>
+                            <select
+                              value={variableMapping[idx] || 'static'}
+                              onChange={(e) =>
+                                setVariableMapping((prev) => {
+                                  const next = [...prev];
+                                  next[idx] = e.target.value;
+                                  return next;
+                                })
+                              }
+                              className="px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none"
+                            >
+                              {LEAD_FIELD_OPTIONS.map((o) => (
+                                <option key={o.value} value={o.value}>
+                                  {o.label}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={fallbackValues[idx] || ''}
+                              onChange={(e) =>
+                                setFallbackValues((prev) => {
+                                  const next = [...prev];
+                                  next[idx] = e.target.value;
+                                  return next;
+                                })
+                              }
+                              placeholder={
+                                variableMapping[idx] === 'static'
+                                  ? 'Enter text…'
+                                  : 'Fallback if blank'
+                              }
+                              className="px-3 py-2 text-xs rounded-lg border border-slate-200 outline-none"
+                            />
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )}
+
+                  {selectedTemplate && !templateHasOptOutHint(selectedTemplate) && (
+                    <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                      Tip: This template does not mention STOP / നിർത്തുക in its body or footer. Adding an opt-out line helps protect your WhatsApp Quality Rating.
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Delay Between Messages (seconds)
+                      </label>
+                      <input
+                        type="number"
+                        min={0.8}
+                        max={30}
+                        step={0.5}
+                        value={sendIntervalSec}
+                        onChange={(e) => setSendIntervalSec(Number(e.target.value) || 1.5)}
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 tabular-nums outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Daily Safety Cap (recipients)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={dailyCap}
+                        onChange={(e) => setDailyCap(Number(e.target.value) || 250)}
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 tabular-nums outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Test send */}
+                  <div className="flex flex-col sm:flex-row sm:items-end gap-2 border-t border-slate-100 pt-4">
+                    <div className="flex-1">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Send Test to Your Phone First
+                      </label>
+                      <input
+                        type="tel"
+                        value={testPhone}
+                        onChange={(e) => setTestPhone(e.target.value)}
+                        placeholder="9847012345"
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 font-mono tabular-nums outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSendTest}
+                      disabled={sendingTest || !selectedTemplate}
+                      className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {sendingTest ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>Send Test</span>
+                    </button>
+                  </div>
+
+                  <label className="flex items-start gap-2.5 pt-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={optInConfirmed}
+                      onChange={(e) => setOptInConfirmed(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300"
+                    />
+                    <span className="text-xs text-slate-700 leading-relaxed">
+                      I confirm every recipient in this audience has opted in to receive WhatsApp updates from EaziPrints, and understand that opted-out numbers ({optOuts.length}) are automatically skipped.
+                    </span>
+                  </label>
+                </div>
+
+                {/* Right Live Preview & Cost Estimate */}
+                <div className="space-y-4 border-t lg:border-t-0 lg:border-l border-slate-100 pt-4 lg:pt-0 lg:pl-6">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-700 mb-2">Live Preview</p>
+                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2">
+                      {selectedTemplate ? (
+                        <>
+                          <p className="text-xs text-slate-500">
+                            {formatWaLanguage(selectedTemplate.language)} · {selectedTemplate.category}
+                          </p>
+                          <p className="text-sm text-slate-900 whitespace-pre-wrap leading-relaxed">
+                            {livePreviewBody}
+                          </p>
+                          {selectedTemplate.footerText && (
+                            <p className="text-xs text-slate-500 pt-1 border-t border-slate-200/70">
+                              {selectedTemplate.footerText}
+                            </p>
+                          )}
+                          {selectedTemplate.buttons && selectedTemplate.buttons.length > 0 && (
+                            <div className="pt-2 space-y-1">
+                              {selectedTemplate.buttons.map((b, i) => (
+                                <div
+                                  key={i}
+                                  className="text-center text-xs font-semibold text-emerald-700 py-1.5 border border-slate-200 bg-white rounded-md"
+                                >
+                                  {b.text}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <p className="text-xs text-slate-500">
+                          Pick an approved template to preview English or Malayalam text here.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs tabular-nums border-t border-slate-100 pt-3">
+                    <div className="flex justify-between text-slate-600">
+                      <span>Eligible recipients</span>
+                      <span className="font-semibold text-slate-900">{audienceLeads.length}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600">
+                      <span>Est. Meta cost (incl. 18% GST)</span>
+                      <span className="font-semibold text-slate-900">
+                        ₹
+                        {estimateCampaignCostInr(
+                          audienceLeads.length,
+                          selectedTemplate?.category
+                        ).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-600">
+                      <span>Est. send duration</span>
+                      <span className="font-semibold text-slate-900">
+                        ~{Math.max(1, Math.ceil((audienceLeads.length * sendIntervalSec) / 60))} min
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleLaunchCampaign}
+                    disabled={
+                      launchingCampaign ||
+                      !selectedTemplate ||
+                      !audienceLeads.length ||
+                      !optInConfirmed
+                    }
+                    className="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {launchingCampaign ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    <span>Launch Campaign ({audienceLeads.length})</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Campaigns Table */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">Campaign History</h3>
+              <span className="text-xs text-slate-500 tabular-nums">{campaigns.length} total</span>
+            </div>
+
+            {loadingData ? (
+              <div className="p-8 space-y-3">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="h-10 bg-slate-100 rounded-md animate-pulse" />
+                ))}
+              </div>
+            ) : campaigns.length === 0 ? (
+              <div className="p-10 text-center space-y-3">
+                <p className="text-sm font-semibold text-slate-800">No WhatsApp campaigns yet</p>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  Import your Excel lead list, sync an approved Malayalam or English template from Meta, and launch a paced campaign.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('leads')}
+                  className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Import First Excel File
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <tr>
+                      <th className="px-4 py-3">Campaign</th>
+                      <th className="px-4 py-3">Template</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3 text-right">Sent</th>
+                      <th className="px-4 py-3 text-right">Delivered</th>
+                      <th className="px-4 py-3 text-right">Read</th>
+                      <th className="px-4 py-3 text-right">Failed</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {campaigns.map((camp) => {
+                      const c = camp.counts || {
+                        total: 0,
+                        queued: 0,
+                        processing: 0,
+                        sent: 0,
+                        delivered: 0,
+                        read: 0,
+                        failed: 0,
+                        skipped: 0,
+                      };
+                      const busy = actingCampaignId === camp.id;
+                      const isOpen = selectedCampaignId === camp.id;
+                      return (
+                        <tr key={camp.id} className={isOpen ? 'bg-slate-50/80' : 'hover:bg-slate-50'}>
+                          <td className="px-4 py-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedCampaignId(isOpen ? null : camp.id);
+                                if (!isOpen) loadRecipients(camp.id);
+                              }}
+                              className="font-semibold text-slate-900 hover:text-emerald-700 text-left cursor-pointer"
+                            >
+                              {camp.name}
+                            </button>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {new Date(camp.createdAt).toLocaleDateString('en-IN')} · {c.total} leads
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            <div className="font-mono text-[11px]">{camp.templateName}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {formatWaLanguage(camp.templateLanguage)}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`font-semibold ${
+                                camp.status === 'completed'
+                                  ? 'text-emerald-700'
+                                  : camp.status === 'running'
+                                  ? 'text-slate-900'
+                                  : camp.status === 'paused'
+                                  ? 'text-amber-700'
+                                  : camp.status === 'halted_error' || camp.status === 'cancelled'
+                                  ? 'text-rose-700'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              {camp.status.replace('_', ' ')}
+                            </span>
+                            {camp.lastError && (
+                              <p className="text-[11px] text-rose-600 max-w-[200px] truncate" title={camp.lastError}>
+                                {camp.lastError}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right">{c.sent + c.delivered + c.read}</td>
+                          <td className="px-4 py-3 text-right text-emerald-700 font-semibold">
+                            {c.delivered + c.read}
+                          </td>
+                          <td className="px-4 py-3 text-right">{c.read}</td>
+                          <td className="px-4 py-3 text-right text-rose-700">{c.failed}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {camp.status === 'running' ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleCampaignAction(camp.id, 'pause')}
+                                  className="px-2.5 py-1 rounded border border-amber-300 text-amber-800 hover:bg-amber-50 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Pause className="w-3 h-3" />
+                                  <span>Pause</span>
+                                </button>
+                              ) : camp.status === 'paused' || camp.status === 'queued' ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleCampaignAction(camp.id, 'start')}
+                                  className="px-2.5 py-1 rounded border border-emerald-300 text-emerald-800 hover:bg-emerald-50 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Play className="w-3 h-3" />
+                                  <span>Resume</span>
+                                </button>
+                              ) : null}
+                              {(camp.status === 'running' || camp.status === 'paused') && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleCampaignAction(camp.id, 'cancel')}
+                                  className="px-2 py-1 rounded border border-rose-200 text-rose-700 hover:bg-rose-50 inline-flex items-center cursor-pointer"
+                                  title="Cancel remaining queued messages"
+                                >
+                                  <Square className="w-3 h-3" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleCampaignAction(camp.id, 'reconcile')}
+                                className="px-2.5 py-1 rounded border border-slate-200 text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                                title="Sync webhook delivery & read receipts"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
+                                <span>Sync</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Recipient Log */}
+          {selectedCampaign && (
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Delivery Log — {selectedCampaign.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    Showing {filteredRecipients.length} of {recipients.length} recipient(s)
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    {(['all', 'queued', 'sent', 'delivered', 'read', 'failed', 'skipped'] as const).map(
+                      (st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setRecipientFilter(st)}
+                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-md capitalize cursor-pointer ${
+                            recipientFilter === st
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      )
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCsv(
+                        `whatsapp-${selectedCampaign.id}.csv`,
+                        ['Phone', 'Name', 'Shop Name', 'City', 'Status', 'Error Code', 'Error Message'],
+                        filteredRecipients.map((r) => [
+                          r.phone,
+                          r.name || '',
+                          r.shopName || '',
+                          r.city || '',
+                          r.status,
+                          r.errorCode || '',
+                          r.errorMessage || '',
+                        ])
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {loadingRecipients ? (
+                <div className="p-6 space-y-2">
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="h-9 bg-slate-100 rounded animate-pulse" />
+                  ))}
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[420px]">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                      <tr>
+                        <th className="px-4 py-2.5">Phone</th>
+                        <th className="px-4 py-2.5">Name / Shop</th>
+                        <th className="px-4 py-2.5">City</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5">Note / Error</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 tabular-nums">
+                      {filteredRecipients.map((r) => (
+                        <tr key={r.phone} className="hover:bg-slate-50">
+                          <td className="px-4 py-2.5 font-mono text-slate-900">+{r.phone}</td>
+                          <td className="px-4 py-2.5">
+                            <span className="font-medium text-slate-900">{r.name || '—'}</span>
+                            {r.shopName && (
+                              <span className="text-slate-500"> · {r.shopName}</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600">{r.city || '—'}</td>
+                          <td className="px-4 py-2.5 font-semibold capitalize">
+                            <span
+                              className={
+                                r.status === 'delivered' || r.status === 'read'
+                                  ? 'text-emerald-700'
+                                  : r.status === 'failed'
+                                  ? 'text-rose-700'
+                                  : r.status === 'skipped'
+                                  ? 'text-amber-700'
+                                  : 'text-slate-700'
+                              }
+                            >
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-500 max-w-xs truncate">
+                            {r.errorMessage
+                              ? `${r.errorCode ? `[${r.errorCode}] ` : ''}${r.errorMessage}`
+                              : r.wamid
+                              ? `ID: ${r.wamid.slice(-10)}`
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 2: LEADS (EXCEL IMPORT) ==================== */}
+      {subTab === 'leads' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Import Leads from Excel or CSV</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Parsed locally in your browser. 10-digit Indian numbers automatically normalize to <span className="font-mono">91XXXXXXXXXX</span>, duplicates merge, and opted-out leads are auto-suppressed.
+                </p>
+              </div>
+              <label className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer shrink-0 whitespace-nowrap">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Choose .xlsx / .csv</span>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => handleSpreadsheetFile(e.target.files?.[0])}
+                />
+              </label>
+            </div>
+
+            {excelHeaders.length > 0 && (
+              <div className="border-t border-slate-100 pt-5 space-y-4">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                    {importFileName} · {rawRows.length} rows detected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRawRows([]);
+                      setExcelHeaders([]);
+                      setImportFileName('');
+                    }}
+                    className="text-slate-500 hover:text-slate-900 font-semibold cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {(
+                    [
+                      ['phone', 'Phone (Required)'],
+                      ['name', 'Owner Name'],
+                      ['shopName', 'Shop Name'],
+                      ['city', 'City / District'],
+                      ['language', 'Language (ml/en)'],
+                      ['optedIn', 'Opt-In Column'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <div key={key}>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        {label}
+                      </label>
+                      <select
+                        value={colMap[key]}
+                        onChange={(e) => setColMap((prev) => ({ ...prev, [key]: e.target.value }))}
+                        className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none"
+                      >
+                        <option value="">{key === 'phone' ? 'Select…' : 'Skip'}</option>
+                        {excelHeaders.map((h) => (
+                          <option key={h} value={h}>
+                            {h}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                  <p className="text-xs text-slate-600 tabular-nums">
+                    <strong className="text-slate-900">{parsePreview.valid.length} valid</strong>
+                    {' · '}
+                    <span>{parsePreview.duplicateCount} duplicates</span>
+                    {' · '}
+                    <span>{parsePreview.invalidCount} invalid</span>
+                    {' · '}
+                    <span className="text-rose-700 font-semibold">
+                      {parsePreview.suppressedCount} already opted-out
+                    </span>
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleSaveImportedLeads}
+                    disabled={importing || parsePreview.valid.length === 0}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {importing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>Save {parsePreview.valid.length} Leads</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2 flex-1 max-w-sm">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={leadSearch}
+                    onChange={(e) => setLeadSearch(e.target.value)}
+                    placeholder="Search phone, owner, shop, city…"
+                    className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      ['all', 'All'],
+                      ['opted_in', 'Eligible'],
+                      ['suppressed', 'Suppressed'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setLeadFilter(val)}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md cursor-pointer ${
+                        leadFilter === val
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                {leads.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCsv(
+                        'eaziprints-wa-leads.csv',
+                        ['Phone', 'Name', 'Shop Name', 'City', 'Language', 'Opted In', 'Suppressed'],
+                        filteredLeads.map((l) => [
+                          l.phone,
+                          l.name,
+                          l.shopName,
+                          l.city,
+                          l.language,
+                          l.optedIn ? 'Yes' : 'No',
+                          optOutPhoneSet.has(l.phone) ? 'Yes' : 'No',
+                        ])
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>CSV</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {filteredLeads.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                No leads found. Upload an Excel or CSV file above to get started.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[480px]">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                    <tr>
+                      <th className="px-4 py-2.5">Phone</th>
+                      <th className="px-4 py-2.5">Owner</th>
+                      <th className="px-4 py-2.5">Shop Name</th>
+                      <th className="px-4 py-2.5">City</th>
+                      <th className="px-4 py-2.5">Lang</th>
+                      <th className="px-4 py-2.5">Consent</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {filteredLeads.map((lead) => {
+                      const suppressed = optOutPhoneSet.has(lead.phone);
+                      return (
+                        <tr key={lead.phone} className="hover:bg-slate-50">
+                          <td className="px-4 py-2.5 font-mono text-slate-900">+{lead.phone}</td>
+                          <td className="px-4 py-2.5 text-slate-900">{lead.name || '—'}</td>
+                          <td className="px-4 py-2.5 text-slate-700">{lead.shopName || '—'}</td>
+                          <td className="px-4 py-2.5 text-slate-600">{lead.city || '—'}</td>
+                          <td className="px-4 py-2.5 text-slate-600">{lead.language || 'ml'}</td>
+                          <td className="px-4 py-2.5">
+                            {suppressed ? (
+                              <span className="font-semibold text-rose-700">STOP Opt-Out</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleLeadOptIn(lead)}
+                                className={`font-semibold cursor-pointer ${
+                                  lead.optedIn ? 'text-emerald-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {lead.optedIn ? 'Opted In' : 'Paused'}
+                              </button>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteLead(lead.phone)}
+                              className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              title="Delete lead"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: TEMPLATES ==================== */}
+      {subTab === 'templates' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Meta Message Templates</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Sync templates you created in Meta Business Manager (supports Malayalam <span className="font-mono">ml</span> and English <span className="font-mono">en</span>).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSyncTemplates}
+              disabled={syncingTemplates}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingTemplates ? 'animate-spin' : ''}`} />
+              <span>{syncingTemplates ? 'Syncing…' : 'Sync from Meta'}</span>
+            </button>
+          </div>
+
+          {templates.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+              {templates.map((tpl) => (
+                <div key={tpl.key} className="p-5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <h4 className="text-sm font-bold text-slate-900 font-mono">{tpl.name}</h4>
+                      <p className="text-xs text-slate-500">
+                        {formatWaLanguage(tpl.language)} · {tpl.category}
+                        {tpl.qualityScore ? ` · Quality: ${tpl.qualityScore}` : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-xs font-semibold ${
+                        tpl.status === 'APPROVED'
+                          ? 'text-emerald-700'
+                          : tpl.status === 'PENDING'
+                          ? 'text-amber-700'
+                          : 'text-rose-700'
+                      }`}
+                    >
+                      {tpl.status}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                    {tpl.bodyText}
+                  </p>
+                  {tpl.footerText && <p className="text-xs text-slate-500">{tpl.footerText}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Copy-ready Malayalam & English sample templates */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Ready-to-Submit Templates (Malayalam &amp; English)
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Copy one of these into Meta Business Manager → WhatsApp Manager → Message Templates, wait for approval (usually a few minutes to 24h), then click Sync from Meta above.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {sampleTemplates.map((sample) => (
+                <div key={sample.name} className="py-4 first:pt-0 last:pb-0 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-slate-900">
+                      {sample.label} · <span className="font-mono text-slate-600">{sample.name}</span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => copyText(sample.body, sample.name)}
+                      className="px-2.5 py-1 rounded border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === sample.name ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>Copy Body</span>
+                    </button>
+                  </div>
+                  <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                    {sample.body}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Footer: {sample.footer} · Quick Reply Buttons: {sample.buttons.join(' / ')}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: OPT-OUTS ==================== */}
+      {subTab === 'optouts' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Add Number to Suppression List</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Anyone replying <span className="font-semibold">STOP / UNSUBSCRIBE / നിർത്തുക / വേണ്ട</span> is added automatically via Meta webhook. You can also block numbers manually here.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="tel"
+                value={manualOptOutPhone}
+                onChange={(e) => setManualOptOutPhone(e.target.value)}
+                placeholder="9847012345"
+                className="px-3 py-2 text-xs rounded-lg border border-slate-200 font-mono tabular-nums outline-none sm:w-48"
+              />
+              <input
+                type="text"
+                value={manualOptOutNote}
+                onChange={(e) => setManualOptOutNote(e.target.value)}
+                placeholder="Reason / note (optional)"
+                className="px-3 py-2 text-xs rounded-lg border border-slate-200 outline-none flex-1"
+              />
+              <button
+                type="button"
+                onClick={handleAddManualOptOut}
+                disabled={addingOptOut}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Block Number</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">Suppressed Numbers ({optOuts.length})</h3>
+              {optOuts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadCsv(
+                      'eaziprints-wa-optouts.csv',
+                      ['Phone', 'Reason', 'Message Text', 'Date'],
+                      optOuts.map((o) => [
+                        o.phone,
+                        o.reason,
+                        o.sourceText || '',
+                        new Date(o.optedOutAt).toISOString(),
+                      ])
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+              )}
+            </div>
+
+            {optOuts.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                No opted-out numbers recorded yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <tr>
+                      <th className="px-4 py-2.5">Phone</th>
+                      <th className="px-4 py-2.5">Reason</th>
+                      <th className="px-4 py-2.5">Reply Text</th>
+                      <th className="px-4 py-2.5">Date</th>
+                      <th className="px-4 py-2.5 text-right">Remove</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {optOuts.map((o) => (
+                      <tr key={o.phone} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 font-mono text-slate-900">+{o.phone}</td>
+                        <td className="px-4 py-2.5 text-rose-700 font-semibold">{o.reason}</td>
+                        <td className="px-4 py-2.5 text-slate-600">{o.sourceText || '—'}</td>
+                        <td className="px-4 py-2.5 text-slate-500">
+                          {new Date(o.optedOutAt).toLocaleDateString('en-IN')}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveOptOut(o.phone)}
+                            className="p-1.5 text-slate-400 hover:text-slate-900 cursor-pointer"
+                            title="Remove from suppression list"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 5: SETUP GUIDE ==================== */}
+      {subTab === 'setup' && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-6">
+          <div className="flex items-start gap-3">
+            <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Connect Official Meta WhatsApp Cloud API
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                All credentials stay strictly server-side in your Secrets / environment variables — never saved inside client code or Firestore.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-100 pt-4">
+            <p className="text-xs font-bold text-slate-900">1. Required Server Secrets</p>
+            <div className="divide-y divide-slate-100 text-xs">
+              {[
+                ['WHATSAPP_ACCESS_TOKEN', 'Permanent System User token with whatsapp_business_messaging & whatsapp_business_management'],
+                ['WHATSAPP_PHONE_NUMBER_ID', 'Numeric Phone Number ID from Meta API Setup'],
+                ['WHATSAPP_BUSINESS_ACCOUNT_ID', 'WABA ID used to sync approved English & Malayalam templates'],
+                ['WHATSAPP_WEBHOOK_VERIFY_TOKEN', 'Any random secret string you paste into Meta Webhooks'],
+                ['WHATSAPP_APP_SECRET', 'Meta App Secret used to verify X-Hub-Signature-256 webhook signatures'],
+              ].map(([name, desc]) => {
+                const missing = status?.missingVars?.includes(name);
+                return (
+                  <div key={name} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <div>
+                      <span className="font-mono font-semibold text-slate-900">{name}</span>
+                      <p className="text-slate-500 text-[11px]">{desc}</p>
+                    </div>
+                    <span
+                      className={`font-semibold shrink-0 ${
+                        missing ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {missing ? 'Missing' : 'Configured'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-100 pt-4">
+            <p className="text-xs font-bold text-slate-900">2. Meta Webhook Callback URL</p>
+            <p className="text-xs text-slate-500">
+              In Meta App Dashboard → WhatsApp → Configuration → Webhook, paste this URL, enter your <span className="font-mono">WHATSAPP_WEBHOOK_VERIFY_TOKEN</span>, and subscribe to the <span className="font-mono">messages</span> field.
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 truncate">
+                {webhookUrl}
+              </code>
+              <button
+                type="button"
+                onClick={() => copyText(webhookUrl, 'webhook')}
+                className="px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                {copiedKey === 'webhook' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>Copy</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-100 pt-4 text-xs text-slate-700">
+            <p className="font-bold text-slate-900">3. Malayalam Support &amp; Safety Reminders</p>
+            <ul className="list-disc pl-5 space-y-1 text-slate-600 leading-relaxed">
+              <li>Create your promotional template in Meta Business Manager with language set to <strong>Malayalam</strong> (<span className="font-mono">ml</span>). You can send both Malayalam templates and Malayalam lead names in <span className="font-mono">{`{{1}}`}</span> / <span className="font-mono">{`{{2}}`}</span>.</li>
+              <li>Incoming replies with <strong>STOP</strong>, <strong>UNSUBSCRIBE</strong>, <strong>നിർത്തുക</strong>, <strong>നിർത്താം</strong>, <strong>വേണ്ട</strong>, or <strong>സ്റ്റോപ്പ്</strong> are auto-blocked immediately.</li>
+              <li>India Marketing template rate is approx. <strong>₹0.8631 + 18% GST</strong> per delivered message (new unverified portfolios start at <strong>250 unique recipients/24h</strong>).</li>
+            </ul>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
