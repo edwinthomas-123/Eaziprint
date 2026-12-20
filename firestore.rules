@@ -902,8 +902,7 @@ service cloud.firestore {
       match /recipients/{phone} {
         allow get: if isValidId(campaignId) && isValidWaPhone(phone) && isSuperAdmin() &&
           exists(/databases/$(database)/documents/wa_campaigns/$(campaignId));
-        allow list: if isValidId(campaignId) && isSuperAdmin() &&
-          exists(/databases/$(database)/documents/wa_campaigns/$(campaignId));
+        allow list: if isSuperAdmin();
         allow create, update: if isValidId(campaignId) && isValidWaPhone(phone) && isSuperAdmin() &&
           exists(/databases/$(database)/documents/wa_campaigns/$(campaignId)) &&
           isValidWaRecipientPayload(incoming(), phone);
@@ -941,8 +940,7 @@ service cloud.firestore {
       match /messages/{msgId} {
         allow get: if isValidWaPhone(phone) && isValidId(msgId) && isSuperAdmin() &&
           exists(/databases/$(database)/documents/wa_conversations/$(phone));
-        allow list: if isValidWaPhone(phone) && isSuperAdmin() &&
-          exists(/databases/$(database)/documents/wa_conversations/$(phone));
+        allow list: if isSuperAdmin();
         allow create, update: if isValidWaPhone(phone) && isValidId(msgId) &&
           exists(/databases/$(database)/documents/wa_conversations/$(phone)) &&
           isValidWaMessagePayload(incoming(), phone, msgId) && (

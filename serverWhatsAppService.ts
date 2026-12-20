@@ -548,15 +548,20 @@ async function listFirestoreCollection(
   const safePageSize = Math.max(1, Math.min(300, pageSize));
   const results: Array<{ id: string; data: any }> = [];
   let pageToken = '';
+  const safeCollectionPath = collectionPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
   for (let i = 0; i < 40; i++) {
     const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents/${collectionPath}?pageSize=${safePageSize}${tokenParam}&key=${fs.apiKey}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents/${safeCollectionPath}?pageSize=${safePageSize}${tokenParam}&key=${fs.apiKey}`;
     const headers: Record<string, string> = {};
     if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
     const resp = await fetch(url, { headers });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      const msg = `Firestore list error on ${collectionPath} (HTTP ${resp.status}): ${errText.slice(0, 220)}`;
+      const authNote = authToken ? '' : ' [no Bearer token sent]';
+      const msg = `Firestore list error on ${collectionPath} (HTTP ${resp.status})${authNote}: ${errText.slice(0, 220)}`;
       console.error(`[WA FIRESTORE] ${msg}`);
       if (throwOnError) {
         throw new Error(msg);
