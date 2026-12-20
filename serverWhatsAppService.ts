@@ -542,17 +542,27 @@ async function listFirestoreCollection(
   fs: WaFirestoreHelpers,
   collectionPath: string,
   authToken?: string,
-  pageSize: number = 300
+  pageSize: number = 300,
+  throwOnError: boolean = false
 ): Promise<Array<{ id: string; data: any }>> {
+  const safePageSize = Math.max(1, Math.min(300, pageSize));
   const results: Array<{ id: string; data: any }> = [];
   let pageToken = '';
   for (let i = 0; i < 40; i++) {
     const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents/${collectionPath}?pageSize=${pageSize}${tokenParam}&key=${fs.apiKey}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents/${collectionPath}?pageSize=${safePageSize}${tokenParam}&key=${fs.apiKey}`;
     const headers: Record<string, string> = {};
     if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
     const resp = await fetch(url, { headers });
-    if (!resp.ok) break;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const msg = `Firestore list error on ${collectionPath} (HTTP ${resp.status}): ${errText.slice(0, 220)}`;
+      console.error(`[WA FIRESTORE] ${msg}`);
+      if (throwOnError) {
+        throw new Error(msg);
+      }
+      break;
+    }
     const json: any = await resp.json().catch(() => ({}));
     const docs = Array.isArray(json?.documents) ? json.documents : [];
     for (const d of docs) {
@@ -564,6 +574,14 @@ async function listFirestoreCollection(
     pageToken = String(json.nextPageToken);
   }
   return results;
+}
+
+function resolveWaTemplatePreviewText(bodyText: string, bodyParams: string[]): string {
+  if (!bodyText) return '';
+  return bodyText.replace(/\{\{(\d+)\}\}/g, (_match, numStr) => {
+    const idx = Number(numStr) - 1;
+    return idx >= 0 && idx < bodyParams.length ? String(bodyParams[idx] ?? '') : '';
+  });
 }
 
 const serverOptOutCache = new Set<string>();
@@ -612,41 +630,104 @@ export async function runCampaignWorker(params: {
   fs: WaFirestoreHelpers;
   campaignId: string;
   authToken?: string;
-}) {
+}): Promise<{ started: boolean; reason?: string; error?: string; totalRecipients?: number; queuedCount?: number }> {
   const { fs, campaignId, authToken } = params;
   const existing = activeCampaignState.get(campaignId);
   if (existing?.running) return { started: false, reason: 'already_running' };
 
+  const recipientPath = `wa_campaigns/${campaignId}/recipients`;
+
+  // Pre-flight load BEFORE returning HTTP response so errors surface immediately instead of silent 0-lead completion
+  let campaign: any;
+  let cachedTpl: any;
+  let allRecipients: Array<{ id: string; data: any }>;
+  try {
+    campaign = await fs.getDoc('wa_campaigns', campaignId, authToken);
+    if (!campaign) {
+      return { started: false, reason: 'not_found', error: 'Campaign document not found in Firestore.' };
+    }
+    const templateKey = sanitizeTemplateKey(
+      String(campaign.templateName || ''),
+      String(campaign.templateLanguage || 'en')
+    );
+    cachedTpl = await fs.getDoc('wa_templates_cache', templateKey, authToken);
+    allRecipients = await listFirestoreCollection(fs, recipientPath, authToken, 300, true);
+  } catch (err: any) {
+    const errMsg = String(err?.message || 'Failed to read campaign recipients from Firestore.').slice(0, 480);
+    console.error('[WA WORKER] Pre-flight error:', errMsg);
+    await fs
+      .updateDoc(
+        'wa_campaigns',
+        campaignId,
+        { status: 'halted_error', lastError: errMsg, updatedAt: Date.now() },
+        authToken
+      )
+      .catch(() => {});
+    return { started: false, reason: 'load_error', error: errMsg };
+  }
+
+  if (allRecipients.length === 0) {
+    const prevTotal = Number(campaign?.counts?.total || 0);
+    const errMsg =
+      prevTotal > 0
+        ? `Could not load ${prevTotal} recipient record(s) from Firestore. Verify auth permissions and retry.`
+        : 'No recipients were saved in this campaign.';
+    await fs
+      .updateDoc(
+        'wa_campaigns',
+        campaignId,
+        { status: 'halted_error', lastError: errMsg, updatedAt: Date.now() },
+        authToken
+      )
+      .catch(() => {});
+    return { started: false, reason: 'no_recipients', error: errMsg, totalRecipients: 0 };
+  }
+
+  const initialCounts = computeCountsFromRecipients(allRecipients);
+  if (initialCounts.queued === 0) {
+    await fs
+      .updateDoc(
+        'wa_campaigns',
+        campaignId,
+        { status: 'completed', counts: initialCounts, lastError: '', updatedAt: Date.now() },
+        authToken
+      )
+      .catch(() => {});
+    return {
+      started: false,
+      reason: 'nothing_queued',
+      totalRecipients: initialCounts.total,
+      queuedCount: 0,
+    };
+  }
+
   const state = { paused: false, cancelled: false, running: true };
   activeCampaignState.set(campaignId, state);
 
-  // Fire and forget loop so the HTTP response returns immediately
+  // Fire and forget loop so the HTTP response returns immediately after pre-flight succeeds
   (async () => {
     try {
-      const campaign = await fs.getDoc('wa_campaigns', campaignId, authToken);
-      if (!campaign) return;
-
+      const campaignName = String(campaign.name || 'Campaign').slice(0, 140);
       const templateName = String(campaign.templateName || '');
       const templateLanguage = String(campaign.templateLanguage || 'en');
       const headerMediaUrl = String(campaign.headerMediaUrl || '');
       const sendIntervalMs = Math.max(800, Math.min(30000, Number(campaign.sendIntervalMs) || 1500));
       const dailyCap = Math.max(1, Math.min(100000, Number(campaign.dailyCap) || 250));
-
-      const templateKey = sanitizeTemplateKey(templateName, templateLanguage);
-      const cachedTpl = await fs.getDoc('wa_templates_cache', templateKey, authToken);
       const headerFormat = String(cachedTpl?.headerFormat || 'NONE');
+      const tplBodyText = String(cachedTpl?.bodyText || '');
 
-      // Load fresh global opt-out suppression list before sending
-      const optOuts = await listFirestoreCollection(fs, 'wa_opt_outs', authToken);
-      for (const o of optOuts) {
-        const p = normalizeWaPhone(o.id);
-        if (p) serverOptOutCache.add(p);
+      // Load fresh global opt-out suppression list before sending (non-fatal if empty)
+      try {
+        const optOuts = await listFirestoreCollection(fs, 'wa_opt_outs', authToken, 300, false);
+        for (const o of optOuts) {
+          const p = normalizeWaPhone(o.id);
+          if (p) serverOptOutCache.add(p);
+        }
+      } catch {
+        // Keep existing cache
       }
 
-      const recipientPath = `wa_campaigns/${campaignId}/recipients`;
-      const allRecipients = await listFirestoreCollection(fs, recipientPath, authToken, 500);
-      const counts = computeCountsFromRecipients(allRecipients);
-
+      const counts = initialCounts;
       let sentThisRun = counts.sent + counts.delivered + counts.read;
       await fs.updateDoc(
         'wa_campaigns',
@@ -737,6 +818,7 @@ export async function runCampaignWorker(params: {
         }
 
         counts.queued = Math.max(0, counts.queued - 1);
+        const now = Date.now();
         if (sendResult.ok) {
           counts.sent++;
           sentThisRun++;
@@ -749,10 +831,61 @@ export async function runCampaignWorker(params: {
               errorCode: '',
               errorMessage: '',
               attempts: attempt,
-              updatedAt: Date.now(),
+              updatedAt: now,
             },
             authToken
           );
+
+          // Mirror sent campaign template into WhatsApp Inbox so admin sees outgoing history & replies in context
+          try {
+            const msgId = sanitizeWaMessageId(
+              sendResult.wamid || `camp_${now}_${Math.random().toString(36).slice(2, 7)}`
+            );
+            const resolvedPreview = resolveWaTemplatePreviewText(tplBodyText, bodyParams);
+            const bodyStr = (resolvedPreview || `Template: ${templateName}`).slice(0, 4096);
+            const convOk = await upsertConversationWithIncrement({
+              fs,
+              phone,
+              authToken,
+              fields: {
+                phone,
+                ...(rData.name ? { contactName: String(rData.name).slice(0, 160) } : {}),
+                ...(rData.shopName ? { shopName: String(rData.shopName).slice(0, 160) } : {}),
+                ...(rData.city ? { city: String(rData.city).slice(0, 120) } : {}),
+                status: 'open',
+                archived: false,
+                unreadCount: 0,
+                lastMessageText: bodyStr.slice(0, 480),
+                lastMessageType: 'template',
+                lastMessageDirection: 'out',
+                lastMessageStatus: 'sent',
+                lastMessageAt: now,
+                updatedAt: now,
+              },
+            });
+            if (convOk) {
+              await fs.updateDoc(
+                `wa_conversations/${phone}/messages`,
+                msgId,
+                {
+                  id: msgId,
+                  phone,
+                  ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
+                  direction: 'out',
+                  type: 'template',
+                  body: bodyStr,
+                  templateName: templateName.slice(0, 160),
+                  templateLanguage: templateLanguage.slice(0, 20),
+                  status: 'sent',
+                  sentBy: `Campaign: ${campaignName}`.slice(0, 200),
+                  timestamp: now,
+                },
+                authToken
+              );
+            }
+          } catch (inboxErr: any) {
+            console.warn('[WA WORKER] Inbox mirror warning:', inboxErr?.message || inboxErr);
+          }
         } else {
           counts.failed++;
           await fs.updateDoc(
@@ -763,7 +896,7 @@ export async function runCampaignWorker(params: {
               errorCode: sendResult.errorCode || '',
               errorMessage: sendResult.errorMessage || 'Failed to send via Meta API',
               attempts: attempt,
-              updatedAt: Date.now(),
+              updatedAt: now,
             },
             authToken
           );
@@ -775,7 +908,7 @@ export async function runCampaignWorker(params: {
                 status: 'halted_error',
                 lastError: `Campaign stopped safely (${sendResult.errorCode}): ${sendResult.errorMessage}`,
                 counts,
-                updatedAt: Date.now(),
+                updatedAt: now,
               },
               authToken
             );
@@ -820,7 +953,11 @@ export async function runCampaignWorker(params: {
     }
   })();
 
-  return { started: true };
+  return {
+    started: true,
+    totalRecipients: initialCounts.total,
+    queuedCount: initialCounts.queued,
+  };
 }
 
 const STATUS_RANK: Record<string, number> = {
@@ -837,13 +974,18 @@ export async function reconcileCampaignReceipts(params: {
   fs: WaFirestoreHelpers;
   campaignId: string;
   authToken?: string;
-}): Promise<{ updated: number; counts: WaCampaignCounts }> {
+}): Promise<{ updated: number; counts: WaCampaignCounts; totalRecipients: number; restoredQueued: boolean }> {
   const { fs, campaignId, authToken } = params;
   const recipientPath = `wa_campaigns/${campaignId}/recipients`;
-  const [recipients, receipts] = await Promise.all([
-    listFirestoreCollection(fs, recipientPath, authToken, 500),
-    listFirestoreCollection(fs, 'wa_message_receipts', authToken, 500),
+  const [campaign, recipients, receipts] = await Promise.all([
+    fs.getDoc('wa_campaigns', campaignId, authToken),
+    listFirestoreCollection(fs, recipientPath, authToken, 300, true),
+    listFirestoreCollection(fs, 'wa_message_receipts', authToken, 300, false),
   ]);
+
+  if (recipients.length === 0 && Number(campaign?.counts?.total || 0) > 0) {
+    throw new Error('Could not read recipients from Firestore. Existing campaign counts were preserved.');
+  }
 
   const receiptByWamid = new Map<string, any>();
   for (const r of receipts) {
@@ -881,8 +1023,24 @@ export async function reconcileCampaignReceipts(params: {
   }
 
   const counts = computeCountsFromRecipients(recipients);
-  await fs.updateDoc('wa_campaigns', campaignId, { counts, updatedAt: Date.now() }, authToken);
-  return { updated, counts };
+  const workerRunning = isCampaignWorkerRunning(campaignId);
+  const restoredQueued =
+    !workerRunning &&
+    counts.queued > 0 &&
+    (campaign?.status === 'completed' || campaign?.status === 'halted_error');
+
+  await fs.updateDoc(
+    'wa_campaigns',
+    campaignId,
+    {
+      counts,
+      ...(restoredQueued ? { status: 'queued', lastError: '' } : {}),
+      updatedAt: Date.now(),
+    },
+    authToken
+  );
+
+  return { updated, counts, totalRecipients: recipients.length, restoredQueued };
 }
 
 export interface WaAutoReplyConfig {

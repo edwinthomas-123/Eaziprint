@@ -806,8 +806,12 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
       const startRes = await resp.json();
       if (!resp.ok || !startRes.success) {
         toast.error(startRes?.error || 'Campaign saved, but failed to start worker.');
+      } else if (startRes.started === false && startRes.reason === 'nothing_queued') {
+        toast.success('Campaign saved (no queued recipients left to send).');
       } else {
-        toast.success(`Campaign launched for ${audienceLeads.length} leads.`);
+        toast.success(
+          `Campaign launched for ${startRes.queuedCount ?? audienceLeads.length} leads. Sent messages also appear in WhatsApp Inbox.`
+        );
       }
 
       setShowComposer(false);
@@ -864,9 +868,22 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
         return;
       }
       if (action === 'reconcile') {
-        toast.success(`Synced delivery receipts (${data.updated || 0} updated).`);
+        const cc = data.counts;
+        if (cc) {
+          const sentTotal = (cc.sent || 0) + (cc.delivered || 0) + (cc.read || 0);
+          const restoredNote = data.restoredQueued ? ' Queued leads restored — click Resume.' : '';
+          toast.success(
+            `Synced: ${cc.total || 0} total · ${sentTotal} sent · ${cc.delivered + cc.read || 0} delivered · ${cc.failed || 0} failed · ${cc.queued || 0} queued.${restoredNote}`
+          );
+        } else {
+          toast.success(`Synced delivery receipts (${data.updated || 0} updated).`);
+        }
       } else if (action === 'start') {
-        toast.success('Campaign resumed.');
+        if (data.started === false && data.reason === 'nothing_queued') {
+          toast.success('All recipients in this campaign are already processed.');
+        } else {
+          toast.success(`Campaign started (${data.queuedCount ?? 'queued'} recipients).`);
+        }
       } else if (action === 'pause') {
         toast.success('Campaign paused.');
       } else {
@@ -1649,7 +1666,14 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                             </button>
                             <div className="text-[11px] text-slate-500 mt-0.5">
                               {new Date(camp.createdAt).toLocaleDateString('en-IN')} · {c.total} leads
+                              {c.queued > 0 ? ` · ${c.queued} queued` : ''}
+                              {c.skipped > 0 ? ` · ${c.skipped} skipped` : ''}
                             </div>
+                            {camp.status === 'completed' && c.total === 0 && (
+                              <p className="text-[11px] text-amber-700 mt-0.5">
+                                0 recipients loaded — click Sync to check Firestore.
+                              </p>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-slate-700">
                             <div className="font-mono text-[11px]">{camp.templateName}</div>
@@ -1697,7 +1721,9 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                                   <Pause className="w-3 h-3" />
                                   <span>Pause</span>
                                 </button>
-                              ) : camp.status === 'paused' || camp.status === 'queued' ? (
+                              ) : camp.status === 'paused' ||
+                                camp.status === 'queued' ||
+                                camp.status === 'halted_error' ? (
                                 <button
                                   type="button"
                                   disabled={busy}
@@ -1719,6 +1745,21 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                                   <Square className="w-3 h-3" />
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCampaignId(isOpen ? null : camp.id);
+                                  if (!isOpen) loadRecipients(camp.id);
+                                }}
+                                className={`px-2.5 py-1 rounded border font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                  isOpen
+                                    ? 'border-slate-900 bg-slate-900 text-white'
+                                    : 'border-slate-200 text-slate-700 hover:bg-slate-100'
+                                }`}
+                                title="View recipient delivery status, message IDs, and errors"
+                              >
+                                <span>{isOpen ? 'Hide Logs' : 'Logs'}</span>
+                              </button>
                               <button
                                 type="button"
                                 disabled={busy}

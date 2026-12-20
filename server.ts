@@ -6526,6 +6526,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         campaignId,
         authToken: req.authToken,
       });
+      if (!startRes.started && startRes.error) {
+        return res.status(400).json({ success: false, ...startRes });
+      }
       res.json({ success: true, ...startRes });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to start campaign' });
