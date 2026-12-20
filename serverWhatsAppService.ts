@@ -538,6 +538,52 @@ export async function sendWhatsAppTemplateMessage(params: {
   }
 }
 
+async function runQueryFirestoreCollection(
+  fs: WaFirestoreHelpers,
+  collectionPath: string,
+  authToken?: string,
+  limitCount: number = 1000
+): Promise<Array<{ id: string; data: any }>> {
+  const parts = collectionPath.split('/').filter(Boolean);
+  if (parts.length === 0) return [];
+  const collectionId = parts[parts.length - 1];
+  const parentParts = parts.slice(0, -1).map((s) => encodeURIComponent(s));
+  const parentSuffix = parentParts.length > 0 ? `/${parentParts.join('/')}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents${parentSuffix}:runQuery?key=${fs.apiKey}`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        limit: Math.max(1, Math.min(10000, limitCount)),
+      },
+    }),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    const authNote = authToken ? '' : ' [no Bearer token sent]';
+    throw new Error(
+      `Firestore runQuery error on ${collectionPath} (HTTP ${resp.status})${authNote}: ${errText.slice(0, 220)}`
+    );
+  }
+  const rows: any = await resp.json().catch(() => []);
+  const results: Array<{ id: string; data: any }> = [];
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      const docObj = row?.document;
+      if (!docObj?.name) continue;
+      const id = String(docObj.name).split('/').pop() || '';
+      const decoded = fs.decodeDoc(docObj);
+      if (id && decoded) results.push({ id, data: decoded });
+    }
+  }
+  return results;
+}
+
 async function listFirestoreCollection(
   fs: WaFirestoreHelpers,
   collectionPath: string,
@@ -560,6 +606,14 @@ async function listFirestoreCollection(
     const resp = await fetch(url, { headers });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
+      // On first page HTTP 400/403, try structured runQuery fallback before failing
+      if (i === 0 && (resp.status === 400 || resp.status === 403)) {
+        try {
+          return await runQueryFirestoreCollection(fs, collectionPath, authToken, 10000);
+        } catch (rqErr: any) {
+          console.error('[WA FIRESTORE] runQuery fallback error:', rqErr?.message || rqErr);
+        }
+      }
       const authNote = authToken ? '' : ' [no Bearer token sent]';
       const msg = `Firestore list error on ${collectionPath} (HTTP ${resp.status})${authNote}: ${errText.slice(0, 220)}`;
       console.error(`[WA FIRESTORE] ${msg}`);
@@ -1046,6 +1100,162 @@ export async function reconcileCampaignReceipts(params: {
   );
 
   return { updated, counts, totalRecipients: recipients.length, restoredQueued };
+}
+
+export async function sendSingleCampaignRecipient(params: {
+  fs: WaFirestoreHelpers;
+  campaignId: string;
+  campaignName?: string;
+  phone: string;
+  name?: string;
+  shopName?: string;
+  city?: string;
+  templateName: string;
+  templateLanguage: string;
+  headerFormat?: string;
+  headerMediaUrl?: string;
+  bodyText?: string;
+  bodyParams?: string[];
+  authToken?: string;
+}): Promise<{
+  status: 'sent' | 'failed' | 'skipped';
+  wamid?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  fatal?: boolean;
+  previewBody?: string;
+}> {
+  const { fs, campaignId, authToken } = params;
+  const phone = normalizeWaPhone(params.phone);
+  if (!phone) {
+    return { status: 'skipped', errorCode: 'INVALID_PHONE', errorMessage: 'Invalid phone number' };
+  }
+
+  // Enforce global STOP opt-out suppression via memory cache + single-doc lookup
+  if (serverOptOutCache.has(phone)) {
+    return {
+      status: 'skipped',
+      errorCode: 'OPTED_OUT',
+      errorMessage: 'Suppressed via STOP / opt-out list',
+    };
+  }
+  try {
+    const optOutDoc = await fs.getDoc('wa_opt_outs', phone, authToken);
+    if (optOutDoc) {
+      serverOptOutCache.add(phone);
+      return {
+        status: 'skipped',
+        errorCode: 'OPTED_OUT',
+        errorMessage: 'Suppressed via STOP / opt-out list',
+      };
+    }
+  } catch {
+    // Non-fatal if doc doesn't exist
+  }
+
+  const templateName = String(params.templateName || '').trim();
+  const templateLanguage = String(params.templateLanguage || 'en').trim();
+  const bodyParams = Array.isArray(params.bodyParams)
+    ? params.bodyParams.map((p) => String(p ?? ''))
+    : [];
+
+  let headerFormat = String(params.headerFormat || 'NONE').toUpperCase();
+  let tplBodyText = String(params.bodyText || '');
+  if (!tplBodyText || headerFormat === 'NONE') {
+    const templateKey = sanitizeTemplateKey(templateName, templateLanguage);
+    const cachedTpl = await fs.getDoc('wa_templates_cache', templateKey, authToken).catch(() => null);
+    if (cachedTpl) {
+      if (!tplBodyText) tplBodyText = String(cachedTpl.bodyText || '');
+      if (headerFormat === 'NONE' && cachedTpl.headerFormat) {
+        headerFormat = String(cachedTpl.headerFormat).toUpperCase();
+      }
+    }
+  }
+
+  let sendResult: Awaited<ReturnType<typeof sendWhatsAppTemplateMessage>> = {
+    ok: false,
+    errorMessage: 'Not attempted',
+  };
+  for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
+    sendResult = await sendWhatsAppTemplateMessage({
+      to: phone,
+      templateName,
+      templateLanguage,
+      bodyParams,
+      headerMediaUrl: String(params.headerMediaUrl || '').trim(),
+      headerFormat,
+    });
+    if (sendResult.ok || !sendResult.retryable || tryIdx === 1) break;
+    await sleep(1500);
+  }
+
+  const now = Date.now();
+  if (!sendResult.ok) {
+    return {
+      status: 'failed',
+      errorCode: sendResult.errorCode || '',
+      errorMessage: sendResult.errorMessage || 'Failed to send via Meta API',
+      fatal: Boolean(sendResult.fatal),
+    };
+  }
+
+  const resolvedPreview = resolveWaTemplatePreviewText(tplBodyText, bodyParams);
+  const bodyStr = (resolvedPreview || `Template: ${templateName}`).slice(0, 4096);
+
+  // Mirror sent campaign template into WhatsApp Inbox so outgoing history & replies stay together
+  try {
+    const msgId = sanitizeWaMessageId(
+      sendResult.wamid || `camp_${now}_${Math.random().toString(36).slice(2, 7)}`
+    );
+    const convOk = await upsertConversationWithIncrement({
+      fs,
+      phone,
+      authToken,
+      fields: {
+        phone,
+        ...(params.name ? { contactName: String(params.name).slice(0, 160) } : {}),
+        ...(params.shopName ? { shopName: String(params.shopName).slice(0, 160) } : {}),
+        ...(params.city ? { city: String(params.city).slice(0, 120) } : {}),
+        status: 'open',
+        archived: false,
+        unreadCount: 0,
+        lastMessageText: bodyStr.slice(0, 480),
+        lastMessageType: 'template',
+        lastMessageDirection: 'out',
+        lastMessageStatus: 'sent',
+        lastMessageAt: now,
+        updatedAt: now,
+      },
+    });
+    if (convOk) {
+      await fs.updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: 'template',
+          body: bodyStr,
+          templateName: templateName.slice(0, 160),
+          templateLanguage: templateLanguage.slice(0, 20),
+          status: 'sent',
+          sentBy: `Campaign: ${String(params.campaignName || campaignId).slice(0, 140)}`.slice(0, 200),
+          timestamp: now,
+        },
+        authToken
+      );
+    }
+  } catch (inboxErr: any) {
+    console.warn('[WA SEND ONE] Inbox mirror warning:', inboxErr?.message || inboxErr);
+  }
+
+  return {
+    status: 'sent',
+    wamid: sendResult.wamid || '',
+    previewBody: bodyStr,
+  };
 }
 
 export interface WaAutoReplyConfig {

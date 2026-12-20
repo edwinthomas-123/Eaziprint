@@ -53,6 +53,7 @@ import {
   controlCampaignWorker,
   isCampaignWorkerRunning,
   reconcileCampaignReceipts,
+  sendSingleCampaignRecipient,
   handleMetaWebhookEvents,
   normalizeWaPhone,
 } from './serverWhatsAppService.js';
@@ -6577,6 +6578,51 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to reconcile delivery receipts' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/campaigns/:id/send-recipient', async (req: any, res) => {
+    try {
+      const campaignId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!campaignId) return res.status(400).json({ success: false, error: 'Invalid campaign ID' });
+      const {
+        campaignName,
+        phone,
+        name,
+        shopName,
+        city,
+        templateName,
+        templateLanguage,
+        headerFormat,
+        headerMediaUrl,
+        bodyText,
+        bodyParams,
+      } = req.body || {};
+
+      if (!phone || !templateName) {
+        return res.status(400).json({ success: false, error: 'Recipient phone and templateName are required.' });
+      }
+
+      const result = await sendSingleCampaignRecipient({
+        fs: getWaFirestoreHelpers(),
+        campaignId,
+        campaignName: typeof campaignName === 'string' ? campaignName : undefined,
+        phone: String(phone),
+        name: typeof name === 'string' ? name : undefined,
+        shopName: typeof shopName === 'string' ? shopName : undefined,
+        city: typeof city === 'string' ? city : undefined,
+        templateName: String(templateName),
+        templateLanguage: String(templateLanguage || 'en'),
+        headerFormat: typeof headerFormat === 'string' ? headerFormat : undefined,
+        headerMediaUrl: typeof headerMediaUrl === 'string' ? headerMediaUrl : undefined,
+        bodyText: typeof bodyText === 'string' ? bodyText : undefined,
+        bodyParams: Array.isArray(bodyParams) ? bodyParams.map((p: any) => String(p ?? '')) : [],
+        authToken: req.authToken,
+      });
+
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send recipient' });
     }
   });
 

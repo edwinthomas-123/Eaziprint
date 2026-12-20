@@ -27,6 +27,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   orderBy,
@@ -185,6 +186,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     'all' | 'sent' | 'delivered' | 'read' | 'failed' | 'skipped' | 'queued'
   >('all');
   const [actingCampaignId, setActingCampaignId] = useState<string | null>(null);
+  const clientRunnerStopRef = useRef<Record<string, 'pause' | 'cancel' | undefined>>({});
 
   const loadStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -804,6 +806,20 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
         headers,
       });
       const startRes = await resp.json();
+      const errText = String(startRes?.error || '');
+      const isRestListDenied =
+        /403|permission_denied|firestore list error|runquery error/i.test(errText);
+
+      if ((!resp.ok || !startRes.success) && isRestListDenied) {
+        setShowComposer(false);
+        setCampaignName('');
+        setOptInConfirmed(false);
+        await loadFirestoreData();
+        setSelectedCampaignId(campaignId);
+        await runClientPacedCampaign(campaignId, campaignDoc);
+        return;
+      }
+
       if (!resp.ok || !startRes.success) {
         toast.error(startRes?.error || 'Campaign saved, but failed to start worker.');
       } else if (startRes.started === false && startRes.reason === 'nothing_queued') {
@@ -827,29 +843,314 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     }
   };
 
-  const loadRecipients = useCallback(async (campaignId: string) => {
-    setLoadingRecipients(true);
-    try {
-      const all: WaRecipientRecord[] = [];
-      let lastDoc: QueryDocumentSnapshot | null = null;
-      while (all.length < MAX_FETCHED_LEADS) {
-        const q = lastDoc
-          ? query(collection(db, 'wa_campaigns', campaignId, 'recipients'), startAfter(lastDoc), limit(500))
-          : query(collection(db, 'wa_campaigns', campaignId, 'recipients'), limit(500));
-        const snap = await getDocs(q);
-        for (const d of snap.docs) {
-          all.push({ ...(d.data() as WaRecipientRecord), phone: d.id });
-        }
-        if (snap.docs.length < 500) break;
-        lastDoc = snap.docs[snap.docs.length - 1];
+  const fetchRecipientsDirect = useCallback(async (campaignId: string): Promise<WaRecipientRecord[]> => {
+    const all: WaRecipientRecord[] = [];
+    let lastDoc: QueryDocumentSnapshot | null = null;
+    while (all.length < MAX_FETCHED_LEADS) {
+      const q = lastDoc
+        ? query(collection(db, 'wa_campaigns', campaignId, 'recipients'), startAfter(lastDoc), limit(500))
+        : query(collection(db, 'wa_campaigns', campaignId, 'recipients'), limit(500));
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        all.push({ ...(d.data() as WaRecipientRecord), phone: d.id });
       }
-      setRecipients(all);
-    } catch (err: any) {
-      toast.error(err?.message || 'Could not load campaign recipients.');
-    } finally {
-      setLoadingRecipients(false);
+      if (snap.docs.length < 500) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
     }
+    return all;
   }, []);
+
+  const computeLocalCounts = (rows: WaRecipientRecord[]) => {
+    const counts = {
+      total: rows.length,
+      queued: 0,
+      processing: 0,
+      sent: 0,
+      delivered: 0,
+      read: 0,
+      failed: 0,
+      skipped: 0,
+    };
+    for (const r of rows) {
+      const st = String(r.status || 'queued') as keyof typeof counts;
+      if (st in counts && st !== 'total') counts[st]++;
+    }
+    return counts;
+  };
+
+  const loadRecipients = useCallback(
+    async (campaignId: string) => {
+      setLoadingRecipients(true);
+      try {
+        const all = await fetchRecipientsDirect(campaignId);
+        setRecipients(all);
+      } catch (err: any) {
+        toast.error(err?.message || 'Could not load campaign recipients.');
+      } finally {
+        setLoadingRecipients(false);
+      }
+    },
+    [fetchRecipientsDirect]
+  );
+
+  const reconcileClientSide = async (campaignId: string) => {
+    const campSnap = await getDoc(doc(db, 'wa_campaigns', campaignId));
+    const campData = campSnap.exists() ? (campSnap.data() as WaCampaignRecord) : null;
+    const allRecs = await fetchRecipientsDirect(campaignId);
+    const receiptsSnap = await getDocs(query(collection(db, 'wa_message_receipts'), limit(500)));
+    const receiptByWamid = new Map<string, any>();
+    receiptsSnap.forEach((d) => {
+      const rData = d.data() as any;
+      if (rData?.wamid) receiptByWamid.set(String(rData.wamid), rData);
+    });
+    const rank: Record<string, number> = {
+      queued: 0,
+      processing: 1,
+      sent: 2,
+      delivered: 3,
+      read: 4,
+      failed: 5,
+      skipped: 6,
+    };
+    let updated = 0;
+    for (const rec of allRecs) {
+      if (!rec.wamid) continue;
+      const rcpt = receiptByWamid.get(String(rec.wamid));
+      if (!rcpt?.status) continue;
+      const nextStatus = String(rcpt.status);
+      if (nextStatus === rec.status) continue;
+      const canAdvance =
+        nextStatus === 'failed' || (rank[nextStatus] ?? 0) > (rank[rec.status] ?? 0);
+      if (!canAdvance) continue;
+      rec.status = nextStatus as WaRecipientRecord['status'];
+      updated++;
+      await updateDoc(doc(db, 'wa_campaigns', campaignId, 'recipients', rec.phone), {
+        status: nextStatus,
+        errorCode: String(rcpt.errorCode || ''),
+        errorMessage: String(rcpt.errorMessage || ''),
+        updatedAt: Date.now(),
+      });
+    }
+    const counts = computeLocalCounts(allRecs);
+    const restoredQueued =
+      counts.queued > 0 &&
+      (campData?.status === 'completed' || campData?.status === 'halted_error');
+    await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+      counts,
+      ...(restoredQueued ? { status: 'queued', lastError: '' } : {}),
+      updatedAt: Date.now(),
+    });
+    const sentTotal = counts.sent + counts.delivered + counts.read;
+    const restoredNote = restoredQueued ? ' Queued leads restored — click Resume.' : '';
+    toast.success(
+      `Synced: ${counts.total} total · ${sentTotal} sent · ${counts.delivered + counts.read} delivered · ${counts.failed} failed · ${counts.queued} queued.${restoredNote}`
+    );
+    await loadFirestoreData();
+    if (selectedCampaignId === campaignId) setRecipients(allRecs);
+    return updated;
+  };
+
+  const runClientPacedCampaign = async (campaignId: string, prefetchedCampaign?: WaCampaignRecord) => {
+    delete clientRunnerStopRef.current[campaignId];
+    let camp = prefetchedCampaign || campaigns.find((c) => c.id === campaignId) || null;
+    if (!camp) {
+      const snap = await getDoc(doc(db, 'wa_campaigns', campaignId));
+      if (snap.exists()) camp = { ...(snap.data() as WaCampaignRecord), id: snap.id };
+    }
+    if (!camp) {
+      toast.error('Campaign not found.');
+      return;
+    }
+    const allRecs = await fetchRecipientsDirect(campaignId);
+    if (!allRecs.length) {
+      toast.error('No recipient records found in this campaign.');
+      return;
+    }
+    const counts = computeLocalCounts(allRecs);
+    if (counts.queued === 0) {
+      await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+        status: 'completed',
+        counts,
+        lastError: '',
+        updatedAt: Date.now(),
+      });
+      toast.success('All recipients in this campaign are already processed.');
+      await loadFirestoreData();
+      setRecipients(allRecs);
+      return;
+    }
+
+    const tpl = templates.find(
+      (t) => t.name === camp!.templateName && t.language === camp!.templateLanguage
+    );
+    const intervalMs = Math.max(800, Math.min(30000, Number(camp.sendIntervalMs) || 1500));
+    const dailyCapNum = Math.max(1, Math.min(100000, Number(camp.dailyCap) || 250));
+    let sentThisRun = counts.sent + counts.delivered + counts.read;
+    const totalToSend = counts.queued;
+    let processedNow = 0;
+
+    await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+      status: 'running',
+      lastError: '',
+      counts,
+      updatedAt: Date.now(),
+    });
+    setCampaigns((prev) =>
+      prev.map((c) => (c.id === campaignId ? { ...c, status: 'running', lastError: '', counts } : c))
+    );
+    setRecipients([...allRecs]);
+
+    const toastId = toast.loading(`Sending campaign… 0 / ${totalToSend}`);
+    try {
+      for (let i = 0; i < allRecs.length; i++) {
+        const stopSignal = clientRunnerStopRef.current[campaignId];
+        if (stopSignal === 'cancel' || stopSignal === 'pause') {
+          const nextSt = stopSignal === 'cancel' ? 'cancelled' : 'paused';
+          await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+            status: nextSt,
+            counts,
+            updatedAt: Date.now(),
+          });
+          toast.success(`Campaign ${nextSt}.`, { id: toastId });
+          await loadFirestoreData();
+          setRecipients([...allRecs]);
+          return;
+        }
+
+        const rec = allRecs[i];
+        if (rec.status !== 'queued') continue;
+
+        if (sentThisRun >= dailyCapNum) {
+          await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+            status: 'paused',
+            lastError: `Paused automatically: reached daily safety cap (${dailyCapNum}).`,
+            counts,
+            updatedAt: Date.now(),
+          });
+          toast.success(`Paused at daily cap (${dailyCapNum}).`, { id: toastId });
+          await loadFirestoreData();
+          setRecipients([...allRecs]);
+          return;
+        }
+
+        const headers = await getAdminHeaders();
+        const sendResp = await fetch(`/api/admin/whatsapp/campaigns/${campaignId}/send-recipient`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            campaignName: camp.name,
+            phone: rec.phone,
+            name: rec.name || '',
+            shopName: rec.shopName || '',
+            city: rec.city || '',
+            templateName: camp.templateName,
+            templateLanguage: camp.templateLanguage,
+            headerFormat: tpl?.headerFormat || 'NONE',
+            headerMediaUrl: camp.headerMediaUrl || '',
+            bodyText: tpl?.bodyText || '',
+            bodyParams: Array.isArray(rec.resolvedParams) ? rec.resolvedParams : [],
+          }),
+        });
+        const sendData = await sendResp.json().catch(() => ({}));
+        const now = Date.now();
+        counts.queued = Math.max(0, counts.queued - 1);
+        processedNow++;
+
+        if (sendResp.ok && sendData.success && sendData.status === 'sent') {
+          counts.sent++;
+          sentThisRun++;
+          rec.status = 'sent';
+          rec.wamid = sendData.wamid || '';
+          rec.errorCode = '';
+          rec.errorMessage = '';
+          rec.attempts = Number(rec.attempts || 0) + 1;
+          await updateDoc(doc(db, 'wa_campaigns', campaignId, 'recipients', rec.phone), {
+            status: 'sent',
+            wamid: rec.wamid,
+            errorCode: '',
+            errorMessage: '',
+            attempts: rec.attempts,
+            updatedAt: now,
+          });
+        } else if (sendResp.ok && sendData.success && sendData.status === 'skipped') {
+          counts.skipped++;
+          rec.status = 'skipped';
+          rec.errorCode = sendData.errorCode || 'SKIPPED';
+          rec.errorMessage = sendData.errorMessage || 'Skipped';
+          await updateDoc(doc(db, 'wa_campaigns', campaignId, 'recipients', rec.phone), {
+            status: 'skipped',
+            errorCode: rec.errorCode,
+            errorMessage: rec.errorMessage,
+            updatedAt: now,
+          });
+        } else {
+          counts.failed++;
+          rec.status = 'failed';
+          rec.errorCode = sendData.errorCode || String(sendResp.status || '');
+          rec.errorMessage = sendData.errorMessage || sendData.error || 'Failed to send via Meta API';
+          rec.attempts = Number(rec.attempts || 0) + 1;
+          await updateDoc(doc(db, 'wa_campaigns', campaignId, 'recipients', rec.phone), {
+            status: 'failed',
+            errorCode: rec.errorCode,
+            errorMessage: rec.errorMessage,
+            attempts: rec.attempts,
+            updatedAt: now,
+          });
+          if (sendData.fatal) {
+            const fatalMsg = `Campaign stopped safely (${rec.errorCode}): ${rec.errorMessage}`.slice(0, 480);
+            await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+              status: 'halted_error',
+              lastError: fatalMsg,
+              counts,
+              updatedAt: now,
+            });
+            toast.error(fatalMsg, { id: toastId });
+            await loadFirestoreData();
+            setRecipients([...allRecs]);
+            return;
+          }
+        }
+
+        await updateDoc(doc(db, 'wa_campaigns', campaignId), { counts, updatedAt: now });
+        setCampaigns((prev) =>
+          prev.map((c) => (c.id === campaignId ? { ...c, counts: { ...counts } } : c))
+        );
+        if (selectedCampaignId === campaignId) setRecipients([...allRecs]);
+        toast.loading(`Sending campaign… ${processedNow} / ${totalToSend} (${counts.sent} sent, ${counts.failed} failed)`, {
+          id: toastId,
+        });
+
+        if (counts.queued > 0 && !clientRunnerStopRef.current[campaignId]) {
+          await new Promise((r) => setTimeout(r, intervalMs));
+        }
+      }
+
+      await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+        status: 'completed',
+        counts,
+        lastError: '',
+        updatedAt: Date.now(),
+      });
+      toast.success(
+        `Done! ${counts.sent} sent · ${counts.failed} failed · ${counts.skipped} skipped. Sent messages appear in WhatsApp Inbox.`,
+        { id: toastId }
+      );
+      await loadFirestoreData();
+      setRecipients([...allRecs]);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Campaign sending error').slice(0, 480);
+      await updateDoc(doc(db, 'wa_campaigns', campaignId), {
+        status: 'halted_error',
+        lastError: msg,
+        counts,
+        updatedAt: Date.now(),
+      }).catch(() => {});
+      toast.error(msg, { id: toastId });
+      await loadFirestoreData();
+    } finally {
+      delete clientRunnerStopRef.current[campaignId];
+    }
+  };
 
   const handleCampaignAction = async (
     campaignId: string,
@@ -857,16 +1158,35 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   ) => {
     setActingCampaignId(campaignId);
     try {
+      if (action === 'pause' || action === 'cancel') {
+        clientRunnerStopRef.current[campaignId] = action;
+      }
+
       const headers = await getAdminHeaders();
       const resp = await fetch(`/api/admin/whatsapp/campaigns/${campaignId}/${action}`, {
         method: 'POST',
         headers,
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
+      const errText = String(data?.error || '');
+      const isRestListDenied =
+        /403|permission_denied|firestore list error|runquery error/i.test(errText);
+
+      if ((!resp.ok || !data.success) && isRestListDenied && action === 'reconcile') {
+        await reconcileClientSide(campaignId);
+        return;
+      }
+
+      if ((!resp.ok || !data.success) && isRestListDenied && action === 'start') {
+        await runClientPacedCampaign(campaignId);
+        return;
+      }
+
       if (!resp.ok || !data.success) {
         toast.error(data?.error || `Failed to ${action} campaign.`);
         return;
       }
+
       if (action === 'reconcile') {
         const cc = data.counts;
         if (cc) {
