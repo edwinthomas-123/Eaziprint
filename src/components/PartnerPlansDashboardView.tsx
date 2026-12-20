@@ -4,10 +4,15 @@ import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } fro
 import { openRazorpayModal } from '../utils/razorpay';
 import {
   Check, ArrowRight, ShieldCheck, Loader2, CheckCircle2,
-  Sparkles, RefreshCw, UserX, Calculator, MessageSquareOff, Users
+  Sparkles, RefreshCw, UserX, Calculator, MessageSquareOff, Users, Gift, Tag
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { getFreeTrialStatus } from '../utils/pricingAdjustment';
+import {
+  getFreeTrialStatus,
+  getWelcomeOfferStatus,
+  FREE_MONTHLY_ORDER_LIMIT,
+  BUSINESS_INTRO_COUPON_CODE,
+} from '../utils/pricingAdjustment';
 
 interface PartnerPlansDashboardViewProps {
   shop: Shop;
@@ -35,6 +40,7 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
   const currentPlanId: SubscriptionPlanId = (shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlan = PARTNER_PLANS[currentPlanId] || PARTNER_PLANS.free;
   const freeTrial = getFreeTrialStatus(shop);
+  const welcomeOffer = getWelcomeOfferStatus(shop);
 
   const handleSelectPlan = async (planId: SubscriptionPlanId) => {
     if (currentPlanId === planId) {
@@ -72,7 +78,12 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
     }
 
     // Paid Plan via Razorpay Gateway
-    const toastId = toast.loading(`Connecting to secure checkout for ${PARTNER_PLANS[planId].name}...`);
+    const applyWelcomeCoupon = planId === 'business' && welcomeOffer.eligible;
+    const toastId = toast.loading(
+      applyWelcomeCoupon
+        ? `Applying ${welcomeOffer.couponCode} (₹${welcomeOffer.offerPrice} first month)...`
+        : `Connecting to secure checkout for ${PARTNER_PLANS[planId].name}...`
+    );
     try {
       const token = await user.getIdToken();
       const res = await fetch('/api/razorpay/create-subscription-order', {
@@ -81,7 +92,11 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ planId, shopId: shop.id })
+        body: JSON.stringify({
+          planId,
+          shopId: shop.id,
+          ...(applyWelcomeCoupon ? { couponCode: BUSINESS_INTRO_COUPON_CODE } : {})
+        })
       });
 
       const data = await res.json();
@@ -92,13 +107,17 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
       toast.dismiss(toastId);
 
       const cycleLabel = data.billingCycle === 'yearly' ? 'yr' : 'mo';
+      const regularPrice = data.regularPrice || data.price;
+      const checkoutDescription = data.introOfferApplied
+        ? `${PARTNER_PLANS[planId].name} • ₹${data.price} 1st mo (${data.couponCode}), then ₹${regularPrice}/mo Auto-Pay`
+        : `${PARTNER_PLANS[planId].name} (₹${data.price}/${cycleLabel})${data.autopay ? ' • Auto-Renew Enabled' : ''}`;
 
       const checkoutResult = await openRazorpayModal({
         key: data.keyId,
-        amount: data.amount,
+        ...(data.subscriptionId ? {} : { amount: data.amount }),
         currency: data.currency || 'INR',
         name: 'EaziPrints Partner Membership',
-        description: `${PARTNER_PLANS[planId].name} (₹${data.price}/${cycleLabel})${data.autopay ? ' • Auto-Renew Enabled' : ''}`,
+        description: checkoutDescription,
         image: '/app-icon.png',
         order_id: data.orderId,
         subscription_id: data.subscriptionId,
@@ -112,7 +131,11 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           color: planId === 'business_annual' ? '#059669' : '#4f46e5'
         },
         onSuccess: async (rzpRes) => {
-          const verifyToast = toast.loading('Confirming plan activation...');
+          const verifyToast = toast.loading(
+            data.introOfferApplied
+              ? `Activating ₹${data.price} offer & ₹${regularPrice}/mo Auto-Pay...`
+              : 'Confirming plan activation...'
+          );
           try {
             const freshToken = await user.getIdToken();
             const vRes = await fetch('/api/razorpay/verify-subscription-payment', {
@@ -136,7 +159,10 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
               throw new Error(vData.error || 'Payment signature verification failed');
             }
 
-            toast.success(`Upgraded to ${PARTNER_PLANS[planId].name}!`, { id: verifyToast });
+            toast.success(
+              vData.message || `Upgraded to ${PARTNER_PLANS[planId].name}!`,
+              { id: verifyToast, duration: 5000 }
+            );
             onPlanUpdated?.();
           } catch (verErr: any) {
             console.error('Subscription verification failed:', verErr);
@@ -186,8 +212,8 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           <p className="text-xs text-slate-300 max-w-xl leading-relaxed">
             {currentPlanId === 'free'
               ? freeTrial.isExpired
-                ? 'Your 15-day free unlimited trial has ended. Choose Starter (₹99/mo) or Business Unlimited (₹599/mo) below to keep accepting orders.'
-                : `You are enjoying 15 days FREE with UNLIMITED orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining).`
+                ? `Your 15-day unlimited trial ended, so you can continue FREE with ${FREE_MONTHLY_ORDER_LIMIT} orders every month — or claim your WELCOME199 offer for Business Unlimited at ₹199 first month!`
+                : `You are enjoying 15 days FREE with UNLIMITED orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining). After 15 days, continue free with ${FREE_MONTHLY_ORDER_LIMIT} orders/month.`
               : `${currentPlan.description} Quota: ${currentPlan.orderLimitLabel}.`}
           </p>
         </div>
@@ -195,11 +221,11 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
         <div className="bg-slate-800 rounded-xl px-5 py-3.5 border border-slate-700 text-left sm:text-right shrink-0">
           <span className="text-xs text-slate-400 block">Order Capacity</span>
           <span className={`text-lg font-bold tabular-nums ${
-            currentPlanId === 'free' && freeTrial.isExpired ? 'text-rose-400' : 'text-emerald-400'
+            currentPlanId === 'free' && freeTrial.isExpired ? 'text-amber-300' : 'text-emerald-400'
           }`}>
             {currentPlanId === 'free'
               ? freeTrial.isExpired
-                ? 'TRIAL ENDED'
+                ? `${FREE_MONTHLY_ORDER_LIMIT} Free / mo`
                 : `UNLIMITED · ${freeTrial.daysRemaining}d left`
               : currentPlan.orderLimit === null
               ? 'UNLIMITED'
@@ -207,6 +233,61 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           </span>
         </div>
       </div>
+
+      {/* Special Post-Trial Offer Banner (Auto-Applied WELCOME199) */}
+      {welcomeOffer.eligible && (
+        <div className="rounded-2xl border-2 border-amber-400 bg-gradient-to-r from-amber-50 via-white to-indigo-50 p-5 sm:p-6 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          <div className="space-y-2 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 bg-amber-400 text-slate-950 text-[11px] font-black uppercase tracking-wider px-2.5 py-1 rounded-md">
+                <Gift className="w-3.5 h-3.5" /> Special Offer Unlocked
+              </span>
+              <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-2.5 py-1 rounded-md">
+                <Tag className="w-3 h-3" />
+                Coupon {welcomeOffer.couponCode} Auto-Applied
+              </span>
+            </div>
+            <h3 className="text-lg sm:text-xl font-black text-slate-950 tracking-tight">
+              You got an offer from us! Get the ₹{welcomeOffer.regularPrice} Business Unlimited plan for just{' '}
+              <span className="text-indigo-700">₹{welcomeOffer.offerPrice}</span> for your 1st month
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Your coupon <strong>{welcomeOffer.couponCode}</strong> (saves ₹{welcomeOffer.discountAmount}) is automatically applied at checkout.
+              Pay <strong>₹{welcomeOffer.offerPrice} today</strong> for unlimited orders — after 1 month, Auto-Pay renews at{' '}
+              <strong>₹{welcomeOffer.regularPrice}/month</strong> (cancel anytime from UPI/Card autopay).
+            </p>
+          </div>
+
+          <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0 min-w-[230px]">
+            <div className="flex items-baseline gap-2 sm:justify-end tabular-nums">
+              <span className="text-sm font-semibold text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
+              <span className="text-3xl font-black text-slate-950">₹{welcomeOffer.offerPrice}</span>
+              <span className="text-xs font-semibold text-slate-600">/ 1st mo</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSelectPlan('business')}
+              disabled={upgradingPlan !== null}
+              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+            >
+              {upgradingPlan === 'business' ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Opening Checkout...</span>
+                </>
+              ) : (
+                <>
+                  <span>Claim ₹{welcomeOffer.offerPrice} Offer</span>
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
+            </button>
+            <span className="text-[11px] text-slate-500 text-center sm:text-right">
+              Auto-Pay ₹{welcomeOffer.regularPrice}/mo starts after 30 days
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Why ₹599/mo Beats Paying ₹20,000/mo for an Employee */}
       <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-5 space-y-3">
@@ -340,14 +421,29 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
                 </div>
 
                 <div>
-                  <div className="flex items-baseline gap-1">
-                    <span className="text-3xl font-black text-slate-900 tabular-nums">₹{displayPrice.toLocaleString('en-IN')}</span>
-                    <span className="text-xs text-slate-500">/ month</span>
-                  </div>
-                  {isBusiness && (
-                    <div className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md mt-1">
-                      <RefreshCw className="w-3 h-3" /> Auto-Renew Enabled
+                  {isBusiness && welcomeOffer.eligible ? (
+                    <div className="space-y-1">
+                      <div className="flex items-baseline gap-2 tabular-nums">
+                        <span className="text-base font-semibold text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
+                        <span className="text-3xl font-black text-indigo-700">₹{welcomeOffer.offerPrice}</span>
+                        <span className="text-xs font-semibold text-slate-500">/ 1st mo</span>
+                      </div>
+                      <div className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                        <Tag className="w-3 h-3" /> {welcomeOffer.couponCode} Auto-Applied • Then ₹{welcomeOffer.regularPrice}/mo
+                      </div>
                     </div>
+                  ) : (
+                    <>
+                      <div className="flex items-baseline gap-1">
+                        <span className="text-3xl font-black text-slate-900 tabular-nums">₹{displayPrice.toLocaleString('en-IN')}</span>
+                        <span className="text-xs text-slate-500">/ month</span>
+                      </div>
+                      {isBusiness && (
+                        <div className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md mt-1">
+                          <RefreshCw className="w-3 h-3" /> Auto-Renew Enabled
+                        </div>
+                      )}
+                    </>
                   )}
                   <span className="text-xs font-semibold text-slate-700 mt-1.5 block tabular-nums">
                     {plan.orderLimitLabel}
@@ -397,7 +493,11 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
                     ) : (
                       <>
                         <span>
-                          {isBusiness ? 'Start ₹599/mo (Auto-Renew)' : `Switch to ${plan.name}`}
+                          {isBusiness
+                            ? welcomeOffer.eligible
+                              ? `Claim ₹${welcomeOffer.offerPrice} (Auto-Pay ₹${welcomeOffer.regularPrice}/mo)`
+                              : 'Start ₹599/mo (Auto-Renew)'
+                            : `Switch to ${plan.name}`}
                         </span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </>

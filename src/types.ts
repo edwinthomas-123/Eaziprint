@@ -122,6 +122,7 @@ export type Shop = {
   phone?: string;
   email?: string;
   district?: string;
+  state?: string;
   pinCode?: string;
   location?: { lat: number, lng: number };
   status?: 'pending' | 'approved' | 'rejected';
@@ -170,6 +171,12 @@ export type Shop = {
     billingCycle?: 'monthly' | 'yearly';
     updatedAt?: number;
     status?: 'active' | 'cancelled';
+    couponCode?: string;
+    introOfferUsed?: boolean;
+    introOfferPrice?: number;
+    regularRenewalPrice?: number;
+    nextBillingAt?: number;
+    adminGranted?: boolean;
   };
   pricing?: {
     bwPage1?: number;
@@ -376,22 +383,22 @@ export interface PartnerPlan {
 export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
   free: {
     id: 'free',
-    name: 'Free Starter Trial',
+    name: 'Free Plan',
     price: 0,
-    priceLabel: '₹0 (15 Days Free)',
+    priceLabel: '₹0 (15 Days Unlimited, then 10/mo)',
     billingCycle: 'monthly',
-    badge: '15 Days Free • Unlimited',
-    orderLimit: null,
-    orderLimitLabel: '15 Days Free • Unlimited Orders',
-    description: '15 days free with unlimited orders to test EaziPrints at your counter.',
+    badge: '15 Days Free • Then 10/mo',
+    orderLimit: 10,
+    orderLimitLabel: '15 days unlimited, then 10 orders/month',
+    description: '15 days free with unlimited orders, then continue free with up to 10 orders every month.',
     features: [
       '15 days FREE with UNLIMITED orders',
+      'Then 10 FREE orders every month forever',
       'Counter QR code order portal',
       'Windows 1-Click Auto-Print Connector',
-      'Standard document upload & 100+ free PDF tools',
-      'Weekly Sunday UPI payouts & live notifications'
+      '100+ free PDF tools & live pickup queue'
     ],
-    upgradeMessage: 'After 15 days, upgrade to Starter (₹99/mo) or Business Unlimited (₹599/mo).'
+    upgradeMessage: 'After 15 days, continue with 10 free orders/month or claim Business Unlimited (₹599/mo) for just ₹199 first month with code WELCOME199.'
   },
   starter: {
     id: 'starter',

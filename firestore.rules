@@ -95,7 +95,7 @@ service cloud.firestore {
 
     function isValidShopPayload(data) {
       return data.keys().hasOnly([
-          'id', 'name', 'ownerId', 'phone', 'email', 'address', 'city', 'district', 'pinCode',
+          'id', 'name', 'ownerId', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
           'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
           'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
           'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt', 'pricing',
@@ -115,6 +115,7 @@ service cloud.firestore {
         (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 500)) &&
         (!('city' in data) || data.city == null || (data.city is string && data.city.size() <= 120)) &&
         (!('district' in data) || data.district == null || (data.district is string && data.district.size() <= 120)) &&
+        (!('state' in data) || data.state == null || (data.state is string && data.state.size() <= 120)) &&
         (!('pinCode' in data) || data.pinCode == null || (data.pinCode is string && data.pinCode.size() <= 12)) &&
         (!('mapLink' in data) || data.mapLink == null || (data.mapLink is string && data.mapLink.size() <= 1000)) &&
         (!('upiId' in data) || data.upiId == null || (data.upiId is string && data.upiId.size() <= 120)) &&
@@ -505,7 +506,7 @@ service cloud.firestore {
           (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'phone', 'email', 'address', 'city', 'district', 'pinCode',
+            'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
             'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
             'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
             'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',

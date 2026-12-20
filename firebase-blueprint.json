@@ -12,6 +12,7 @@
         "address": { "type": "string", "maxLength": 500 },
         "city": { "type": "string", "maxLength": 120 },
         "district": { "type": "string", "maxLength": 120 },
+        "state": { "type": "string", "maxLength": 120 },
         "pinCode": { "type": "string", "maxLength": 12 },
         "mapLink": { "type": "string", "maxLength": 1000 },
         "upiId": { "type": "string", "maxLength": 120 },

@@ -6,13 +6,17 @@ import { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType, signInWithGoogle } from '../firebase';
 import {
   Shop,
-  KERALA_DISTRICTS,
   isValidGoogleMapsLink,
   parseCoordsFromMapLink,
   PrinterColorMode,
   getPrinterColorMode,
   mappedServicesForColorMode,
 } from '../types';
+import {
+  INDIAN_STATES,
+  getDistrictsByState,
+  findStateByDistrict,
+} from '../constants/indiaLocations';
 import {
   Store,
   Save,
@@ -64,6 +68,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [city, setCity] = useState('');
+  const [stateName, setStateName] = useState('');
   const [district, setDistrict] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [mapLink, setMapLink] = useState('');
@@ -175,6 +180,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           setAddress(data.address || '');
           setCity(data.city || '');
           setDistrict(data.district || '');
+          setStateName(data.state || findStateByDistrict(data.district) || '');
           setPinCode(data.pinCode || '');
           setServices(data.services || ['Black & White Printing', 'Color Printing']);
           if (data.coverImage) setCover(data.coverImage);
@@ -227,6 +233,11 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               if (draft.address) setAddress(String(draft.address));
               if (draft.city) setCity(String(draft.city));
               if (draft.district) setDistrict(String(draft.district));
+              if (draft.state) {
+                setStateName(String(draft.state));
+              } else if (draft.district) {
+                setStateName(findStateByDistrict(String(draft.district)));
+              }
               if (draft.pinCode) setPinCode(String(draft.pinCode));
               if (draft.mapLink) setMapLink(String(draft.mapLink));
               if (Array.isArray(draft.services) && draft.services.length > 0) setServices(draft.services);
@@ -315,6 +326,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           phone,
           address,
           city,
+          state: stateName,
           district,
           pinCode,
           mapLink,
@@ -337,6 +349,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     phone,
     address,
     city,
+    stateName,
     district,
     pinCode,
     mapLink,
@@ -537,6 +550,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     const cleanPhone = phone.trim();
     const cleanAddress = address.trim();
     const cleanCity = city.trim();
+    const cleanState = stateName.trim();
     const cleanDistrict = district.trim();
     const cleanPinCode = pinCode.trim();
     const cleanMapLink = mapLink.trim();
@@ -557,6 +571,10 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     }
     if (!cleanCity) {
       toast.error('Please enter your City / Town name.');
+      return;
+    }
+    if (!cleanState) {
+      toast.error('Please select your State / UT from the list.');
       return;
     }
     if (!cleanDistrict) {
@@ -608,6 +626,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       email: user.email || '',
       address: cleanAddress,
       city: cleanCity,
+      state: cleanState,
       district: cleanDistrict,
       pinCode: cleanPinCode,
       mapLink: cleanMapLink,
@@ -817,19 +836,31 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      City / Town <span className="text-rose-500">*</span>
+                      State / Union Territory <span className="text-rose-500">*</span>
                     </label>
-                    <input
-                      type="text"
+                    <select
                       required
-                      placeholder="e.g. Aluva, Kakkanad"
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
-                    />
+                      value={stateName}
+                      onChange={(e) => {
+                        const nextState = e.target.value;
+                        setStateName(nextState);
+                        const allowed = getDistrictsByState(nextState);
+                        if (!allowed.includes(district)) {
+                          setDistrict('');
+                        }
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs cursor-pointer"
+                    >
+                      <option value="">Select State / UT</option>
+                      {INDIAN_STATES.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
@@ -837,17 +868,36 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                     </label>
                     <select
                       required
+                      disabled={!stateName}
                       value={district}
                       onChange={(e) => setDistrict(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs cursor-pointer"
+                      className="w-full px-3.5 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      <option value="">Select District</option>
-                      {KERALA_DISTRICTS.map((dist) => (
+                      <option value="">
+                        {stateName ? 'Select District' : 'Select State first'}
+                      </option>
+                      {getDistrictsByState(stateName).map((dist) => (
                         <option key={dist} value={dist}>
                           {dist}
                         </option>
                       ))}
+                      {district && !getDistrictsByState(stateName).includes(district) && (
+                        <option value={district}>{district}</option>
+                      )}
                     </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      City / Town <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Kochi, Bengaluru, Pune"
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
+                    />
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
@@ -1496,7 +1546,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               <div className="space-y-1">
                 <h4 className="font-bold text-slate-900 text-xs">1. Partner Eligibility &amp; Store Verification</h4>
                 <p>
-                  Partners must operate a legitimate printing storefront and be at least 18 years of age. During registration, you must provide accurate business information including your shop name, contact phone number, complete street address, city, district, PIN code, and a working Google Maps location link. EaziPrints reviews submitted storefront details prior to activation and may request updated verification information through your Shop Dashboard whenever location or contact records require clarification.
+                  Partners must operate a legitimate printing storefront and be at least 18 years of age. During registration, you must provide accurate business information including your shop name, contact phone number, complete street address, city, state, district, PIN code, and a working Google Maps location link. EaziPrints reviews submitted storefront details prior to activation and may request updated verification information through your Shop Dashboard whenever location or contact records require clarification.
                 </p>
               </div>
 

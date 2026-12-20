@@ -2113,25 +2113,46 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     const FREE_TRIAL_DAYS = 15;
     const FREE_TRIAL_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
+    const FREE_MONTHLY_ORDER_LIMIT = 10;
+    const INTRO_COUPON_CODE = 'WELCOME199';
+    const INTRO_OFFER_PRICE = 199;
+    const BUSINESS_REGULAR_PRICE = 599;
 
     const nowDate = new Date(now);
     const calendarStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
     const calendarEnd = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
 
+    const isPendingVerification = shop?.status === 'pending';
+
     let periodStart = calendarStart;
     let periodEnd = calendarEnd;
+    let trialEnd = now + FREE_TRIAL_MS;
+    let isTrialExpired = false;
+    let trialDaysRemaining = 0;
 
     if (plan === 'free') {
       const adminGranted = Boolean(shop.subscription?.adminGranted);
       const subStart = Number(shop.subscription?.periodStart || 0);
       const subEnd = Number(shop.subscription?.periodEnd || 0);
+      let trialStart: number;
       if (adminGranted && subEnd > 0) {
-        periodStart = subStart > 0 ? subStart : subEnd - FREE_TRIAL_MS;
-        periodEnd = subEnd;
+        trialStart = subStart > 0 ? subStart : subEnd - FREE_TRIAL_MS;
+        trialEnd = subEnd;
       } else {
         const createdMs = Number(shop.createdAt || 0);
-        periodStart = createdMs > 0 ? createdMs : subStart > 0 ? subStart : now;
-        periodEnd = periodStart + FREE_TRIAL_MS;
+        trialStart = createdMs > 0 ? createdMs : subStart > 0 ? subStart : now;
+        trialEnd = trialStart + FREE_TRIAL_MS;
+      }
+      isTrialExpired = !isPendingVerification && now > trialEnd;
+      trialDaysRemaining = now <= trialEnd ? Math.max(1, Math.ceil((trialEnd - now) / (24 * 60 * 60 * 1000))) : 0;
+
+      // During the first 15 days, track against the trial window; after 15 days, reset cleanly every calendar month (10 free orders/month).
+      if (isTrialExpired) {
+        periodStart = calendarStart;
+        periodEnd = calendarEnd;
+      } else {
+        periodStart = trialStart;
+        periodEnd = trialEnd;
       }
     } else if (shop.subscription?.periodStart && shop.subscription?.periodEnd) {
       periodStart = Number(shop.subscription.periodStart);
@@ -2191,25 +2212,34 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     const PLAN_LIMITS: Record<string, number | null> = {
-      free: null,            // UNLIMITED for 15-day free trial
+      free: isTrialExpired ? FREE_MONTHLY_ORDER_LIMIT : null, // Unlimited during first 15 days, then 10 orders/month free
       starter: 200,
       business: null,        // UNLIMITED
       business_annual: null, // UNLIMITED (Full Year)
       business_plus: null    // UNLIMITED + VIP Special Support
     };
 
-    const isPendingVerification = shop?.status === 'pending';
-    const isTrialExpired = plan === 'free' && !isPendingVerification && now > periodEnd;
-    const trialDaysRemaining =
-      plan === 'free'
-        ? (now <= periodEnd ? Math.max(1, Math.ceil((periodEnd - now) / (24 * 60 * 60 * 1000))) : 0)
-        : 0;
     const orderLimit = isPendingVerification ? null : PLAN_LIMITS[plan];
-    const isLimitReached = isTrialExpired || (orderLimit !== null ? ordersUsed >= orderLimit : false);
+    const isLimitReached = orderLimit !== null ? ordersUsed >= orderLimit : false;
     const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
 
+    const introOfferAlreadyUsed = Boolean(
+      shop.subscription?.introOfferUsed ||
+        (shop.subscription?.couponCode &&
+          String(shop.subscription.couponCode).toUpperCase() === INTRO_COUPON_CODE)
+    );
+    const welcomeOffer = {
+      eligible: plan === 'free' && !isPendingVerification && isTrialExpired && !introOfferAlreadyUsed,
+      couponCode: INTRO_COUPON_CODE,
+      offerPrice: INTRO_OFFER_PRICE,
+      regularPrice: BUSINESS_REGULAR_PRICE,
+      discountAmount: BUSINESS_REGULAR_PRICE - INTRO_OFFER_PRICE,
+      trialExpired: isTrialExpired,
+      alreadyUsed: introOfferAlreadyUsed,
+    };
+
     const PLAN_NAMES: Record<string, string> = {
-      free: 'Free Starter Trial (15 Days)',
+      free: isTrialExpired ? 'Free Plan (10 Orders/Month)' : 'Free Trial (15 Days Unlimited)',
       starter: 'Starter',
       business: 'Business Unlimited',
       business_annual: 'Business Yearly (1 Year)',
@@ -2221,16 +2251,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     return {
       shopId,
       plan,
-      planName: PLAN_NAMES[plan] || 'Free Starter Trial (15 Days)',
+      planName: PLAN_NAMES[plan] || 'Free Plan',
       orderLimit,
       ordersUsed,
       ordersRemaining,
       isLimitReached,
       isTrialExpired,
       trialDaysRemaining,
+      trialEnd,
       periodStart,
       periodEnd,
-      businessPlusPrice
+      businessPlusPrice,
+      welcomeOffer
     };
   }
 
@@ -2469,8 +2501,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (usage.isLimitReached) {
         return res.status(403).json({
           allowed: false,
-          error: usage.isTrialExpired
-            ? 'Your 15-day free unlimited trial has ended. Please upgrade to Starter (₹99/mo) or Business Unlimited (₹599/mo) to continue accepting orders.'
+          error: usage.plan === 'free'
+            ? `Monthly free limit reached (${usage.ordersUsed} / ${usage.orderLimit} orders used this month). Claim your WELCOME199 offer to get Business Unlimited (₹599/mo) for ₹199 first month!`
             : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
           usage
         });
@@ -2518,8 +2550,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(403).json({
           allowed: false,
           limitReached: true,
-          error: usage.isTrialExpired
-            ? 'This shop’s 15-day free unlimited trial has ended. The shop owner needs to upgrade to continue accepting orders.'
+          error: usage.plan === 'free'
+            ? `This shop has used all ${usage.orderLimit} free orders for this month. The shop owner can upgrade to continue accepting orders.`
             : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan.`,
           usage
         });
@@ -2851,6 +2883,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           const isAnnual = planId === 'business_annual';
           const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
           const payRef = paymentEntity?.id || subEntity.id;
+          const existingShopDoc = await getFirestoreDoc('shops', shopId);
+          const existingSub = existingShopDoc?.subscription || {};
+          const wasIntroOffer = Boolean(
+            existingSub.introOfferUsed ||
+              subEntity?.notes?.introOffer === 'true' ||
+              String(subEntity?.notes?.couponCode || existingSub.couponCode || '').toUpperCase() === 'WELCOME199'
+          );
           await updateFirestoreDoc('shops', shopId, {
             plan: planId,
             subscription: {
@@ -2860,11 +2899,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               subscriptionId: subEntity.id,
               periodStart: now,
               periodEnd,
+              nextBillingAt: periodEnd,
               updatedAt: now,
               lastChargedAt: now,
               status: 'active',
               razorpayPaymentId: payRef,
               razorpaySubscriptionId: subEntity.id,
+              ...(wasIntroOffer
+                ? {
+                    introOfferUsed: true,
+                    couponCode: 'WELCOME199',
+                    introOfferPrice: 199,
+                    regularRenewalPrice: 599,
+                  }
+                : {}),
               serverProof: signSubscriptionProof(shopId, planId, periodEnd, payRef),
             }
           });
@@ -3138,9 +3186,41 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     return null;
   };
 
+  const WELCOME_COUPON_CODE = 'WELCOME199';
+  const WELCOME_FIRST_MONTH_PRICE = 199;
+  const WELCOME_REGULAR_PRICE = 599;
+  const FREE_TRIAL_MS_CONST = 15 * 24 * 60 * 60 * 1000;
+
+  const isShopEligibleForWelcomeOffer = (shop: any, nowMs: number = Date.now()): {
+    eligible: boolean;
+    trialEnd: number;
+    alreadyUsed: boolean;
+  } => {
+    const sub = shop?.subscription || {};
+    const adminGranted = Boolean(sub.adminGranted);
+    const subStart = Number(sub.periodStart || 0);
+    const subEnd = Number(sub.periodEnd || 0);
+    const createdMs = Number(shop?.createdAt || 0);
+    const trialStart = adminGranted && subEnd > 0
+      ? (subStart > 0 ? subStart : subEnd - FREE_TRIAL_MS_CONST)
+      : (createdMs > 0 ? createdMs : subStart > 0 ? subStart : nowMs);
+    const trialEnd = adminGranted && subEnd > 0 ? subEnd : trialStart + FREE_TRIAL_MS_CONST;
+    const isTrialExpired = shop?.status !== 'pending' && nowMs > trialEnd;
+    const alreadyUsed = Boolean(
+      sub.introOfferUsed ||
+        (sub.couponCode && String(sub.couponCode).toUpperCase() === WELCOME_COUPON_CODE)
+    );
+    const currentPlan = String(shop?.plan || sub.plan || 'free').toLowerCase();
+    return {
+      eligible: currentPlan === 'free' && isTrialExpired && !alreadyUsed,
+      trialEnd,
+      alreadyUsed,
+    };
+  };
+
   app.post('/api/razorpay/create-subscription-order', async (req, res) => {
     try {
-      const { planId, shopId } = req.body;
+      const { planId, shopId, couponCode } = req.body;
       if (!planId || !shopId) {
         return res.status(400).json({ error: 'planId and shopId are required' });
       }
@@ -3156,28 +3236,38 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       if (planId === 'free') {
         const now = Date.now();
-        const trialStart = Number(existingShop?.createdAt || existingShop?.subscription?.periodStart || now);
-        const trialEnd = trialStart + 15 * 24 * 60 * 60 * 1000;
-        if (now > trialEnd && existingShop?.status !== 'pending') {
-          return res.status(400).json({
-            error: 'Your 15-day free unlimited trial has already ended. Please select Starter (₹99/mo) or Business Unlimited (₹599/mo).'
-          });
-        }
+        const nowDate = new Date(now);
+        const createdMs = Number(existingShop?.createdAt || existingShop?.subscription?.periodStart || now);
+        const trialEnd = createdMs + FREE_TRIAL_MS_CONST;
+        const isTrialExpired = now > trialEnd && existingShop?.status !== 'pending';
+        const periodStart = isTrialExpired
+          ? new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime()
+          : createdMs;
+        const periodEnd = isTrialExpired
+          ? new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime()
+          : trialEnd;
+
         const saved = await updateFirestoreDoc('shops', shopId, {
           plan: 'free',
           subscription: {
             plan: 'free',
             billingCycle: 'monthly',
             autopay: false,
-            periodStart: trialStart,
-            periodEnd: trialEnd,
+            periodStart,
+            periodEnd,
             updatedAt: now,
-            status: 'active'
+            status: 'active',
+            ...(existingShop?.subscription?.introOfferUsed
+              ? {
+                  introOfferUsed: true,
+                  couponCode: existingShop.subscription.couponCode || WELCOME_COUPON_CODE,
+                }
+              : {}),
           }
         }, authToken);
 
         if (!saved) {
-          return res.status(500).json({ error: 'Failed to update plan to Free Trial' });
+          return res.status(500).json({ error: 'Failed to update plan to Free Plan' });
         }
 
         // Trigger welcome email asynchronously
@@ -3190,23 +3280,49 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           console.error('[Subscription] Error sending free plan welcome email:', mailErr);
         });
 
-        return res.json({ success: true, isFree: true, planId: 'free' });
+        return res.json({
+          success: true,
+          isFree: true,
+          planId: 'free',
+          monthlyOrderLimit: isTrialExpired ? 10 : null
+        });
       }
 
       // Ensure live Razorpay credentials exist before starting checkout
       const rzpClient = getPlatformRazorpayClient();
       const { keyId: platformKeyId } = getPlatformRazorpayCredentials();
 
-      // Strictly server-authoritative pricing (never accept client customPrice!)
+      // Strictly server-authoritative pricing (never accept client customPrice or unverified discounts!)
       const planSpec = getAuthoritativePlanPrice(planId, existingShop);
       if (!planSpec) {
         return res.status(400).json({ error: 'Invalid plan selected' });
       }
-      const { price, planName, billingCycle, wantAutopay } = planSpec;
 
-      // Resolve or dynamically provision the Razorpay Autopay Plan ID for exact pricing
+      const now = Date.now();
+      const normalizedCoupon = typeof couponCode === 'string' ? couponCode.trim().toUpperCase() : '';
+      const offerEligibility = isShopEligibleForWelcomeOffer(existingShop, now);
+
+      // Auto-apply WELCOME199 whenever an eligible post-trial free shop selects Business Unlimited
+      let introOfferApplied = false;
+      if (planId === 'business' && offerEligibility.eligible) {
+        if (!normalizedCoupon || normalizedCoupon === WELCOME_COUPON_CODE) {
+          introOfferApplied = true;
+        }
+      } else if (normalizedCoupon === WELCOME_COUPON_CODE && planId === 'business' && !offerEligibility.eligible) {
+        return res.status(400).json({
+          error: offerEligibility.alreadyUsed
+            ? 'The WELCOME199 first-month offer has already been redeemed for this shop.'
+            : 'WELCOME199 unlocks automatically after your 15-day unlimited free trial ends.'
+        });
+      }
+
+      const regularPrice = planSpec.price;
+      const chargePrice = introOfferApplied ? WELCOME_FIRST_MONTH_PRICE : regularPrice;
+      const { planName, billingCycle, wantAutopay } = planSpec;
+
+      // Resolve or dynamically provision the Razorpay Autopay Plan ID for the REGULAR recurring price (₹599/mo for business)
       let razorpayPlanId = RAZORPAY_SUBSCRIPTION_PLANS[planId];
-      const cacheKey = `${platformKeyId}_${planId}_${billingCycle}_${price}`;
+      const cacheKey = `${platformKeyId}_${planId}_${billingCycle}_${regularPrice}`;
 
       if (wantAutopay && !razorpayPlanId) {
         if (DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey]) {
@@ -3217,8 +3333,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               period: billingCycle,
               interval: 1,
               item: {
-                name: `EaziPrints ${planName} (₹${price}/${billingCycle === 'yearly' ? 'yr' : 'mo'})`,
-                amount: Math.round(price * 100),
+                name: `EaziPrints ${planName} (₹${regularPrice}/${billingCycle === 'yearly' ? 'yr' : 'mo'})`,
+                amount: Math.round(regularPrice * 100),
                 currency: 'INR',
                 description: `${planName} with Auto-Renew`
               }
@@ -3233,11 +3349,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }
       }
 
+      // First renewal timestamp when intro offer applies (30 days from today so Month 1 = ₹199 addon, Month 2+ = ₹599/mo auto-pay)
+      const firstRenewalSec = Math.floor(now / 1000) + 30 * 24 * 60 * 60;
+
       // Attempt creating a recurring subscription with Autopay (total_count: 60 = 5 years recurring monthly)
       let rzpSubscription: any = null;
       if (wantAutopay && razorpayPlanId) {
         try {
-          rzpSubscription = await rzpClient.subscriptions.create({
+          const subPayload: any = {
             plan_id: razorpayPlanId,
             total_count: billingCycle === 'yearly' ? 5 : 60,
             quantity: 1,
@@ -3246,10 +3365,35 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               shopId,
               planId,
               billingCycle,
-              price: price.toString(),
-              purpose: `EaziPrints ${planName} with Auto-Renew`
+              price: chargePrice.toString(),
+              regularPrice: regularPrice.toString(),
+              ...(introOfferApplied
+                ? {
+                    couponCode: WELCOME_COUPON_CODE,
+                    introOffer: 'true',
+                    firstRenewalAt: String(firstRenewalSec * 1000),
+                  }
+                : {}),
+              purpose: introOfferApplied
+                ? `EaziPrints ${planName} (WELCOME199 ₹${chargePrice} 1st Month, Auto-Pay ₹${regularPrice}/mo)`
+                : `EaziPrints ${planName} with Auto-Renew`
             }
-          });
+          };
+
+          if (introOfferApplied) {
+            subPayload.start_at = firstRenewalSec;
+            subPayload.addons = [
+              {
+                item: {
+                  name: `Business Unlimited — 1st Month Offer (${WELCOME_COUPON_CODE})`,
+                  amount: Math.round(WELCOME_FIRST_MONTH_PRICE * 100),
+                  currency: 'INR'
+                }
+              }
+            ];
+          }
+
+          rzpSubscription = await rzpClient.subscriptions.create(subPayload);
         } catch (subErr: any) {
           console.warn('Subscription creation notice:', subErr.message);
         }
@@ -3258,7 +3402,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       // Standard Razorpay Order for Annual 1-Year Pass or fallback if subscription creation didn't return
       let rzpOrder: any = null;
       if (!rzpSubscription) {
-        const amountInPaise = Math.round(price * 100);
+        const amountInPaise = Math.round(chargePrice * 100);
         const receipt = `sub_${shopId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
         rzpOrder = await rzpClient.orders.create({
           amount: amountInPaise,
@@ -3268,8 +3412,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             shopId,
             planId,
             billingCycle,
-            price: price.toString(),
-            purpose: `EaziPrints ${planName}`
+            price: chargePrice.toString(),
+            regularPrice: regularPrice.toString(),
+            ...(introOfferApplied
+              ? {
+                  couponCode: WELCOME_COUPON_CODE,
+                  introOffer: 'true',
+                }
+              : {}),
+            purpose: introOfferApplied
+              ? `EaziPrints ${planName} (${WELCOME_COUPON_CODE} First Month Offer)`
+              : `EaziPrints ${planName}`
           }
         });
       }
@@ -3281,7 +3434,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         orderId: activeIdentifier,
         shopId,
         razorpayOrderId: activeIdentifier,
-        amount: price,
+        amount: chargePrice,
         currency: 'INR',
         paymentStatus: 'PAYMENT_PENDING',
         source: 'subscription_plan',
@@ -3292,13 +3445,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         success: true,
         subscriptionId: rzpSubscription ? rzpSubscription.id : undefined,
         orderId: rzpOrder ? rzpOrder.id : undefined,
-        amount: Math.round(price * 100),
+        amount: Math.round(chargePrice * 100),
         currency: 'INR',
         keyId: platformKeyId,
         planId,
         planName,
         billingCycle,
-        price,
+        price: chargePrice,
+        regularPrice,
+        discountAmount: introOfferApplied ? regularPrice - chargePrice : 0,
+        couponCode: introOfferApplied ? WELCOME_COUPON_CODE : undefined,
+        introOfferApplied,
+        firstRenewalAt: introOfferApplied ? firstRenewalSec * 1000 : undefined,
         autopay: !!rzpSubscription
       });
     } catch (err: any) {
@@ -3384,10 +3542,58 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'Payment does not match the initiated Razorpay order.' });
       }
 
-      const expectedPaise = Math.round(planSpec.price * 100);
+      // 3. Independently verify subscription/order notes on Razorpay for intro-offer binding (never trust client flags!)
+      let serverConfirmedIntroOffer = false;
+      const now = Date.now();
+      const offerEligibility = isShopEligibleForWelcomeOffer(existingShop, now);
+
+      if (razorpay_subscription_id) {
+        try {
+          const rzpSub = await rzpClient.subscriptions.fetch(razorpay_subscription_id);
+          if (rzpSub?.notes?.shopId && rzpSub.notes.shopId !== shopId) {
+            return res.status(403).json({ error: 'Subscription belongs to a different shop account.' });
+          }
+          if (rzpSub?.notes?.planId && rzpSub.notes.planId !== planId) {
+            return res.status(400).json({ error: 'Subscription was created for a different plan.' });
+          }
+          if (
+            planId === 'business' &&
+            rzpSub?.notes?.introOffer === 'true' &&
+            String(rzpSub?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE &&
+            offerEligibility.eligible
+          ) {
+            serverConfirmedIntroOffer = true;
+          }
+        } catch (subFetchErr: any) {
+          console.warn('Could not fetch Razorpay subscription during verify:', subFetchErr?.message);
+        }
+      } else if (razorpay_order_id) {
+        try {
+          const rzpOrd = await rzpClient.orders.fetch(razorpay_order_id);
+          if (rzpOrd?.notes?.shopId && rzpOrd.notes.shopId !== shopId) {
+            return res.status(403).json({ error: 'Order belongs to a different shop account.' });
+          }
+          if (rzpOrd?.notes?.planId && rzpOrd.notes.planId !== planId) {
+            return res.status(400).json({ error: 'Order was created for a different plan.' });
+          }
+          if (
+            planId === 'business' &&
+            rzpOrd?.notes?.introOffer === 'true' &&
+            String(rzpOrd?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE &&
+            offerEligibility.eligible
+          ) {
+            serverConfirmedIntroOffer = true;
+          }
+        } catch (ordFetchErr: any) {
+          console.warn('Could not fetch Razorpay order during verify:', ordFetchErr?.message);
+        }
+      }
+
+      const expectedPrice = serverConfirmedIntroOffer ? WELCOME_FIRST_MONTH_PRICE : planSpec.price;
+      const expectedPaise = Math.round(expectedPrice * 100);
       if (Number(payment.amount || 0) < expectedPaise) {
         return res.status(400).json({
-          error: `Paid amount (₹${(Number(payment.amount || 0) / 100).toFixed(2)}) is less than the ${planSpec.planName} fee (₹${planSpec.price}).`
+          error: `Paid amount (₹${(Number(payment.amount || 0) / 100).toFixed(2)}) is less than the ${planSpec.planName} fee (₹${expectedPrice}).`
         });
       }
 
@@ -3401,10 +3607,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       usedSubscriptionPaymentIds.add(razorpay_payment_id);
 
-      const now = Date.now();
       const isAutopay = !!razorpay_subscription_id;
       const isAnnual = planId === 'business_annual';
       const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+      const preserveIntroUsed = serverConfirmedIntroOffer || Boolean(existingShop?.subscription?.introOfferUsed);
 
       const updateData: any = {
         plan: planId,
@@ -3415,11 +3621,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           subscriptionId: razorpay_subscription_id || null,
           periodStart: now,
           periodEnd,
+          nextBillingAt: isAutopay ? periodEnd : null,
           updatedAt: now,
           status: 'active',
           razorpayPaymentId: razorpay_payment_id,
           razorpayOrderId: razorpay_order_id || null,
           razorpaySubscriptionId: razorpay_subscription_id || null,
+          ...(preserveIntroUsed
+            ? {
+                introOfferUsed: true,
+                couponCode: serverConfirmedIntroOffer
+                  ? WELCOME_COUPON_CODE
+                  : existingShop?.subscription?.couponCode || WELCOME_COUPON_CODE,
+                introOfferPrice: WELCOME_FIRST_MONTH_PRICE,
+                regularRenewalPrice: WELCOME_REGULAR_PRICE,
+              }
+            : {}),
           serverProof: signSubscriptionProof(shopId, planId, periodEnd, razorpay_payment_id),
         }
       };
@@ -3443,7 +3660,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         planId
       });
 
-      console.log(`[Subscription Autopay] Shop ${shopId} verified & activated ${planId.toUpperCase()}! Autopay: ${isAutopay ? 'ENABLED' : 'MANUAL'}`);
+      console.log(
+        `[Subscription Autopay] Shop ${shopId} verified & activated ${planId.toUpperCase()}! ` +
+        `IntroOffer: ${serverConfirmedIntroOffer ? WELCOME_COUPON_CODE : 'NO'} | Autopay: ${isAutopay ? 'ENABLED' : 'MANUAL'}`
+      );
 
       // Trigger automated partner welcome email to shop owner & admin
       sendPartnerSubscriptionConfirmationEmail({
@@ -3451,12 +3671,23 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         planId,
         amount: Number(payment.amount || 0) / 100,
         isAutopay,
-        transactionId: razorpay_payment_id
+        transactionId: razorpay_payment_id,
+        periodEnd
       }).catch((mailErr) => {
         console.error('[Subscription] Error sending partner welcome email:', mailErr);
       });
 
-      res.json({ success: true, message: `Successfully subscribed to ${planSpec.planName}!`, planId, autopay: isAutopay });
+      res.json({
+        success: true,
+        message: serverConfirmedIntroOffer
+          ? `Business Unlimited activated for ₹${WELCOME_FIRST_MONTH_PRICE} (1st month)! Auto-pay renews at ₹${WELCOME_REGULAR_PRICE}/month after 30 days.`
+          : `Successfully subscribed to ${planSpec.planName}!`,
+        planId,
+        autopay: isAutopay,
+        introOfferApplied: serverConfirmedIntroOffer,
+        couponCode: serverConfirmedIntroOffer ? WELCOME_COUPON_CODE : undefined,
+        regularRenewalPrice: serverConfirmedIntroOffer ? WELCOME_REGULAR_PRICE : planSpec.price,
+      });
     } catch (err: any) {
       console.error('Verify Razorpay subscription error:', err);
       res.status(500).json({ error: err.message || 'Failed to verify subscription' });
@@ -4044,8 +4275,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (planUsage.isLimitReached) {
         releaseOrderLock(orderId);
         return res.status(403).json({
-          error: planUsage.isTrialExpired
-            ? 'This shop’s 15-day free unlimited trial has ended. Upgrade required to accept new print orders.'
+          error: planUsage.plan === 'free'
+            ? `This shop has reached its monthly limit of ${planUsage.orderLimit} free orders. The shop owner can upgrade to accept new orders.`
             : `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} successful prints used on the ${planUsage.planName} plan).`,
           limitReached: true,
           upgradeRequired: true,

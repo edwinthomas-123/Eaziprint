@@ -31,7 +31,12 @@ import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
 import { FilePreviewModal, FilePreviewSource, isImageFile } from '../components/FilePreviewModal';
 import { ShopSettlementsPanel } from '../components/ShopSettlementsPanel';
-import { getOrderSettlementBreakdown, getFreeTrialStatus } from '../utils/pricingAdjustment';
+import {
+  getOrderSettlementBreakdown,
+  getFreeTrialStatus,
+  getWelcomeOfferStatus,
+  FREE_MONTHLY_ORDER_LIMIT,
+} from '../utils/pricingAdjustment';
 import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames, saveDeletedPrinterNames } from '../components/WindowsPrinterManager';
 import {
   LOCAL_AGENT_URL,
@@ -1803,11 +1808,15 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const activePlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
   const freeTrial = getFreeTrialStatus(shop);
+  const welcomeOffer = getWelcomeOfferStatus(shop);
   const now = new Date();
   const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const isTrialExpired = isVerifiedForPricing && activePlanId === 'free' && freeTrial.isExpired;
   const billingCycleStart =
     activePlanId === 'free'
-      ? freeTrial.trialStart
+      ? freeTrial.isExpired
+        ? startOfCurrentMonth
+        : freeTrial.trialStart
       : shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
       ? shop.subscription.periodStart
       : startOfCurrentMonth;
@@ -1815,12 +1824,17 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     o => (o.createdAt || 0) >= billingCycleStart && isSuccessfulPrintOrder(o)
   );
   const ordersUsed = currentMonthBillableOrders.length;
-  const orderLimit = isVerifiedForPricing ? currentPlanConfig.orderLimit : null;
+  const orderLimit = !isVerifiedForPricing
+    ? null
+    : activePlanId === 'free'
+    ? freeTrial.isExpired
+      ? FREE_MONTHLY_ORDER_LIMIT
+      : null
+    : currentPlanConfig.orderLimit;
   const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
-  const isTrialExpired = isVerifiedForPricing && activePlanId === 'free' && freeTrial.isExpired;
-  const isMonthlyLimitReached = isTrialExpired || (isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit);
+  const isMonthlyLimitReached = isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit;
   const usagePercent =
-    activePlanId === 'free'
+    activePlanId === 'free' && !freeTrial.isExpired
       ? Math.min(100, Math.max(8, Math.round(((15 - freeTrial.daysRemaining) / 15) * 100)))
       : orderLimit !== null
       ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100))
@@ -2180,16 +2194,22 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 onClick={() => setActiveTab('plans')}
                 className="text-xs text-blue-700 font-semibold hover:underline cursor-pointer truncate"
               >
-                {activePlanId === 'free' ? '15-Day Free' : currentPlanConfig.name}
+                {activePlanId === 'free'
+                  ? freeTrial.isExpired
+                    ? 'Free (10/mo)'
+                    : '15-Day Free'
+                  : currentPlanConfig.name}
               </button>
             </div>
             <div className="mt-1">
               <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1 tabular-nums">
                 <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
-                <span className={`text-[11px] font-medium ${isTrialExpired ? 'text-rose-600' : 'text-slate-400'}`}>
+                <span className={`text-[11px] font-medium ${isMonthlyLimitReached ? 'text-rose-600' : isTrialExpired ? 'text-amber-700' : 'text-slate-400'}`}>
                   {activePlanId === 'free'
-                    ? isTrialExpired
-                      ? 'Trial ended'
+                    ? freeTrial.isExpired
+                      ? isMonthlyLimitReached
+                        ? 'Monthly limit hit'
+                        : `${ordersRemaining} free left`
                       : `${freeTrial.daysRemaining}d free left`
                     : orderLimit === null
                     ? 'Unlimited'
@@ -2235,6 +2255,28 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           </span>
         )}
       </div>
+
+      {/* POST-TRIAL WELCOME199 OFFER STRIP */}
+      {isVerifiedForPricing && activePlanId === 'free' && welcomeOffer.eligible && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-bold text-slate-900">
+              You got an offer from us! Get the ₹{welcomeOffer.regularPrice} Business Unlimited plan for just{' '}
+              <span className="text-indigo-700">₹{welcomeOffer.offerPrice}</span> for your 1st month
+            </p>
+            <p className="text-[11px] text-slate-600">
+              Coupon <strong className="text-emerald-800">{welcomeOffer.couponCode}</strong> auto-applied · Auto-Pay ₹{welcomeOffer.regularPrice}/mo after month 1 · Or continue free with {FREE_MONTHLY_ORDER_LIMIT} orders/month.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => selectTab('plans')}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition"
+          >
+            Claim ₹{welcomeOffer.offerPrice} Offer
+          </button>
+        </div>
+      )}
 
       {/* SINGLE-ROW NAVIGATION TABS */}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200/80 pb-2">
