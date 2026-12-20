@@ -800,19 +800,547 @@ export async function reconcileCampaignReceipts(params: {
   return { updated, counts };
 }
 
+export interface WaAutoReplyConfig {
+  greetingEnabled: boolean;
+  greetingText: string;
+  awayEnabled: boolean;
+  awayText: string;
+  hoursStart: string; // HH:mm in IST
+  hoursEnd: string;   // HH:mm in IST
+  updatedAt: number;
+}
+
+const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
+  greetingEnabled: false,
+  greetingText:
+    'നമസ്കാരം! EaziPrints ലേക്ക് സ്വാഗതം. എങ്ങനെ സഹായിക്കാം?\nHi! Welcome to EaziPrints. How can we help your print shop today?',
+  awayEnabled: false,
+  awayText:
+    'We are currently outside business hours (9 AM – 8 PM IST). Leave your message and our team will reply shortly.',
+  hoursStart: '09:00',
+  hoursEnd: '20:00',
+  updatedAt: 0,
+};
+
+let autoReplyConfigCache: WaAutoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG };
+const lastAutoReplySentAt = new Map<string, number>();
+
+export function getAutoReplyConfig(): WaAutoReplyConfig {
+  return { ...autoReplyConfigCache };
+}
+
+export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoReplyConfig {
+  const cleanTime = (val: unknown, fallback: string) => {
+    const s = String(val ?? '').trim();
+    return /^\d{2}:\d{2}$/.test(s) ? s : fallback;
+  };
+  autoReplyConfigCache = {
+    greetingEnabled:
+      typeof partial.greetingEnabled === 'boolean'
+        ? partial.greetingEnabled
+        : autoReplyConfigCache.greetingEnabled,
+    greetingText:
+      typeof partial.greetingText === 'string'
+        ? partial.greetingText.slice(0, 1500)
+        : autoReplyConfigCache.greetingText,
+    awayEnabled:
+      typeof partial.awayEnabled === 'boolean'
+        ? partial.awayEnabled
+        : autoReplyConfigCache.awayEnabled,
+    awayText:
+      typeof partial.awayText === 'string'
+        ? partial.awayText.slice(0, 1500)
+        : autoReplyConfigCache.awayText,
+    hoursStart: cleanTime(partial.hoursStart, autoReplyConfigCache.hoursStart),
+    hoursEnd: cleanTime(partial.hoursEnd, autoReplyConfigCache.hoursEnd),
+    updatedAt: Date.now(),
+  };
+  return { ...autoReplyConfigCache };
+}
+
+function isWithinBusinessHoursIst(hoursStart: string, hoursEnd: string, nowMs: number = Date.now()): boolean {
+  const ist = new Date(nowMs + 5.5 * 60 * 60 * 1000);
+  const currentMins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const [sh, sm] = hoursStart.split(':').map((n) => Number(n) || 0);
+  const [eh, em] = hoursEnd.split(':').map((n) => Number(n) || 0);
+  const startMins = sh * 60 + sm;
+  const endMins = eh * 60 + em;
+  if (startMins <= endMins) {
+    return currentMins >= startMins && currentMins <= endMins;
+  }
+  return currentMins >= startMins || currentMins <= endMins;
+}
+
+export function sanitizeWaMessageId(rawId: string): string {
+  const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned.length >= 6 && cleaned.length <= 120) {
+    return cleaned;
+  }
+  return `wam_${crypto.createHash('sha256').update(String(rawId || Date.now())).digest('hex').slice(0, 32)}`;
+}
+
+const ALLOWED_MEDIA_MIME_PREFIXES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/plain',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/amr',
+  'audio/webm',
+  'video/mp4',
+  'video/3gpp',
+];
+
+export function isAllowedWaMediaMime(mime: string): boolean {
+  const base = String(mime || '').split(';')[0].trim().toLowerCase();
+  return ALLOWED_MEDIA_MIME_PREFIXES.includes(base);
+}
+
+export async function sendWhatsAppTextMessage(params: {
+  to: string;
+  body: string;
+  replyToWamid?: string;
+  previewUrl?: boolean;
+}): Promise<{
+  ok: boolean;
+  wamid?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      errorCode: 'NOT_CONFIGURED',
+      errorMessage: 'WhatsApp Cloud API credentials are not configured on the server.',
+    };
+  }
+  const normalizedTo = normalizeWaPhone(params.to);
+  if (!normalizedTo) {
+    return { ok: false, errorCode: 'INVALID_PHONE', errorMessage: 'Invalid recipient phone number.' };
+  }
+  const body = String(params.body || '').trim().slice(0, 4096);
+  if (!body) {
+    return { ok: false, errorCode: 'EMPTY_BODY', errorMessage: 'Message text cannot be empty.' };
+  }
+
+  const payload: any = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: normalizedTo,
+    type: 'text',
+    text: {
+      preview_url: Boolean(params.previewUrl),
+      body,
+    },
+  };
+  if (params.replyToWamid && params.replyToWamid.trim()) {
+    payload.context = { message_id: params.replyToWamid.trim() };
+  }
+
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const code = String(data?.error?.code || resp.status);
+      const message = String(
+        data?.error?.error_data?.details || data?.error?.message || `Meta API HTTP ${resp.status}`
+      ).slice(0, 380);
+      return { ok: false, errorCode: code, errorMessage: message };
+    }
+    return { ok: true, wamid: String(data?.messages?.[0]?.id || '') };
+  } catch (err: any) {
+    return {
+      ok: false,
+      errorCode: 'NETWORK_ERROR',
+      errorMessage: String(err?.message || 'Network error sending message').slice(0, 380),
+    };
+  }
+}
+
+export async function uploadMediaToMeta(params: {
+  buffer: Buffer;
+  mimeType: string;
+  filename: string;
+}): Promise<{ ok: boolean; mediaId?: string; error?: string }> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return { ok: false, error: 'WhatsApp Cloud API credentials are not configured on the server.' };
+  }
+  const cleanMime = String(params.mimeType || '').split(';')[0].trim().toLowerCase();
+  if (!isAllowedWaMediaMime(cleanMime)) {
+    return { ok: false, error: `Unsupported file type: ${cleanMime || 'unknown'}` };
+  }
+
+  try {
+    const formData = new FormData();
+    formData.append('messaging_product', 'whatsapp');
+    formData.append('type', cleanMime);
+    const blob = new Blob([new Uint8Array(params.buffer)], { type: cleanMime });
+    const safeName = String(params.filename || 'attachment').replace(/[^\w.\-() ]+/g, '_').slice(0, 120);
+    formData.append('file', blob, safeName);
+
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/media`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.accessToken}` },
+      body: formData,
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.id) {
+      return {
+        ok: false,
+        error: String(data?.error?.message || `Media upload failed (HTTP ${resp.status})`).slice(0, 300),
+      };
+    }
+    return { ok: true, mediaId: String(data.id) };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Media upload network error').slice(0, 300) };
+  }
+}
+
+export async function sendWhatsAppMediaMessage(params: {
+  to: string;
+  mediaType: 'image' | 'document' | 'audio' | 'video';
+  mediaId: string;
+  caption?: string;
+  filename?: string;
+  replyToWamid?: string;
+}): Promise<{
+  ok: boolean;
+  wamid?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      errorCode: 'NOT_CONFIGURED',
+      errorMessage: 'WhatsApp Cloud API credentials are not configured on the server.',
+    };
+  }
+  const normalizedTo = normalizeWaPhone(params.to);
+  if (!normalizedTo) {
+    return { ok: false, errorCode: 'INVALID_PHONE', errorMessage: 'Invalid recipient phone number.' };
+  }
+  const mediaPayload: Record<string, any> = { id: String(params.mediaId || '').trim() };
+  if (params.caption && params.mediaType !== 'audio') {
+    mediaPayload.caption = String(params.caption).trim().slice(0, 1024);
+  }
+  if (params.filename && params.mediaType === 'document') {
+    mediaPayload.filename = String(params.filename).trim().slice(0, 160);
+  }
+
+  const payload: any = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: normalizedTo,
+    type: params.mediaType,
+    [params.mediaType]: mediaPayload,
+  };
+  if (params.replyToWamid && params.replyToWamid.trim()) {
+    payload.context = { message_id: params.replyToWamid.trim() };
+  }
+
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const code = String(data?.error?.code || resp.status);
+      const message = String(
+        data?.error?.error_data?.details || data?.error?.message || `Meta API HTTP ${resp.status}`
+      ).slice(0, 380);
+      return { ok: false, errorCode: code, errorMessage: message };
+    }
+    return { ok: true, wamid: String(data?.messages?.[0]?.id || '') };
+  } catch (err: any) {
+    return {
+      ok: false,
+      errorCode: 'NETWORK_ERROR',
+      errorMessage: String(err?.message || 'Network error sending media').slice(0, 380),
+    };
+  }
+}
+
+export async function downloadMediaFromMeta(mediaId: string): Promise<{
+  ok: boolean;
+  buffer?: Buffer;
+  mimeType?: string;
+  error?: string;
+  status?: number;
+}> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return { ok: false, status: 503, error: 'WhatsApp API not configured.' };
+  }
+  const cleanId = String(mediaId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleanId) {
+    return { ok: false, status: 400, error: 'Invalid media ID.' };
+  }
+
+  try {
+    const metaResp = await fetch(
+      `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cleanId)}`,
+      { headers: { Authorization: `Bearer ${cfg.accessToken}` } }
+    );
+    const metaData: any = await metaResp.json().catch(() => ({}));
+    if (!metaResp.ok || !metaData?.url) {
+      return {
+        ok: false,
+        status: metaResp.status || 404,
+        error: metaData?.error?.message || 'Media metadata not found.',
+      };
+    }
+
+    const downloadUrl = String(metaData.url);
+    if (!/^https:\/\/[a-z0-9.-]*facebook\.com\//i.test(downloadUrl) && !/^https:\/\/[a-z0-9.-]*fbcdn\.net\//i.test(downloadUrl) && !/^https:\/\/[a-z0-9.-]*whatsapp\.net\//i.test(downloadUrl)) {
+      return { ok: false, status: 400, error: 'Blocked unexpected media download host.' };
+    }
+
+    const fileResp = await fetch(downloadUrl, {
+      headers: { Authorization: `Bearer ${cfg.accessToken}` },
+    });
+    if (!fileResp.ok) {
+      return { ok: false, status: fileResp.status, error: 'Failed to download media bytes.' };
+    }
+    const rawMime = String(metaData.mime_type || fileResp.headers.get('content-type') || 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const arrayBuf = await fileResp.arrayBuffer();
+    if (arrayBuf.byteLength > 20 * 1024 * 1024) {
+      return { ok: false, status: 413, error: 'Media file exceeds size limit.' };
+    }
+    return {
+      ok: true,
+      buffer: Buffer.from(arrayBuf),
+      mimeType: rawMime,
+    };
+  } catch (err: any) {
+    return { ok: false, status: 500, error: String(err?.message || 'Media download error') };
+  }
+}
+
+export async function markWhatsAppMessageRead(wamid: string): Promise<{ ok: boolean; error?: string }> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) return { ok: false, error: 'WhatsApp API not configured.' };
+  const cleanId = String(wamid || '').trim();
+  if (!cleanId) return { ok: false, error: 'Missing message ID.' };
+
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        status: 'read',
+        message_id: cleanId,
+      }),
+    });
+    if (!resp.ok) {
+      const data: any = await resp.json().catch(() => ({}));
+      return { ok: false, error: data?.error?.message || `HTTP ${resp.status}` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Failed to mark read') };
+  }
+}
+
+export async function getWhatsAppBusinessProfile(): Promise<{
+  ok: boolean;
+  profile?: {
+    about: string;
+    address: string;
+    description: string;
+    email: string;
+    profilePictureUrl: string;
+    websites: string[];
+    vertical: string;
+  };
+  error?: string;
+}> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return { ok: false, error: 'WhatsApp Cloud API credentials are not configured on the server.' };
+  }
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/whatsapp_business_profile?fields=about,address,description,email,profile_picture_url,websites,vertical`;
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, error: data?.error?.message || `HTTP ${resp.status}` };
+    }
+    const row = Array.isArray(data?.data) ? data.data[0] || {} : {};
+    return {
+      ok: true,
+      profile: {
+        about: String(row.about || ''),
+        address: String(row.address || ''),
+        description: String(row.description || ''),
+        email: String(row.email || ''),
+        profilePictureUrl: String(row.profile_picture_url || ''),
+        websites: Array.isArray(row.websites) ? row.websites.map((w: any) => String(w || '')) : [],
+        vertical: String(row.vertical || 'OTHER'),
+      },
+    };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Failed to load business profile') };
+  }
+}
+
+export async function updateWhatsAppBusinessProfile(input: {
+  about?: string;
+  address?: string;
+  description?: string;
+  email?: string;
+  websites?: string[];
+  vertical?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.configured) {
+    return { ok: false, error: 'WhatsApp Cloud API credentials are not configured on the server.' };
+  }
+  const websites = Array.isArray(input.websites)
+    ? input.websites.map((w) => String(w || '').trim()).filter((w) => /^https?:\/\//i.test(w)).slice(0, 2)
+    : undefined;
+
+  const body: Record<string, any> = {
+    messaging_product: 'whatsapp',
+    ...(typeof input.about === 'string' ? { about: input.about.trim().slice(0, 139) } : {}),
+    ...(typeof input.address === 'string' ? { address: input.address.trim().slice(0, 256) } : {}),
+    ...(typeof input.description === 'string' ? { description: input.description.trim().slice(0, 512) } : {}),
+    ...(typeof input.email === 'string' ? { email: input.email.trim().slice(0, 128) } : {}),
+    ...(websites ? { websites } : {}),
+    ...(typeof input.vertical === 'string' && input.vertical.trim() ? { vertical: input.vertical.trim() } : {}),
+  };
+
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/whatsapp_business_profile`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      return { ok: false, error: data?.error?.message || `Failed to update profile (HTTP ${resp.status})` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Failed to update business profile') };
+  }
+}
+
+export async function upsertConversationWithIncrement(params: {
+  fs: WaFirestoreHelpers;
+  phone: string;
+  fields: Record<string, any>;
+  incrementUnread?: boolean;
+  authToken?: string;
+}): Promise<boolean> {
+  const { fs, phone, fields, incrementUnread, authToken } = params;
+  const docName = `projects/${fs.projectId}/databases/${fs.databaseId}/documents/wa_conversations/${phone}`;
+  const encodedFields: Record<string, any> = {};
+  const fieldPaths: string[] = [];
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined) {
+      encodedFields[k] = fs.encodeValue(v);
+      fieldPaths.push(k);
+    }
+  }
+  const writeOp: Record<string, any> = {
+    update: {
+      name: docName,
+      fields: encodedFields,
+    },
+    updateMask: { fieldPaths },
+  };
+  if (incrementUnread) {
+    writeOp.updateTransforms = [
+      { fieldPath: 'unreadCount', increment: { integerValue: '1' } },
+    ];
+  }
+
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents:commit?key=${fs.apiKey}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ writes: [writeOp] }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      console.error(`[WA CONV COMMIT ERROR] ${phone} (${resp.status}):`, errText.slice(0, 350));
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    console.error(`[WA CONV COMMIT EXCEPTION] ${phone}:`, err?.message || err);
+    return false;
+  }
+}
+
 export async function handleMetaWebhookEvents(params: {
   fs: WaFirestoreHelpers;
   payload: any;
-}): Promise<{ optOutsAdded: number; receiptsSaved: number }> {
+}): Promise<{ optOutsAdded: number; receiptsSaved: number; messagesSaved: number; autoRepliesSent: number }> {
   const { fs, payload } = params;
   let optOutsAdded = 0;
   let receiptsSaved = 0;
+  let messagesSaved = 0;
+  let autoRepliesSent = 0;
 
   const entries = Array.isArray(payload?.entry) ? payload.entry : [];
   for (const entry of entries) {
     const changes = Array.isArray(entry?.changes) ? entry.changes : [];
     for (const change of changes) {
       const val = change?.value || {};
+
+      // Map profile names from contacts array
+      const contactNames = new Map<string, string>();
+      const contacts = Array.isArray(val?.contacts) ? val.contacts : [];
+      for (const c of contacts) {
+        const waId = normalizeWaPhone(c?.wa_id);
+        const profileName = String(c?.profile?.name || '').trim();
+        if (waId && profileName) {
+          contactNames.set(waId, profileName.slice(0, 160));
+        }
+      }
 
       // 1. Delivery / Read / Failed Status Receipts
       const statuses = Array.isArray(val?.statuses) ? val.statuses : [];
@@ -838,26 +1366,129 @@ export async function handleMetaWebhookEvents(params: {
         receiptsSaved++;
       }
 
-      // 2. Incoming Replies & Opt-Out (English + Malayalam + Quick Reply button)
+      // 2. Incoming Replies, Media Messages & Opt-Out (English + Malayalam + Quick Reply button)
       const messages = Array.isArray(val?.messages) ? val.messages : [];
       for (const msg of messages) {
         const fromPhone = normalizeWaPhone(msg?.from);
         if (!fromPhone) continue;
+
+        const wamid = String(msg?.id || '').trim();
+        const msgId = sanitizeWaMessageId(wamid || `in_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+        const msgType = String(msg?.type || 'unknown').toLowerCase().slice(0, 40);
+        const msgTimestampSec = Number(msg?.timestamp);
+        const msgTimestamp = Number.isFinite(msgTimestampSec) && msgTimestampSec > 0
+          ? msgTimestampSec * 1000
+          : Date.now();
+        const now = Date.now();
+
         let textBody = '';
+        let previewText = '';
+        let mediaId = '';
+        let mediaMimeType = '';
+        let mediaFilename = '';
         let reason: 'reply_stop' | 'quick_reply_button' = 'reply_stop';
-        if (msg?.type === 'text') {
-          textBody = String(msg?.text?.body || '');
-        } else if (msg?.type === 'button') {
-          textBody = String(msg?.button?.text || msg?.button?.payload || '');
+
+        if (msgType === 'text') {
+          textBody = String(msg?.text?.body || '').slice(0, 4096);
+          previewText = textBody;
+        } else if (msgType === 'image') {
+          mediaId = String(msg?.image?.id || '').slice(0, 200);
+          mediaMimeType = String(msg?.image?.mime_type || 'image/jpeg').slice(0, 120);
+          textBody = String(msg?.image?.caption || '').slice(0, 4096);
+          previewText = textBody || 'Photo';
+        } else if (msgType === 'document') {
+          mediaId = String(msg?.document?.id || '').slice(0, 200);
+          mediaMimeType = String(msg?.document?.mime_type || 'application/pdf').slice(0, 120);
+          mediaFilename = String(msg?.document?.filename || 'Document').slice(0, 200);
+          textBody = String(msg?.document?.caption || '').slice(0, 4096);
+          previewText = textBody || mediaFilename || 'Document';
+        } else if (msgType === 'audio' || msgType === 'voice') {
+          mediaId = String(msg?.audio?.id || '').slice(0, 200);
+          mediaMimeType = String(msg?.audio?.mime_type || 'audio/ogg').slice(0, 120);
+          previewText = 'Voice message';
+        } else if (msgType === 'video') {
+          mediaId = String(msg?.video?.id || '').slice(0, 200);
+          mediaMimeType = String(msg?.video?.mime_type || 'video/mp4').slice(0, 120);
+          textBody = String(msg?.video?.caption || '').slice(0, 4096);
+          previewText = textBody || 'Video';
+        } else if (msgType === 'sticker') {
+          mediaId = String(msg?.sticker?.id || '').slice(0, 200);
+          mediaMimeType = String(msg?.sticker?.mime_type || 'image/webp').slice(0, 120);
+          previewText = 'Sticker';
+        } else if (msgType === 'location') {
+          const loc = msg?.location || {};
+          const locName = [loc.name, loc.address].filter(Boolean).join(', ');
+          textBody = locName
+            ? `Location: ${locName} (${loc.latitude}, ${loc.longitude})`
+            : `Location: ${loc.latitude}, ${loc.longitude}`;
+          previewText = locName || 'Shared location';
+        } else if (msgType === 'button') {
+          textBody = String(msg?.button?.text || msg?.button?.payload || '').slice(0, 4096);
+          previewText = textBody || 'Button reply';
           reason = 'quick_reply_button';
-        } else if (msg?.type === 'interactive' && msg?.interactive?.type === 'button_reply') {
-          textBody = String(msg?.interactive?.button_reply?.title || msg?.interactive?.button_reply?.id || '');
-          reason = 'quick_reply_button';
+        } else if (msgType === 'interactive') {
+          if (msg?.interactive?.type === 'button_reply') {
+            textBody = String(msg?.interactive?.button_reply?.title || msg?.interactive?.button_reply?.id || '').slice(0, 4096);
+            reason = 'quick_reply_button';
+          } else if (msg?.interactive?.type === 'list_reply') {
+            textBody = String(msg?.interactive?.list_reply?.title || msg?.interactive?.list_reply?.id || '').slice(0, 4096);
+          }
+          previewText = textBody || 'Interactive reply';
+        } else if (msgType === 'reaction') {
+          textBody = String(msg?.reaction?.emoji || '👍').slice(0, 20);
+          previewText = `Reacted ${textBody}`;
+        } else {
+          previewText = `Unsupported message (${msgType})`;
         }
 
-        if (textBody && isOptOutMessage(textBody)) {
+        const replyToWamid = String(msg?.context?.id || '').slice(0, 200);
+        const profileName = contactNames.get(fromPhone);
+        const convProof = fs.generateProof(`wa_conv:${fromPhone}:${now}`);
+
+        // Write parent conversation FIRST so the Firestore Master Gate exists() check succeeds
+        const convOk = await upsertConversationWithIncrement({
+          fs,
+          phone: fromPhone,
+          incrementUnread: true,
+          fields: {
+            phone: fromPhone,
+            ...(profileName ? { contactName: profileName } : {}),
+            status: 'open',
+            archived: false,
+            lastMessageText: previewText.slice(0, 480),
+            lastMessageType: msgType,
+            lastMessageDirection: 'in',
+            lastMessageStatus: 'delivered',
+            lastMessageAt: msgTimestamp,
+            lastInboundAt: msgTimestamp,
+            serverProof: convProof,
+            updatedAt: now,
+          },
+        });
+
+        if (convOk) {
+          const msgProof = fs.generateProof(`wa_msg:${fromPhone}:${msgId}:${now}`);
+          await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, msgId, {
+            id: msgId,
+            phone: fromPhone,
+            ...(wamid ? { wamid: wamid.slice(0, 200) } : {}),
+            direction: 'in',
+            type: msgType,
+            body: textBody,
+            ...(mediaId ? { mediaId } : {}),
+            ...(mediaMimeType ? { mediaMimeType } : {}),
+            ...(mediaFilename ? { mediaFilename } : {}),
+            ...(replyToWamid ? { replyToWamid } : {}),
+            status: 'delivered',
+            serverProof: msgProof,
+            timestamp: msgTimestamp,
+          });
+          messagesSaved++;
+        }
+
+        const isOptOut = Boolean(textBody && isOptOutMessage(textBody));
+        if (isOptOut) {
           recordServerOptOutInMemory(fromPhone);
-          const now = Date.now();
           const proof = fs.generateProof(`wa_optout:${fromPhone}:${now}`);
           await fs.updateDoc('wa_opt_outs', fromPhone, {
             phone: fromPhone,
@@ -867,10 +1498,46 @@ export async function handleMetaWebhookEvents(params: {
             optedOutAt: now,
           });
           optOutsAdded++;
+          continue;
+        }
+
+        // Greeting / Away auto-reply (cooldown 12h per number to avoid loops/spam)
+        const ar = autoReplyConfigCache;
+        const lastSent = lastAutoReplySentAt.get(fromPhone) || 0;
+        if ((ar.greetingEnabled || ar.awayEnabled) && now - lastSent > 12 * 60 * 60 * 1000) {
+          const inHours = isWithinBusinessHoursIst(ar.hoursStart, ar.hoursEnd, now);
+          const replyText = !inHours && ar.awayEnabled && ar.awayText.trim()
+            ? ar.awayText.trim()
+            : ar.greetingEnabled && ar.greetingText.trim()
+            ? ar.greetingText.trim()
+            : '';
+
+          if (replyText) {
+            const autoRes = await sendWhatsAppTextMessage({ to: fromPhone, body: replyText });
+            if (autoRes.ok) {
+              lastAutoReplySentAt.set(fromPhone, now);
+              autoRepliesSent++;
+              const autoMsgId = sanitizeWaMessageId(autoRes.wamid || `auto_${now}`);
+              const autoProof = fs.generateProof(`wa_msg:${fromPhone}:${autoMsgId}:${now}`);
+              await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, autoMsgId, {
+                id: autoMsgId,
+                phone: fromPhone,
+                ...(autoRes.wamid ? { wamid: autoRes.wamid.slice(0, 200) } : {}),
+                direction: 'out',
+                type: 'text',
+                body: replyText.slice(0, 4096),
+                status: 'sent',
+                sentBy: 'Auto-Reply',
+                serverProof: autoProof,
+                timestamp: Date.now(),
+              });
+            }
+          }
         }
       }
     }
   }
 
-  return { optOutsAdded, receiptsSaved };
+  return { optOutsAdded, receiptsSaved, messagesSaved, autoRepliesSent };
 }
+

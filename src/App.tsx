@@ -96,6 +96,7 @@ const AdminStoreManagement = lazyWithRetry(() => import('./pages/store/AdminStor
 const VendorDashboard = lazyWithRetry(() => import('./pages/store/VendorDashboard').then((m) => ({ default: m.VendorDashboard })));
 const PartnerStore = lazyWithRetry(() => import('./pages/store/PartnerStore').then((m) => ({ default: m.PartnerStore })));
 const MasterAdmin = lazyWithRetry(() => import('./pages/MasterAdmin').then((m) => ({ default: m.MasterAdmin })));
+const AdminWhatsAppInbox = lazyWithRetry(() => import('./pages/AdminWhatsAppInbox').then((m) => ({ default: m.AdminWhatsAppInbox })));
 const DeviceAuth = lazyWithRetry(() => import('./pages/DeviceAuth'));
 const DesktopLoginModal = lazyWithRetry(() => import('./components/DesktopLoginModal'));
 
@@ -237,8 +238,11 @@ function AppContent() {
     }
   };
 
+  const isWhatsAppInbox = location.pathname.startsWith('/admin/whatsapp');
+
   return (
-    <div className="min-h-screen bg-[#f8f9fb] flex flex-col font-sans text-slate-900 antialiased w-full overflow-x-hidden">
+    <div className={isWhatsAppInbox ? 'h-[100dvh] w-full overflow-hidden flex flex-col font-sans text-slate-900 antialiased' : 'min-h-screen bg-[#f8f9fb] flex flex-col font-sans text-slate-900 antialiased w-full overflow-x-hidden'}>
+      {!isWhatsAppInbox && (
       <header className="bg-white border-b border-slate-200 sticky top-0 z-50 w-full">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
           <Link to="/" className="text-base font-bold tracking-tight text-slate-900 flex items-center gap-2 shrink-0 whitespace-nowrap">
@@ -338,6 +342,7 @@ function AppContent() {
           </div>
         </div>
       </header>
+      )}
 
       {/* Cross-Device / Desktop Gmail Login Modal (lazy-loaded only when opened) */}
       {showDesktopLogin && (
@@ -354,11 +359,19 @@ function AppContent() {
         </Suspense>
       )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-8 relative z-0 overflow-x-hidden">
+      <main className={isWhatsAppInbox ? 'flex-1 w-full h-[100dvh] overflow-hidden relative z-0' : 'flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-8 relative z-0 overflow-x-hidden'}>
         <Suspense fallback={<RouteLoader />}>
           <Routes>
             <Route path="/" element={<Home />} />
             <Route path="/tools" element={<Tools />} />
+            <Route
+              path="/admin/whatsapp"
+              element={
+                <AdminProtectedGuard user={user}>
+                  <AdminWhatsAppInbox user={user} />
+                </AdminProtectedGuard>
+              }
+            />
             <Route
               path="/admin"
               element={
@@ -414,6 +427,7 @@ function AppContent() {
         </Suspense>
       </main>
 
+      {!isWhatsAppInbox && (
       <footer className="bg-white border-t border-slate-200 mt-auto py-4">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row justify-between items-center gap-2 text-xs text-slate-500">
           <span>&copy; {new Date().getFullYear()} EaziPrints</span>
@@ -435,7 +449,8 @@ function AppContent() {
           </div>
         </div>
       </footer>
-      <CookieConsentBanner />
+      )}
+      {!isWhatsAppInbox && <CookieConsentBanner />}
     </div>
   );
 }

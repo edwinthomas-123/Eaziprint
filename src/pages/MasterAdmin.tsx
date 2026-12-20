@@ -5,7 +5,7 @@ import {
   Settings, RefreshCw, Search, CheckCircle2, XCircle, AlertTriangle, 
   ExternalLink, Eye, Edit, Trash2, Plus, ArrowRight, Printer, 
   CreditCard, Sparkles, Megaphone, Lock, ChevronRight, Check, Ban, ShoppingCart, MapPin, Clock,
-  Mail, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning
+  Mail, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning, MessageCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
@@ -959,6 +959,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/admin/whatsapp"
+            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-xs flex items-center gap-1.5"
+            title="Open full-screen WhatsApp Business Inbox"
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>Open WhatsApp</span>
+          </Link>
+
           <Link
             to="/store"
             className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition border border-slate-700 flex items-center gap-1.5"

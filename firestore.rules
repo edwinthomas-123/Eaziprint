@@ -383,6 +383,95 @@ service cloud.firestore {
         data.updatedAt is number;
     }
 
+    function isValidWaConversationPayload(data, phone) {
+      return data.keys().hasAll(['phone', 'status', 'lastMessageAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'phone', 'contactName', 'shopName', 'city', 'status', 'pinned', 'archived',
+          'unreadCount', 'lastMessageText', 'lastMessageType', 'lastMessageDirection',
+          'lastMessageStatus', 'lastMessageAt', 'lastInboundAt', 'labels', 'notes',
+          'serverProof', 'updatedAt'
+        ]) &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 160)) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        data.status is string && data.status in ['open', 'pending', 'resolved', 'snoozed'] &&
+        (!('pinned' in data) || data.pinned is bool) &&
+        (!('archived' in data) || data.archived is bool) &&
+        (!('unreadCount' in data) || (data.unreadCount is number && data.unreadCount >= 0 && data.unreadCount <= 100000)) &&
+        (!('lastMessageText' in data) || (data.lastMessageText is string && data.lastMessageText.size() <= 500)) &&
+        (!('lastMessageType' in data) || (data.lastMessageType is string && data.lastMessageType.size() <= 40)) &&
+        (!('lastMessageDirection' in data) || (data.lastMessageDirection is string && data.lastMessageDirection in ['in', 'out', 'note'])) &&
+        (!('lastMessageStatus' in data) || (data.lastMessageStatus is string && data.lastMessageStatus.size() <= 40)) &&
+        data.lastMessageAt is number &&
+        (!('lastInboundAt' in data) || data.lastInboundAt is number) &&
+        (!('labels' in data) || (data.labels is list && data.labels.size() <= 15 && (data.labels.size() == 0 || data.labels[0] is string))) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000)) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.updatedAt is number;
+    }
+
+    function isValidWaMessagePayload(data, phone, msgId) {
+      return data.keys().hasAll(['id', 'phone', 'direction', 'type', 'timestamp']) &&
+        data.keys().hasOnly([
+          'id', 'phone', 'wamid', 'direction', 'type', 'body',
+          'mediaId', 'mediaMimeType', 'mediaFilename', 'mediaUrl',
+          'templateName', 'templateLanguage', 'replyToWamid', 'replyToPreview',
+          'status', 'errorCode', 'errorMessage', 'sentBy', 'serverProof', 'timestamp'
+        ]) &&
+        data.id is string && data.id == msgId && data.id.size() <= 128 &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        (!('wamid' in data) || (data.wamid is string && data.wamid.size() <= 200)) &&
+        data.direction is string && data.direction in ['in', 'out', 'note'] &&
+        data.type is string && data.type.size() <= 40 &&
+        (!('body' in data) || (data.body is string && data.body.size() <= 4096)) &&
+        (!('mediaId' in data) || (data.mediaId is string && data.mediaId.size() <= 200)) &&
+        (!('mediaMimeType' in data) || (data.mediaMimeType is string && data.mediaMimeType.size() <= 120)) &&
+        (!('mediaFilename' in data) || (data.mediaFilename is string && data.mediaFilename.size() <= 200)) &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000)) &&
+        (!('templateName' in data) || (data.templateName is string && data.templateName.size() <= 160)) &&
+        (!('templateLanguage' in data) || (data.templateLanguage is string && data.templateLanguage.size() <= 20)) &&
+        (!('replyToWamid' in data) || (data.replyToWamid is string && data.replyToWamid.size() <= 200)) &&
+        (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 240)) &&
+        (!('status' in data) || (data.status is string && data.status in ['pending', 'sent', 'delivered', 'read', 'failed'])) &&
+        (!('errorCode' in data) || (data.errorCode is string && data.errorCode.size() <= 40)) &&
+        (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400)) &&
+        (!('sentBy' in data) || (data.sentBy is string && data.sentBy.size() <= 200)) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.timestamp is number;
+    }
+
+    function isValidWaQuickReplyPayload(data, replyId) {
+      return data.keys().hasAll(['id', 'shortcut', 'body', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'shortcut', 'title', 'body', 'language', 'updatedAt']) &&
+        data.id is string && data.id == replyId && data.id.size() <= 80 &&
+        data.shortcut is string && data.shortcut.size() >= 1 && data.shortcut.size() <= 40 &&
+        (!('title' in data) || (data.title is string && data.title.size() <= 120)) &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 2000 &&
+        (!('language' in data) || (data.language is string && data.language.size() <= 16)) &&
+        data.updatedAt is number;
+    }
+
+    function isValidWaLabelPayload(data, labelId) {
+      return data.keys().hasAll(['id', 'name', 'color', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'name', 'color', 'createdAt']) &&
+        data.id is string && data.id == labelId && data.id.size() <= 80 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.color is string && data.color.size() >= 3 && data.color.size() <= 24 &&
+        data.createdAt is number;
+    }
+
+    function isValidWaBusinessSettingsPayload(data) {
+      return data.keys().hasOnly(['greetingEnabled', 'greetingText', 'awayEnabled', 'awayText', 'hoursStart', 'hoursEnd', 'updatedAt']) &&
+        (!('greetingEnabled' in data) || data.greetingEnabled is bool) &&
+        (!('greetingText' in data) || (data.greetingText is string && data.greetingText.size() <= 1500)) &&
+        (!('awayEnabled' in data) || data.awayEnabled is bool) &&
+        (!('awayText' in data) || (data.awayText is string && data.awayText.size() <= 1500)) &&
+        (!('hoursStart' in data) || (data.hoursStart is string && data.hoursStart.size() <= 10)) &&
+        (!('hoursEnd' in data) || (data.hoursEnd is string && data.hoursEnd.size() <= 10)) &&
+        (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
     // =====================================================
     // SHOPS COLLECTION
     // =====================================================
@@ -833,6 +922,59 @@ service cloud.firestore {
         )
       );
       allow delete: if isValidId(receiptId) && isSuperAdmin();
+    }
+
+    match /wa_conversations/{phone} {
+      allow get: if isValidWaPhone(phone) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidWaPhone(phone) && isValidWaConversationPayload(incoming(), phone) && (
+        isSuperAdmin() || (
+          !isAuthenticated() &&
+          'serverProof' in incoming() &&
+          incoming().serverProof is string &&
+          incoming().serverProof.size() == 64
+        )
+      );
+      allow delete: if isValidWaPhone(phone) && isSuperAdmin();
+
+      match /messages/{msgId} {
+        allow get: if isValidWaPhone(phone) && isValidId(msgId) && isSuperAdmin() &&
+          exists(/databases/$(database)/documents/wa_conversations/$(phone));
+        allow list: if isValidWaPhone(phone) && isSuperAdmin() &&
+          exists(/databases/$(database)/documents/wa_conversations/$(phone));
+        allow create, update: if isValidWaPhone(phone) && isValidId(msgId) &&
+          exists(/databases/$(database)/documents/wa_conversations/$(phone)) &&
+          isValidWaMessagePayload(incoming(), phone, msgId) && (
+            isSuperAdmin() || (
+              !isAuthenticated() &&
+              'serverProof' in incoming() &&
+              incoming().serverProof is string &&
+              incoming().serverProof.size() == 64
+            )
+          );
+        allow delete: if isValidWaPhone(phone) && isValidId(msgId) && isSuperAdmin();
+      }
+    }
+
+    match /wa_quick_replies/{replyId} {
+      allow get: if isValidId(replyId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(replyId) && isSuperAdmin() && isValidWaQuickReplyPayload(incoming(), replyId);
+      allow delete: if isValidId(replyId) && isSuperAdmin();
+    }
+
+    match /wa_labels/{labelId} {
+      allow get: if isValidId(labelId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(labelId) && isSuperAdmin() && isValidWaLabelPayload(incoming(), labelId);
+      allow delete: if isValidId(labelId) && isSuperAdmin();
+    }
+
+    match /wa_business_settings/{docId} {
+      allow get: if isValidId(docId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidId(docId) && isSuperAdmin() && isValidWaBusinessSettingsPayload(incoming());
+      allow delete: if isValidId(docId) && isSuperAdmin();
     }
 
     // =====================================================

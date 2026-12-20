@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import * as XLSX from 'xlsx';
 import toast from 'react-hot-toast';
 import {
@@ -10,6 +11,7 @@ import {
   Download,
   FileSpreadsheet,
   Loader2,
+  MessageCircle,
   Pause,
   Play,
   Plus,
@@ -779,7 +781,14 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link
+              to="/admin/whatsapp"
+              className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap"
+            >
+              <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Open WhatsApp</span>
+            </Link>
             <button
               type="button"
               onClick={() => {

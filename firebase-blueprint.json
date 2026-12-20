@@ -397,6 +397,99 @@
         "updatedAt": { "type": "number" }
       },
       "required": ["wamid", "status", "updatedAt"]
+    },
+    "WaConversation": {
+      "title": "WaConversation",
+      "description": "WhatsApp Business inbox conversation thread keyed by normalized E.164 phone",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "contactName": { "type": "string", "maxLength": 160 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["open", "pending", "resolved", "snoozed"] },
+        "pinned": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "unreadCount": { "type": "number" },
+        "lastMessageText": { "type": "string", "maxLength": 500 },
+        "lastMessageType": { "type": "string", "maxLength": 40 },
+        "lastMessageDirection": { "type": "string", "enum": ["in", "out", "note"] },
+        "lastMessageStatus": { "type": "string", "maxLength": 40 },
+        "lastMessageAt": { "type": "number" },
+        "lastInboundAt": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["phone", "status", "lastMessageAt", "updatedAt"]
+    },
+    "WaMessage": {
+      "title": "WaMessage",
+      "description": "Individual message or internal private note inside a WhatsApp conversation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "wamid": { "type": "string", "maxLength": 200 },
+        "direction": { "type": "string", "enum": ["in", "out", "note"] },
+        "type": { "type": "string", "maxLength": 40 },
+        "body": { "type": "string", "maxLength": 4096 },
+        "mediaId": { "type": "string", "maxLength": 200 },
+        "mediaMimeType": { "type": "string", "maxLength": 120 },
+        "mediaFilename": { "type": "string", "maxLength": 200 },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "templateName": { "type": "string", "maxLength": 160 },
+        "templateLanguage": { "type": "string", "maxLength": 20 },
+        "replyToWamid": { "type": "string", "maxLength": 200 },
+        "replyToPreview": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["pending", "sent", "delivered", "read", "failed"] },
+        "errorCode": { "type": "string", "maxLength": 40 },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "sentBy": { "type": "string", "maxLength": 200 },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "phone", "direction", "type", "timestamp"]
+    },
+    "WaQuickReply": {
+      "title": "WaQuickReply",
+      "description": "Saved WhatsApp Business quick reply shortcut",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80 },
+        "shortcut": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 2000 },
+        "language": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "shortcut", "body", "updatedAt"]
+    },
+    "WaLabel": {
+      "title": "WaLabel",
+      "description": "Customizable color-coded WhatsApp Business chat label",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "maxLength": 60 },
+        "color": { "type": "string", "maxLength": 24 },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "name", "color", "createdAt"]
+    },
+    "WaBusinessSettings": {
+      "title": "WaBusinessSettings",
+      "description": "Admin-only WhatsApp greeting and away auto-reply rules",
+      "type": "object",
+      "properties": {
+        "greetingEnabled": { "type": "boolean" },
+        "greetingText": { "type": "string", "maxLength": 1500 },
+        "awayEnabled": { "type": "boolean" },
+        "awayText": { "type": "string", "maxLength": 1500 },
+        "hoursStart": { "type": "string", "maxLength": 10 },
+        "hoursEnd": { "type": "string", "maxLength": 10 },
+        "updatedAt": { "type": "number" }
+      }
     }
   },
   "firestore": {
@@ -491,6 +584,26 @@
     "wa_message_receipts/{receiptId}": {
       "schema": "WaMessageReceipt",
       "description": "Signed Meta webhook status receipts for reconciliation"
+    },
+    "wa_conversations/{phone}": {
+      "schema": "WaConversation",
+      "description": "WhatsApp Business inbox conversation list"
+    },
+    "wa_conversations/{phone}/messages/{msgId}": {
+      "schema": "WaMessage",
+      "description": "Messages and internal notes inside a WhatsApp conversation"
+    },
+    "wa_quick_replies/{replyId}": {
+      "schema": "WaQuickReply",
+      "description": "Saved WhatsApp Business quick reply shortcuts"
+    },
+    "wa_labels/{labelId}": {
+      "schema": "WaLabel",
+      "description": "Customizable WhatsApp Business chat labels"
+    },
+    "wa_business_settings/{docId}": {
+      "schema": "WaBusinessSettings",
+      "description": "Admin-only WhatsApp greeting and away automation settings"
     }
   }
 }

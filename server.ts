@@ -32,6 +32,18 @@ import {
   getWhatsAppStatus,
   syncTemplatesFromMeta,
   sendWhatsAppTemplateMessage,
+  sendWhatsAppTextMessage,
+  uploadMediaToMeta,
+  sendWhatsAppMediaMessage,
+  downloadMediaFromMeta,
+  markWhatsAppMessageRead,
+  getWhatsAppBusinessProfile,
+  updateWhatsAppBusinessProfile,
+  getAutoReplyConfig,
+  setAutoReplyConfig,
+  isAllowedWaMediaMime,
+  sanitizeWaMessageId,
+  upsertConversationWithIncrement,
   verifyMetaWebhookSignature,
   runCampaignWorker,
   controlCampaignWorker,
@@ -6329,6 +6341,354 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  const waMediaUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 16 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      if (isAllowedWaMediaMime(file.mimetype)) {
+        cb(null, true);
+      } else {
+        cb(new Error(`Unsupported media type: ${file.mimetype}`));
+      }
+    },
+  });
+
+  app.post('/api/admin/whatsapp/send-text', async (req: any, res) => {
+    try {
+      const { to, body, replyToWamid, replyToPreview, contactName } = req.body || {};
+      const phone = normalizeWaPhone(to);
+      if (!phone) {
+        return res.status(400).json({ success: false, error: 'Valid phone number is required.' });
+      }
+      const cleanBody = String(body || '').trim().slice(0, 4096);
+      if (!cleanBody) {
+        return res.status(400).json({ success: false, error: 'Message text cannot be empty.' });
+      }
+
+      const result = await sendWhatsAppTextMessage({
+        to: phone,
+        body: cleanBody,
+        replyToWamid: typeof replyToWamid === 'string' ? replyToWamid : undefined,
+      });
+      if (!result.ok) {
+        return res.status(400).json({
+          success: false,
+          errorCode: result.errorCode,
+          error: result.errorMessage || 'Failed to send WhatsApp message.',
+        });
+      }
+
+      const now = Date.now();
+      const msgId = sanitizeWaMessageId(result.wamid || `out_${now}_${Math.random().toString(36).slice(2, 7)}`);
+      const fsHelpers = getWaFirestoreHelpers();
+      const sentBy = String(req.user?.email || 'Admin').slice(0, 120);
+
+      await upsertConversationWithIncrement({
+        fs: fsHelpers,
+        phone,
+        authToken: req.authToken,
+        fields: {
+          phone,
+          ...(contactName ? { contactName: String(contactName).slice(0, 160) } : {}),
+          status: 'open',
+          archived: false,
+          unreadCount: 0,
+          lastMessageText: cleanBody.slice(0, 480),
+          lastMessageType: 'text',
+          lastMessageDirection: 'out',
+          lastMessageStatus: 'sent',
+          lastMessageAt: now,
+          updatedAt: now,
+        },
+      });
+
+      await fsHelpers.updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(result.wamid ? { wamid: result.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: 'text',
+          body: cleanBody,
+          ...(replyToWamid ? { replyToWamid: String(replyToWamid).slice(0, 200) } : {}),
+          ...(replyToPreview ? { replyToPreview: String(replyToPreview).slice(0, 240) } : {}),
+          status: 'sent',
+          sentBy,
+          timestamp: now,
+        },
+        req.authToken
+      );
+
+      res.json({ success: true, wamid: result.wamid, msgId, phone, timestamp: now });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send message' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/send-media', waMediaUpload.single('file'), async (req: any, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ success: false, error: 'Please select a file to send.' });
+      }
+      const phone = normalizeWaPhone(req.body?.to);
+      if (!phone) {
+        return res.status(400).json({ success: false, error: 'Valid recipient phone is required.' });
+      }
+      const mime = String(file.mimetype || '').toLowerCase();
+      let mediaType: 'image' | 'document' | 'audio' | 'video' = 'document';
+      if (mime.startsWith('image/')) mediaType = 'image';
+      else if (mime.startsWith('audio/')) mediaType = 'audio';
+      else if (mime.startsWith('video/')) mediaType = 'video';
+
+      const uploadRes = await uploadMediaToMeta({
+        buffer: file.buffer,
+        mimeType: mime,
+        filename: file.originalname || 'attachment',
+      });
+      if (!uploadRes.ok || !uploadRes.mediaId) {
+        return res.status(400).json({ success: false, error: uploadRes.error || 'Media upload failed.' });
+      }
+
+      const caption = typeof req.body?.caption === 'string' ? req.body.caption.trim().slice(0, 1024) : '';
+      const replyToWamid = typeof req.body?.replyToWamid === 'string' ? req.body.replyToWamid.trim() : undefined;
+      const sendRes = await sendWhatsAppMediaMessage({
+        to: phone,
+        mediaType,
+        mediaId: uploadRes.mediaId,
+        caption,
+        filename: file.originalname,
+        replyToWamid,
+      });
+      if (!sendRes.ok) {
+        return res.status(400).json({
+          success: false,
+          errorCode: sendRes.errorCode,
+          error: sendRes.errorMessage || 'Failed to send media message.',
+        });
+      }
+
+      const now = Date.now();
+      const msgId = sanitizeWaMessageId(sendRes.wamid || `outm_${now}_${Math.random().toString(36).slice(2, 7)}`);
+      const fsHelpers = getWaFirestoreHelpers();
+      const sentBy = String(req.user?.email || 'Admin').slice(0, 120);
+      const previewText = caption || (mediaType === 'image' ? 'Photo' : mediaType === 'audio' ? 'Voice message' : mediaType === 'video' ? 'Video' : file.originalname || 'Document');
+
+      await upsertConversationWithIncrement({
+        fs: fsHelpers,
+        phone,
+        authToken: req.authToken,
+        fields: {
+          phone,
+          status: 'open',
+          archived: false,
+          unreadCount: 0,
+          lastMessageText: previewText.slice(0, 480),
+          lastMessageType: mediaType,
+          lastMessageDirection: 'out',
+          lastMessageStatus: 'sent',
+          lastMessageAt: now,
+          updatedAt: now,
+        },
+      });
+
+      await fsHelpers.updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: mediaType,
+          body: caption,
+          mediaId: uploadRes.mediaId,
+          mediaMimeType: mime.slice(0, 120),
+          mediaFilename: String(file.originalname || 'attachment').slice(0, 200),
+          ...(replyToWamid ? { replyToWamid: replyToWamid.slice(0, 200) } : {}),
+          status: 'sent',
+          sentBy,
+          timestamp: now,
+        },
+        req.authToken
+      );
+
+      res.json({ success: true, wamid: sendRes.wamid, msgId, mediaId: uploadRes.mediaId, mediaType, timestamp: now });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to send media' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/send-template-inbox', async (req: any, res) => {
+    try {
+      const { to, templateName, templateLanguage, bodyParams, previewText, headerMediaUrl, headerFormat, contactName } = req.body || {};
+      const phone = normalizeWaPhone(to);
+      if (!phone || !templateName) {
+        return res.status(400).json({ success: false, error: 'Recipient phone and template name are required.' });
+      }
+      const sendRes = await sendWhatsAppTemplateMessage({
+        to: phone,
+        templateName: String(templateName).trim(),
+        templateLanguage: String(templateLanguage || 'en').trim(),
+        bodyParams: Array.isArray(bodyParams) ? bodyParams.map((p: any) => String(p ?? '')) : [],
+        headerMediaUrl: typeof headerMediaUrl === 'string' ? headerMediaUrl : '',
+        headerFormat: typeof headerFormat === 'string' ? headerFormat : 'NONE',
+      });
+      if (!sendRes.ok) {
+        return res.status(400).json({
+          success: false,
+          errorCode: sendRes.errorCode,
+          error: sendRes.errorMessage || 'Failed to send template message.',
+        });
+      }
+      const now = Date.now();
+      const msgId = sanitizeWaMessageId(sendRes.wamid || `outt_${now}_${Math.random().toString(36).slice(2, 7)}`);
+      const bodyStr = String(previewText || `Template: ${templateName}`).slice(0, 4096);
+      const fsHelpers = getWaFirestoreHelpers();
+
+      await upsertConversationWithIncrement({
+        fs: fsHelpers,
+        phone,
+        authToken: req.authToken,
+        fields: {
+          phone,
+          ...(contactName ? { contactName: String(contactName).slice(0, 160) } : {}),
+          status: 'open',
+          archived: false,
+          unreadCount: 0,
+          lastMessageText: bodyStr.slice(0, 480),
+          lastMessageType: 'template',
+          lastMessageDirection: 'out',
+          lastMessageStatus: 'sent',
+          lastMessageAt: now,
+          updatedAt: now,
+        },
+      });
+
+      await fsHelpers.updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: 'template',
+          body: bodyStr,
+          templateName: String(templateName).slice(0, 160),
+          templateLanguage: String(templateLanguage || 'en').slice(0, 20),
+          status: 'sent',
+          sentBy: String(req.user?.email || 'Admin').slice(0, 120),
+          timestamp: now,
+        },
+        req.authToken
+      );
+
+      res.json({ success: true, wamid: sendRes.wamid, msgId, phone, timestamp: now });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send template' });
+    }
+  });
+
+  app.get('/api/admin/whatsapp/media/:mediaId', async (req: any, res) => {
+    try {
+      const mediaId = String(req.params.mediaId || '').trim();
+      const dl = await downloadMediaFromMeta(mediaId);
+      if (!dl.ok || !dl.buffer) {
+        return res.status(dl.status || 404).json({ success: false, error: dl.error || 'Media not found' });
+      }
+      res.setHeader('Content-Type', dl.mimeType || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.send(dl.buffer);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Media proxy failed' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/mark-read', async (req: any, res) => {
+    try {
+      const { wamid, phone } = req.body || {};
+      const normPhone = normalizeWaPhone(phone);
+      const tasks: Array<Promise<any>> = [];
+      if (wamid) tasks.push(markWhatsAppMessageRead(String(wamid)));
+      if (normPhone) {
+        const fsHelpers = getWaFirestoreHelpers();
+        tasks.push(
+          fsHelpers.updateDoc(
+            'wa_conversations',
+            normPhone,
+            { unreadCount: 0, updatedAt: Date.now() },
+            req.authToken
+          )
+        );
+      }
+      await Promise.all(tasks);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to mark conversation read' });
+    }
+  });
+
+  app.get('/api/admin/whatsapp/business-profile', async (_req, res) => {
+    try {
+      const result = await getWhatsAppBusinessProfile();
+      if (!result.ok) {
+        return res.status(400).json({ success: false, error: result.error });
+      }
+      res.json({ success: true, profile: result.profile });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load business profile' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/business-profile', async (req, res) => {
+    try {
+      const { about, address, description, email, websites, vertical } = req.body || {};
+      const result = await updateWhatsAppBusinessProfile({
+        about,
+        address,
+        description,
+        email,
+        websites,
+        vertical,
+      });
+      if (!result.ok) {
+        return res.status(400).json({ success: false, error: result.error });
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to update business profile' });
+    }
+  });
+
+  app.get('/api/admin/whatsapp/automation', async (req: any, res) => {
+    try {
+      const fsHelpers = getWaFirestoreHelpers();
+      const docData = await fsHelpers.getDoc('wa_business_settings', 'default', req.authToken);
+      if (docData) {
+        const merged = setAutoReplyConfig(docData);
+        return res.json({ success: true, config: merged });
+      }
+      res.json({ success: true, config: getAutoReplyConfig() });
+    } catch {
+      res.json({ success: true, config: getAutoReplyConfig() });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/automation', async (req: any, res) => {
+    try {
+      const updated = setAutoReplyConfig(req.body || {});
+      const fsHelpers = getWaFirestoreHelpers();
+      await fsHelpers.updateDoc('wa_business_settings', 'default', updated, req.authToken);
+      res.json({ success: true, config: updated });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to save automation settings' });
+    }
+  });
+
   // Meta Webhook Verification (GET)
   app.get('/api/webhooks/whatsapp', (req, res) => {
     const cfg = getWhatsAppEnvConfig();
@@ -6359,7 +6719,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         payload: req.body,
       });
       console.log(
-        `[WA WEBHOOK] Processed event: ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s)`
+        `[WA WEBHOOK] Processed event: ${outcome.messagesSaved} msg(s), ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s), ${outcome.autoRepliesSent} auto-reply(s)`
       );
       return res.status(200).send('EVENT_RECEIVED');
     } catch (err: any) {
