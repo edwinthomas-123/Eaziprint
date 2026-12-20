@@ -45,6 +45,10 @@ import {
   sanitizeWaMessageId,
   upsertConversationWithIncrement,
   verifyMetaWebhookSignature,
+  recordWebhookDiagnostic,
+  getRecentWebhookDiagnostics,
+  getWabaSubscribedApps,
+  subscribeAppToWaba,
   runCampaignWorker,
   controlCampaignWorker,
   isCampaignWorkerRunning,
@@ -1302,6 +1306,7 @@ export function createApiApp(): express.Express {
     limit: '50mb',
     verify: (req: any, _res, buf) => {
       req.rawBody = buf.toString('utf8');
+      req.rawBodyBuffer = Buffer.from(buf);
     }
   }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
@@ -6689,40 +6694,122 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  app.get('/api/admin/whatsapp/diagnostics', async (_req, res) => {
+    try {
+      const cfg = getWhatsAppEnvConfig();
+      const [status, subscribedApps] = await Promise.all([
+        getWhatsAppStatus(),
+        getWabaSubscribedApps(),
+      ]);
+      res.json({
+        success: true,
+        env: {
+          WHATSAPP_ACCESS_TOKEN: Boolean(cfg.accessToken),
+          WHATSAPP_PHONE_NUMBER_ID: Boolean(cfg.phoneNumberId),
+          WHATSAPP_BUSINESS_ACCOUNT_ID: Boolean(cfg.businessAccountId),
+          WHATSAPP_WEBHOOK_VERIFY_TOKEN: Boolean(cfg.verifyToken),
+          WHATSAPP_APP_SECRET: Boolean(cfg.appSecret),
+        },
+        status,
+        subscribedApps,
+        recentWebhookEvents: getRecentWebhookDiagnostics(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to run diagnostics' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/subscribe-app', async (_req, res) => {
+    try {
+      const result = await subscribeAppToWaba();
+      if (!result.ok) {
+        return res.status(400).json({ success: false, error: result.error });
+      }
+      const subscribedApps = await getWabaSubscribedApps();
+      res.json({ success: true, subscribedApps });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to subscribe app' });
+    }
+  });
+
   // Meta Webhook Verification (GET)
   app.get('/api/webhooks/whatsapp', (req, res) => {
     const cfg = getWhatsAppEnvConfig();
     const mode = String(req.query['hub.mode'] || '');
     const token = String(req.query['hub.verify_token'] || '');
     const challenge = String(req.query['hub.challenge'] || '');
-    if (cfg.verifyToken && mode === 'subscribe' && timingSafeEqualStr(token, cfg.verifyToken)) {
+    if (!cfg.verifyToken) {
+      recordWebhookDiagnostic({ method: 'GET', status: 403, reason: 'missing_verify_token_env' });
+      return res.status(403).send('Forbidden');
+    }
+    if (mode === 'subscribe' && timingSafeEqualStr(token, cfg.verifyToken)) {
+      recordWebhookDiagnostic({ method: 'GET', status: 200, reason: 'verified_ok' });
       return res.status(200).type('text/plain').send(challenge);
     }
+    recordWebhookDiagnostic({
+      method: 'GET',
+      status: 403,
+      reason: 'verify_token_mismatch',
+      detail: `mode=${mode || 'empty'}`,
+    });
     return res.status(403).send('Forbidden');
   });
 
-  // Meta Webhook Event Receiver (POST) — raw body HMAC-SHA256 verified
+  // Meta Webhook Event Receiver (POST) — raw bytes HMAC-SHA256 verified
   app.post('/api/webhooks/whatsapp', async (req: any, res) => {
     try {
       const cfg = getWhatsAppEnvConfig();
       if (!cfg.appSecret) {
+        recordWebhookDiagnostic({ method: 'POST', status: 503, reason: 'missing_app_secret_env' });
         return res.status(503).json({ error: 'WHATSAPP_APP_SECRET is not configured on server' });
       }
       const sig = String(req.headers['x-hub-signature-256'] || '');
-      const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+      const hasRawBuffer = Buffer.isBuffer(req.rawBodyBuffer) && req.rawBodyBuffer.length > 0;
+      const rawBody: string | Buffer = hasRawBuffer
+        ? req.rawBodyBuffer
+        : Buffer.isBuffer(req.rawBody)
+        ? req.rawBody
+        : typeof req.rawBody === 'string' && req.rawBody.length > 0
+        ? req.rawBody
+        : JSON.stringify(req.body || {});
+      const usedFallback = !hasRawBuffer && !Buffer.isBuffer(req.rawBody) && !(typeof req.rawBody === 'string' && req.rawBody.length > 0);
+
       if (!verifyMetaWebhookSignature(rawBody, sig, cfg.appSecret)) {
-        console.warn('[WA WEBHOOK] Rejected invalid X-Hub-Signature-256 signature');
+        const reason = !sig
+          ? 'missing_signature_header'
+          : usedFallback
+          ? 'hmac_mismatch_fallback_json'
+          : 'hmac_mismatch_raw_bytes';
+        recordWebhookDiagnostic({
+          method: 'POST',
+          status: 403,
+          reason,
+          detail: 'Check WHATSAPP_APP_SECRET matches Meta App Settings -> Basic -> App Secret',
+        });
+        console.warn(`[WA WEBHOOK] Rejected signature (${reason})`);
         return res.status(403).send('Invalid signature');
       }
       const outcome = await handleMetaWebhookEvents({
         fs: getWaFirestoreHelpers(),
         payload: req.body,
       });
+      recordWebhookDiagnostic({
+        method: 'POST',
+        status: 200,
+        reason: outcome.errors.length > 0 ? 'processed_with_db_errors' : 'processed_ok',
+        detail: `${outcome.messagesSaved} msg(s), ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s)${outcome.errors.length ? ` | err: ${outcome.errors.join(',')}` : ''}`,
+      });
       console.log(
         `[WA WEBHOOK] Processed event: ${outcome.messagesSaved} msg(s), ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s), ${outcome.autoRepliesSent} auto-reply(s)`
       );
       return res.status(200).send('EVENT_RECEIVED');
     } catch (err: any) {
+      recordWebhookDiagnostic({
+        method: 'POST',
+        status: 500,
+        reason: 'webhook_exception',
+        detail: String(err?.message || err).slice(0, 220),
+      });
       console.error('[WA WEBHOOK] Error:', err?.message || err);
       return res.status(500).send('Webhook processing error');
     }

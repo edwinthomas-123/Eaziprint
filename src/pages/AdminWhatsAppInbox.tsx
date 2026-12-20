@@ -434,6 +434,14 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
     hoursEnd: '20:00',
   });
   const [savingAutomation, setSavingAutomation] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<{
+    env?: Record<string, boolean>;
+    status?: WaStatusInfo;
+    subscribedApps?: { ok: boolean; subscribed?: boolean; apps?: Array<{ id: string; name: string }>; error?: string };
+    recentWebhookEvents?: Array<{ at: number; method: string; status: number; reason: string; detail?: string }>;
+  } | null>(null);
+  const [loadingDiagnostics, setLoadingDiagnostics] = useState(false);
+  const [subscribingApp, setSubscribingApp] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -503,6 +511,44 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
     }
   }, [getAdminHeaders]);
 
+  const loadDiagnostics = useCallback(async () => {
+    setLoadingDiagnostics(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/diagnostics', { headers });
+      const json = await resp.json().catch(() => null);
+      if (json?.success) {
+        setDiagnostics(json);
+        if (json.status) setStatus(json.status);
+      }
+    } catch {}
+    finally {
+      setLoadingDiagnostics(false);
+    }
+  }, [getAdminHeaders]);
+
+  const handleSubscribeApp = async () => {
+    setSubscribingApp(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/subscribe-app', {
+        method: 'POST',
+        headers,
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        toast.error(data?.error || 'Could not subscribe app to WABA');
+        return;
+      }
+      toast.success('App subscribed to WhatsApp Business Account');
+      await loadDiagnostics();
+    } catch (err: any) {
+      toast.error(err?.message || 'Subscribe failed');
+    } finally {
+      setSubscribingApp(false);
+    }
+  };
+
   useEffect(() => {
     loadStatus();
     loadAuxData();
@@ -511,8 +557,9 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
   useEffect(() => {
     if (section === 'settings') {
       loadBusinessAndAutomation();
+      loadDiagnostics();
     }
-  }, [section, loadBusinessAndAutomation]);
+  }, [section, loadBusinessAndAutomation, loadDiagnostics]);
 
   // Real-time conversations subscription
   useEffect(() => {
@@ -1477,6 +1524,91 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
             </button>
           </div>
 
+          {/* Incoming Messages & Webhook Diagnostics */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Incoming Messages Diagnostics</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Callback URL: <span className="font-mono text-slate-800">{typeof window !== 'undefined' ? window.location.origin : 'https://www.eaziprints.com'}/api/webhooks/whatsapp</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadDiagnostics}
+                disabled={loadingDiagnostics}
+                className="h-8 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingDiagnostics ? 'animate-spin' : ''}`} />
+                <span>Run Check</span>
+              </button>
+            </div>
+
+            {diagnostics?.env && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                {Object.entries(diagnostics.env).map(([k, ok]) => (
+                  <div
+                    key={k}
+                    className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 ${
+                      ok ? 'bg-emerald-50/60 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-800'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] truncate">{k}</span>
+                    <span className="font-bold shrink-0">{ok ? 'SET' : 'MISSING'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="border-t border-slate-100 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <span className="font-semibold text-slate-800">Meta WABA App Subscription</span>
+                <p className="text-slate-500">
+                  {diagnostics?.subscribedApps?.ok
+                    ? diagnostics.subscribedApps.subscribed
+                      ? `Subscribed (${diagnostics.subscribedApps.apps?.map((a) => a.name).join(', ') || 'Active'})`
+                      : 'Not subscribed yet — Meta will NOT forward incoming messages until subscribed.'
+                    : diagnostics?.subscribedApps?.error || 'Click Run Check to verify.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSubscribeApp}
+                disabled={subscribingApp || !diagnostics?.env?.WHATSAPP_ACCESS_TOKEN}
+                className="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+              >
+                {subscribingApp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Subscribe App</span>
+              </button>
+            </div>
+
+            <div className="border-t border-slate-100 pt-3 space-y-1.5 text-xs text-slate-600">
+              <p className="font-semibold text-slate-800">Checklist in Meta Developer Dashboard:</p>
+              <p>1. Set Callback URL to <span className="font-mono text-slate-900">https://www.eaziprints.com/api/webhooks/whatsapp</span> and Verify Token matching <span className="font-mono text-slate-900">WHATSAPP_WEBHOOK_VERIFY_TOKEN</span>.</p>
+              <p>2. Under Webhook Fields, toggle <span className="font-semibold text-slate-900">messages</span> to <span className="font-semibold text-emerald-700">Subscribed</span>.</p>
+              <p>3. <span className="font-semibold text-amber-800">Publish your Meta App</span> (Live mode) — unpublished apps do NOT deliver real WhatsApp messages.</p>
+              <p>4. Confirm <span className="font-mono text-slate-900">WHATSAPP_APP_SECRET</span> matches Meta App Settings &rarr; Basic &rarr; App Secret.</p>
+            </div>
+
+            {diagnostics?.recentWebhookEvents && diagnostics.recentWebhookEvents.length > 0 && (
+              <div className="border-t border-slate-100 pt-3 space-y-1.5">
+                <p className="text-xs font-semibold text-slate-800">Recent Webhook Hits (this server instance)</p>
+                <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-lg text-[11px] font-mono">
+                  {diagnostics.recentWebhookEvents.map((ev, i) => (
+                    <div key={i} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                      <span className={ev.status >= 400 ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+                        {ev.method} {ev.status} · {ev.reason}
+                      </span>
+                      <span className="text-slate-400 shrink-0 tabular-nums">
+                        {new Date(ev.at).toLocaleTimeString('en-IN')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           <form onSubmit={handleSaveAutomation} className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-sm font-bold text-slate-900">Greeting &amp; Away Messages</h3>
             <div className="space-y-2">
@@ -1963,6 +2095,14 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
                     Meta API keys are not set yet. Add the 5 <span className="font-semibold">WHATSAPP_*</span> environment variables and redeploy to send &amp; receive live messages.
                   </p>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setSection('settings')}
+                  className="mt-4 h-9 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Check Incoming Webhook Diagnostics</span>
+                </button>
               </div>
             ) : (
               <>

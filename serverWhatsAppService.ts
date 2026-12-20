@@ -165,7 +165,7 @@ export function isOptOutMessage(text: string): boolean {
 }
 
 export function verifyMetaWebhookSignature(
-  rawBody: string,
+  rawBody: string | Buffer,
   signatureHeader: string,
   appSecret: string
 ): boolean {
@@ -174,11 +174,87 @@ export function verifyMetaWebhookSignature(
   if (!signatureHeader.startsWith(prefix)) return false;
   const received = signatureHeader.slice(prefix.length).trim();
   if (!/^[a-f0-9]{64}$/i.test(received)) return false;
-  const expected = crypto.createHmac('sha256', appSecret).update(rawBody, 'utf8').digest('hex');
+  const hmac = crypto.createHmac('sha256', appSecret);
+  if (Buffer.isBuffer(rawBody)) {
+    hmac.update(rawBody);
+  } else {
+    hmac.update(rawBody, 'utf8');
+  }
+  const expected = hmac.digest('hex');
   try {
     return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(received, 'hex'));
   } catch {
     return false;
+  }
+}
+
+export interface WaWebhookDiagnosticEvent {
+  at: number;
+  method: 'GET' | 'POST';
+  status: number;
+  reason: string;
+  detail?: string;
+}
+
+const recentWebhookEvents: WaWebhookDiagnosticEvent[] = [];
+
+export function recordWebhookDiagnostic(event: Omit<WaWebhookDiagnosticEvent, 'at'>) {
+  recentWebhookEvents.unshift({ at: Date.now(), ...event });
+  if (recentWebhookEvents.length > 20) {
+    recentWebhookEvents.length = 20;
+  }
+}
+
+export function getRecentWebhookDiagnostics(): WaWebhookDiagnosticEvent[] {
+  return recentWebhookEvents.slice(0, 20);
+}
+
+export async function getWabaSubscribedApps(): Promise<{
+  ok: boolean;
+  subscribed?: boolean;
+  apps?: Array<{ id: string; name: string }>;
+  error?: string;
+}> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.accessToken || !cfg.businessAccountId) {
+    return { ok: false, error: 'Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_BUSINESS_ACCOUNT_ID.' };
+  }
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.businessAccountId)}/subscribed_apps`;
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, error: data?.error?.message || `HTTP ${resp.status}` };
+    }
+    const rawList = Array.isArray(data?.data) ? data.data : [];
+    const apps = rawList.map((a: any) => ({
+      id: String(a?.whatsapp_business_api_data?.id || a?.id || ''),
+      name: String(a?.whatsapp_business_api_data?.name || a?.name || 'App'),
+    }));
+    return { ok: true, subscribed: apps.length > 0, apps };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to check subscribed apps' };
+  }
+}
+
+export async function subscribeAppToWaba(): Promise<{ ok: boolean; error?: string }> {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.accessToken || !cfg.businessAccountId) {
+    return { ok: false, error: 'Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_BUSINESS_ACCOUNT_ID.' };
+  }
+  try {
+    const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.businessAccountId)}/subscribed_apps`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.accessToken}` },
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      return { ok: false, error: data?.error?.message || `Failed to subscribe app (HTTP ${resp.status})` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to subscribe app' };
   }
 }
 
@@ -1306,11 +1382,23 @@ export async function upsertConversationWithIncrement(params: {
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       console.error(`[WA CONV COMMIT ERROR] ${phone} (${resp.status}):`, errText.slice(0, 350));
+      recordWebhookDiagnostic({
+        method: 'POST',
+        status: resp.status,
+        reason: 'firestore_conv_write_failed',
+        detail: errText.slice(0, 220),
+      });
       return false;
     }
     return true;
   } catch (err: any) {
     console.error(`[WA CONV COMMIT EXCEPTION] ${phone}:`, err?.message || err);
+    recordWebhookDiagnostic({
+      method: 'POST',
+      status: 500,
+      reason: 'firestore_conv_exception',
+      detail: String(err?.message || err).slice(0, 220),
+    });
     return false;
   }
 }
@@ -1318,12 +1406,13 @@ export async function upsertConversationWithIncrement(params: {
 export async function handleMetaWebhookEvents(params: {
   fs: WaFirestoreHelpers;
   payload: any;
-}): Promise<{ optOutsAdded: number; receiptsSaved: number; messagesSaved: number; autoRepliesSent: number }> {
+}): Promise<{ optOutsAdded: number; receiptsSaved: number; messagesSaved: number; autoRepliesSent: number; errors: string[] }> {
   const { fs, payload } = params;
   let optOutsAdded = 0;
   let receiptsSaved = 0;
   let messagesSaved = 0;
   let autoRepliesSent = 0;
+  const errors: string[] = [];
 
   const entries = Array.isArray(payload?.entry) ? payload.entry : [];
   for (const entry of entries) {
@@ -1377,7 +1466,7 @@ export async function handleMetaWebhookEvents(params: {
         const msgType = String(msg?.type || 'unknown').toLowerCase().slice(0, 40);
         const msgTimestampSec = Number(msg?.timestamp);
         const msgTimestamp = Number.isFinite(msgTimestampSec) && msgTimestampSec > 0
-          ? msgTimestampSec * 1000
+          ? Math.floor(msgTimestampSec * 1000)
           : Date.now();
         const now = Date.now();
 
@@ -1468,7 +1557,7 @@ export async function handleMetaWebhookEvents(params: {
 
         if (convOk) {
           const msgProof = fs.generateProof(`wa_msg:${fromPhone}:${msgId}:${now}`);
-          await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, msgId, {
+          const savedMsg = await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, msgId, {
             id: msgId,
             phone: fromPhone,
             ...(wamid ? { wamid: wamid.slice(0, 200) } : {}),
@@ -1483,7 +1572,13 @@ export async function handleMetaWebhookEvents(params: {
             serverProof: msgProof,
             timestamp: msgTimestamp,
           });
-          messagesSaved++;
+          if (savedMsg) {
+            messagesSaved++;
+          } else {
+            errors.push(`msg_write_failed:${fromPhone}`);
+          }
+        } else {
+          errors.push(`conv_write_failed:${fromPhone}`);
         }
 
         const isOptOut = Boolean(textBody && isOptOutMessage(textBody));
@@ -1538,6 +1633,6 @@ export async function handleMetaWebhookEvents(params: {
     }
   }
 
-  return { optOutsAdded, receiptsSaved, messagesSaved, autoRepliesSent };
+  return { optOutsAdded, receiptsSaved, messagesSaved, autoRepliesSent, errors };
 }
 
