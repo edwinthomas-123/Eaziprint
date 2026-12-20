@@ -32,8 +32,10 @@ import {
   orderBy,
   query,
   setDoc,
+  startAfter,
   updateDoc,
   writeBatch,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { db } from '../../firebase';
 import {
@@ -140,6 +142,9 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   const [importing, setImporting] = useState(false);
   const [leadSearch, setLeadSearch] = useState('');
   const [leadFilter, setLeadFilter] = useState<'all' | 'opted_in' | 'suppressed'>('all');
+  const [showEraseConfirm, setShowEraseConfirm] = useState(false);
+  const [erasingLeads, setErasingLeads] = useState(false);
+  const [eraseProgress, setEraseProgress] = useState(0);
 
   // Opt-out manual add
   const [manualOptOutPhone, setManualOptOutPhone] = useState('');
@@ -153,7 +158,10 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   // Campaign composer
   const [showComposer, setShowComposer] = useState(false);
   const [campaignName, setCampaignName] = useState('');
-  const [audienceMode, setAudienceMode] = useState<'all_opted' | 'ml' | 'en' | 'city'>('all_opted');
+  const [audienceMode, setAudienceMode] = useState<
+    'all_opted' | 'all_including_paused' | 'excel_file' | 'ml' | 'en' | 'city'
+  >('all_including_paused');
+  const [audienceSourceFile, setAudienceSourceFile] = useState('');
   const [audienceCity, setAudienceCity] = useState('');
   const [selectedTemplateKey, setSelectedTemplateKey] = useState('');
   const [variableMapping, setVariableMapping] = useState<string[]>(['name', 'shopName']);
@@ -209,17 +217,54 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     }
   }, [getAdminHeaders]);
 
+  const MAX_EXCEL_ROWS = 10000;
+  const MAX_FETCHED_LEADS = 10000;
+
   const loadFirestoreData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [leadsSnap, optOutsSnap, tplSnap, campSnap] = await Promise.all([
-        getDocs(query(collection(db, 'wa_leads'), orderBy('updatedAt', 'desc'), limit(500))),
-        getDocs(query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), limit(500))),
+      const fetchAllLeads = async (): Promise<WaLeadRecord[]> => {
+        const all: WaLeadRecord[] = [];
+        let lastDoc: QueryDocumentSnapshot | null = null;
+        while (all.length < MAX_FETCHED_LEADS) {
+          const pageQuery = lastDoc
+            ? query(collection(db, 'wa_leads'), orderBy('updatedAt', 'desc'), startAfter(lastDoc), limit(500))
+            : query(collection(db, 'wa_leads'), orderBy('updatedAt', 'desc'), limit(500));
+          const snap = await getDocs(pageQuery);
+          for (const d of snap.docs) {
+            all.push({ ...(d.data() as WaLeadRecord), phone: d.id });
+          }
+          if (snap.docs.length < 500) break;
+          lastDoc = snap.docs[snap.docs.length - 1];
+        }
+        return all;
+      };
+
+      const fetchAllOptOuts = async (): Promise<WaOptOutRecord[]> => {
+        const all: WaOptOutRecord[] = [];
+        let lastDoc: QueryDocumentSnapshot | null = null;
+        while (all.length < 5000) {
+          const pageQuery = lastDoc
+            ? query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), startAfter(lastDoc), limit(500))
+            : query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), limit(500));
+          const snap = await getDocs(pageQuery);
+          for (const d of snap.docs) {
+            all.push({ ...(d.data() as WaOptOutRecord), phone: d.id });
+          }
+          if (snap.docs.length < 500) break;
+          lastDoc = snap.docs[snap.docs.length - 1];
+        }
+        return all;
+      };
+
+      const [allLeads, allOptOuts, tplSnap, campSnap] = await Promise.all([
+        fetchAllLeads(),
+        fetchAllOptOuts(),
         getDocs(query(collection(db, 'wa_templates_cache'), limit(100))),
         getDocs(query(collection(db, 'wa_campaigns'), orderBy('createdAt', 'desc'), limit(50))),
       ]);
-      setLeads(leadsSnap.docs.map((d) => ({ ...(d.data() as WaLeadRecord), phone: d.id })));
-      setOptOuts(optOutsSnap.docs.map((d) => ({ ...(d.data() as WaOptOutRecord), phone: d.id })));
+      setLeads(allLeads);
+      setOptOuts(allOptOuts);
       setTemplates(tplSnap.docs.map((d) => ({ ...(d.data() as WaTemplateRecord), key: d.id })));
       setCampaigns(campSnap.docs.map((d) => ({ ...(d.data() as WaCampaignRecord), id: d.id })));
     } catch (err: any) {
@@ -268,10 +313,25 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     return Array.from(s).sort();
   }, [leads]);
 
+  const availableSourceFiles = useMemo(() => {
+    const s = new Set<string>();
+    leads.forEach((l) => {
+      if (l.sourceFile && l.sourceFile.trim()) s.add(l.sourceFile.trim());
+    });
+    return Array.from(s);
+  }, [leads]);
+
   const audienceLeads = useMemo(() => {
     return leads.filter((l) => {
-      if (!l.optedIn) return false;
       if (optOutPhoneSet.has(l.phone)) return false;
+      if (audienceMode === 'excel_file') {
+        if (!audienceSourceFile) return false;
+        return String(l.sourceFile || '').trim() === audienceSourceFile.trim();
+      }
+      if (audienceMode === 'all_including_paused') {
+        return true;
+      }
+      if (!l.optedIn) return false;
       if (audienceMode === 'ml') return String(l.language || '').toLowerCase().startsWith('ml');
       if (audienceMode === 'en') {
         const lang = String(l.language || 'en').toLowerCase();
@@ -282,7 +342,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
       }
       return true;
     });
-  }, [leads, optOutPhoneSet, audienceMode, audienceCity]);
+  }, [leads, optOutPhoneSet, audienceMode, audienceCity, audienceSourceFile]);
 
   const filteredLeads = useMemo(() => {
     const q = leadSearch.trim().toLowerCase();
@@ -353,58 +413,116 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
         return;
       }
       const sheet = workbook.Sheets[firstSheet];
-      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+        defval: '',
+        raw: false,
+      });
       if (!rows.length) {
         toast.error('The uploaded sheet has no data rows.');
         return;
       }
       const headers = Object.keys(rows[0]);
       setImportFileName(file.name);
-      setRawRows(rows.slice(0, 2000));
+      if (rows.length > MAX_EXCEL_ROWS) {
+        toast(`Loaded first ${MAX_EXCEL_ROWS.toLocaleString('en-IN')} rows (out of ${rows.length.toLocaleString('en-IN')}). Split larger sheets to import the rest.`, {
+          icon: 'ℹ️',
+        });
+      }
+      setRawRows(rows.slice(0, MAX_EXCEL_ROWS));
       setExcelHeaders(headers);
 
-      // Smart header matching
-      const pick = (terms: string[]) =>
-        headers.find((h) => terms.some((t) => h.toLowerCase().includes(t))) || '';
+      // Safer smart header matching (avoids matching "opt" in "option", "ml" in "email", "tel" in "hotel")
+      const pickRegex = (patterns: RegExp[]) =>
+        headers.find((h) => patterns.some((re) => re.test(h.trim().toLowerCase()))) || '';
       setColMap({
-        phone: pick(['phone', 'mobile', 'whatsapp', 'number', 'contact', 'tel']),
-        name: pick(['owner', 'name', 'person', 'contact name']),
-        shopName: pick(['shop', 'business', 'store', 'press', 'company']),
-        city: pick(['city', 'district', 'town', 'place', 'location']),
-        language: pick(['lang', 'language', 'ml']),
-        optedIn: pick(['opt', 'consent', 'agree', 'permission']),
+        phone: pickRegex([/\bphone\b/, /\bmobile\b/, /\bwhatsapp\b/, /\bnumber\b/, /\bcontact\b/, /\btel\b/, /\bmob\b/, /\bph\b/]),
+        name: pickRegex([/\bowner\b/, /\bfull\s*name\b/, /^name$/, /\bperson\b/, /\bcontact\s*name\b/]),
+        shopName: pickRegex([/\bshop\b/, /\bbusiness\b/, /\bstore\b/, /\bpress\b/, /\bcompany\b/, /\btitle\b/]),
+        city: pickRegex([/\bcity\b/, /\bdistrict\b/, /\btown\b/, /\bplace\b/, /\blocation\b/, /\bstate\b/]),
+        language: pickRegex([/\blang\b/, /\blanguage\b/]),
+        optedIn: pickRegex([/\bopt[\s_-]?in\b/, /\bconsent\b/, /\bagreed?\b/, /\bpermission\b/]),
       });
-      toast.success(`Loaded ${rows.length} rows from ${file.name}`);
+      toast.success(`Loaded ${Math.min(rows.length, MAX_EXCEL_ROWS).toLocaleString('en-IN')} rows from ${file.name}`);
     } catch (err: any) {
       toast.error(err?.message || 'Could not read spreadsheet file.');
     }
   };
 
-  const handleSaveImportedLeads = async () => {
+  const handleSaveImportedLeads = async (openCampaignAfter = false) => {
     if (!parsePreview.valid.length) {
       toast.error('Map the Phone column so at least one valid number is found.');
       return;
     }
     setImporting(true);
+    const savedFileName = importFileName.slice(0, 160);
+    const savedCount = parsePreview.valid.length;
     try {
+      // Ensure every valid lead saved via "Save & Start Campaign" is marked optedIn: true (STOP list still enforced)
+      const leadsToSave = openCampaignAfter
+        ? parsePreview.valid.map((l) => ({ ...l, optedIn: true }))
+        : parsePreview.valid;
       const BATCH_LIMIT = 400;
-      for (let i = 0; i < parsePreview.valid.length; i += BATCH_LIMIT) {
+      for (let i = 0; i < leadsToSave.length; i += BATCH_LIMIT) {
         const batch = writeBatch(db);
-        for (const lead of parsePreview.valid.slice(i, i + BATCH_LIMIT)) {
+        for (const lead of leadsToSave.slice(i, i + BATCH_LIMIT)) {
           batch.set(doc(db, 'wa_leads', lead.phone), lead, { merge: true });
         }
         await batch.commit();
       }
-      toast.success(`Saved ${parsePreview.valid.length} leads to Firestore.`);
+      toast.success(`Saved ${savedCount.toLocaleString('en-IN')} leads to Firestore.`);
       setRawRows([]);
       setExcelHeaders([]);
       setImportFileName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
       await loadFirestoreData();
+
+      if (savedFileName) {
+        setAudienceSourceFile(savedFileName);
+      }
+      if (openCampaignAfter) {
+        const baseName = savedFileName.replace(/\.(xlsx|xls|csv)$/i, '').slice(0, 120) || 'Excel Campaign';
+        setCampaignName(baseName);
+        setAudienceMode(savedFileName ? 'excel_file' : 'all_including_paused');
+        setSubTab('campaigns');
+        setShowComposer(true);
+      }
     } catch (err: any) {
       toast.error(err?.message || 'Failed to save imported leads.');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleEraseAllLeads = async () => {
+    setErasingLeads(true);
+    setEraseProgress(0);
+    let deletedTotal = 0;
+    try {
+      while (true) {
+        const snap = await getDocs(query(collection(db, 'wa_leads'), limit(400)));
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.delete(d.ref);
+        }
+        await batch.commit();
+        deletedTotal += snap.docs.length;
+        setEraseProgress(deletedTotal);
+        if (snap.docs.length < 400) break;
+      }
+      setLeads([]);
+      setAudienceSourceFile('');
+      setShowEraseConfirm(false);
+      toast.success(
+        deletedTotal > 0
+          ? `Erased all ${deletedTotal.toLocaleString('en-IN')} leads.`
+          : 'Lead list was already empty.'
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to erase all leads.');
+    } finally {
+      setErasingLeads(false);
+      setEraseProgress(0);
     }
   };
 
@@ -626,10 +744,20 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   const loadRecipients = useCallback(async (campaignId: string) => {
     setLoadingRecipients(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'wa_campaigns', campaignId, 'recipients'), limit(500))
-      );
-      setRecipients(snap.docs.map((d) => ({ ...(d.data() as WaRecipientRecord), phone: d.id })));
+      const all: WaRecipientRecord[] = [];
+      let lastDoc: QueryDocumentSnapshot | null = null;
+      while (all.length < MAX_FETCHED_LEADS) {
+        const q = lastDoc
+          ? query(collection(db, 'wa_campaigns', campaignId, 'recipients'), startAfter(lastDoc), limit(500))
+          : query(collection(db, 'wa_campaigns', campaignId, 'recipients'), limit(500));
+        const snap = await getDocs(q);
+        for (const d of snap.docs) {
+          all.push({ ...(d.data() as WaRecipientRecord), phone: d.id });
+        }
+        if (snap.docs.length < 500) break;
+        lastDoc = snap.docs[snap.docs.length - 1];
+      }
+      setRecipients(all);
     } catch (err: any) {
       toast.error(err?.message || 'Could not load campaign recipients.');
     } finally {
@@ -927,13 +1055,41 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                         onChange={(e) => setAudienceMode(e.target.value as any)}
                         className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 focus:border-slate-400 outline-none bg-white"
                       >
-                        <option value="all_opted">All Opted-In Leads</option>
+                        <option value="all_including_paused">All Leads (incl. Paused — skips STOP)</option>
+                        <option value="excel_file">From Uploaded Excel File</option>
+                        <option value="all_opted">All Opted-In Leads Only</option>
                         <option value="ml">Malayalam Leads (ml)</option>
                         <option value="en">English Leads (en)</option>
                         <option value="city">Filter by City / District</option>
                       </select>
                     </div>
                   </div>
+
+                  {audienceMode === 'excel_file' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Uploaded Excel / CSV File
+                      </label>
+                      {availableSourceFiles.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No uploaded Excel files found yet. Upload one in the Leads tab first.
+                        </p>
+                      ) : (
+                        <select
+                          value={audienceSourceFile}
+                          onChange={(e) => setAudienceSourceFile(e.target.value)}
+                          className="w-full sm:w-80 px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none"
+                        >
+                          <option value="">Select uploaded file…</option>
+                          {availableSourceFiles.map((f) => (
+                            <option key={f} value={f}>
+                              {f}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
 
                   {audienceMode === 'city' && (
                     <div>
@@ -1199,6 +1355,20 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                     </div>
                   </div>
 
+                  {(!selectedTemplate || !audienceLeads.length || !optInConfirmed || !campaignName.trim()) && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                      Before launching:{' '}
+                      {[
+                        !campaignName.trim() ? 'enter a campaign name' : '',
+                        !selectedTemplate ? 'select an approved Meta template' : '',
+                        !audienceLeads.length ? 'upload/select an audience with valid leads' : '',
+                        !optInConfirmed ? 'tick the opt-in confirmation checkbox' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}.
+                    </p>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleLaunchCampaign}
@@ -1215,7 +1385,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                     ) : (
                       <Play className="w-3.5 h-3.5" />
                     )}
-                    <span>Launch Campaign ({audienceLeads.length})</span>
+                    <span>Launch Campaign ({audienceLeads.length.toLocaleString('en-IN')})</span>
                   </button>
                 </div>
               </div>
@@ -1510,7 +1680,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
               <div>
                 <h3 className="text-sm font-bold text-slate-900">Import Leads from Excel or CSV</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Parsed locally in your browser. 10-digit Indian numbers automatically normalize to <span className="font-mono">91XXXXXXXXXX</span>, duplicates merge, and opted-out leads are auto-suppressed.
+                  Up to <strong>10,000 leads per Excel/CSV file</strong>. 10-digit Indian numbers normalize to <span className="font-mono">91XXXXXXXXXX</span>, duplicates merge, and STOP opt-outs are auto-suppressed.
                 </p>
               </div>
               <label className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer shrink-0 whitespace-nowrap">
@@ -1579,7 +1749,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
                   <p className="text-xs text-slate-600 tabular-nums">
-                    <strong className="text-slate-900">{parsePreview.valid.length} valid</strong>
+                    <strong className="text-slate-900">{parsePreview.valid.length.toLocaleString('en-IN')} valid</strong>
                     {' · '}
                     <span>{parsePreview.duplicateCount} duplicates</span>
                     {' · '}
@@ -1589,19 +1759,34 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                       {parsePreview.suppressedCount} already opted-out
                     </span>
                   </p>
-                  <button
-                    type="button"
-                    onClick={handleSaveImportedLeads}
-                    disabled={importing || parsePreview.valid.length === 0}
-                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {importing ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>Save {parsePreview.valid.length} Leads</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveImportedLeads(false)}
+                      disabled={importing || parsePreview.valid.length === 0}
+                      className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {importing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                      )}
+                      <span>Save {parsePreview.valid.length.toLocaleString('en-IN')} Leads</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveImportedLeads(true)}
+                      disabled={importing || parsePreview.valid.length === 0}
+                      className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {importing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>Save &amp; Start Campaign ({parsePreview.valid.length.toLocaleString('en-IN')})</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1646,28 +1831,39 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                   ))}
                 </div>
                 {leads.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadCsv(
-                        'eaziprints-wa-leads.csv',
-                        ['Phone', 'Name', 'Shop Name', 'City', 'Language', 'Opted In', 'Suppressed'],
-                        filteredLeads.map((l) => [
-                          l.phone,
-                          l.name,
-                          l.shopName,
-                          l.city,
-                          l.language,
-                          l.optedIn ? 'Yes' : 'No',
-                          optOutPhoneSet.has(l.phone) ? 'Yes' : 'No',
-                        ])
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>CSV</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCsv(
+                          'eaziprints-wa-leads.csv',
+                          ['Phone', 'Name', 'Shop Name', 'City', 'Language', 'Opted In', 'Suppressed'],
+                          filteredLeads.map((l) => [
+                            l.phone,
+                            l.name,
+                            l.shopName,
+                            l.city,
+                            l.language,
+                            l.optedIn ? 'Yes' : 'No',
+                            optOutPhoneSet.has(l.phone) ? 'Yes' : 'No',
+                          ])
+                        )
+                      }
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowEraseConfirm(true)}
+                      disabled={erasingLeads}
+                      className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Erase All Leads ({leads.length.toLocaleString('en-IN')})</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -2017,6 +2213,56 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
               <li>Incoming replies with <strong>STOP</strong>, <strong>UNSUBSCRIBE</strong>, <strong>നിർത്തുക</strong>, <strong>നിർത്താം</strong>, <strong>വേണ്ട</strong>, or <strong>സ്റ്റോപ്പ്</strong> are auto-blocked immediately.</li>
               <li>India Marketing template rate is approx. <strong>₹0.8631 + 18% GST</strong> per delivered message (new unverified portfolios start at <strong>250 unique recipients/24h</strong>).</li>
             </ul>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Erase All Leads Modal */}
+      {showEraseConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-slate-900">Erase all saved leads?</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  This permanently deletes all <strong>{leads.length.toLocaleString('en-IN')}</strong> leads from your WhatsApp lead list so you can upload a fresh Excel file. Your STOP opt-out list and past campaign history will stay safe.
+                </p>
+              </div>
+            </div>
+
+            {erasingLeads && (
+              <p className="text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex items-center gap-2 tabular-nums">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
+                <span>Erasing leads… {eraseProgress.toLocaleString('en-IN')} deleted</span>
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={erasingLeads}
+                onClick={() => setShowEraseConfirm(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={erasingLeads}
+                onClick={handleEraseAllLeads}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {erasingLeads ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>{erasingLeads ? 'Erasing…' : 'Yes, Erase All Leads'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

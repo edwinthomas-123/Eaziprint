@@ -537,7 +537,7 @@ async function listFirestoreCollection(
 ): Promise<Array<{ id: string; data: any }>> {
   const results: Array<{ id: string; data: any }> = [];
   let pageToken = '';
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 40; i++) {
     const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
     const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents/${collectionPath}?pageSize=${pageSize}${tokenParam}&key=${fs.apiKey}`;
     const headers: Record<string, string> = {};

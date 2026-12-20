@@ -84,11 +84,21 @@ export const INDIA_GST_RATE = 0.18;
 
 export function normalizeWaPhoneClient(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
-  const digits = String(raw).replace(/\D+/g, '');
+  let str = String(raw).trim();
+  if (!str) return null;
+  // Handle Excel numeric scientific notation like "9.19847E+11"
+  if (/^\d+(\.\d+)?e\+\d+$/i.test(str)) {
+    const num = Number(str);
+    if (Number.isFinite(num)) str = Math.round(num).toString();
+  }
+  const digits = str.replace(/\D+/g, '');
   if (!digits) return null;
   if (digits.length === 10 && /^[6-9]/.test(digits)) return `91${digits}`;
   if (digits.length === 11 && digits.startsWith('0') && /^[6-9]/.test(digits.slice(1))) {
     return `91${digits.slice(1)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91') && /^[6-9]/.test(digits.slice(2))) {
+    return digits;
   }
   if (digits.length >= 8 && digits.length <= 15) return digits;
   return null;
@@ -97,11 +107,11 @@ export function normalizeWaPhoneClient(raw: unknown): string | null {
 export function parseOptInFlag(raw: unknown): boolean {
   if (typeof raw === 'boolean') return raw;
   const val = String(raw ?? '').trim().toLowerCase();
-  if (!val) return true; // Default opted-in when column is omitted; admin confirms consent before send
-  if (['no', 'false', '0', 'n', 'unsubscribed', 'opt out', 'opt-out', 'stop'].includes(val)) {
+  if (!val) return true; // Default opted-in when cell is blank; admin confirms consent before send
+  if (['no', 'false', '0', 'n', 'unsubscribed', 'opt out', 'opt-out', 'optout', 'stop', 'paused', 'blocked', 'dnd'].includes(val)) {
     return false;
   }
-  return ['yes', 'true', '1', 'y', 'opted in', 'opted-in', 'agreed', 'consent'].includes(val);
+  return true;
 }
 
 export function resolveTemplateBodyPreview(
