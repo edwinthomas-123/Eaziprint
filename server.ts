@@ -6663,6 +6663,39 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  app.post('/api/admin/whatsapp/upload-template-media', waMediaUpload.single('file'), async (req: any, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ success: false, error: 'Please select an image, video, or PDF file to upload.' });
+      }
+      const mime = String(file.mimetype || '').split(';')[0].trim().toLowerCase();
+      if (mime.startsWith('image/') && file.size > 5 * 1024 * 1024) {
+        return res.status(400).json({ success: false, error: 'Image must be 5 MB or smaller for WhatsApp.' });
+      }
+      if (mime.startsWith('video/') && file.size > 16 * 1024 * 1024) {
+        return res.status(400).json({ success: false, error: 'Video must be 16 MB or smaller (MP4) for WhatsApp.' });
+      }
+      const uploadRes = await uploadMediaToMeta({
+        buffer: file.buffer,
+        mimeType: mime,
+        filename: file.originalname || 'template-media',
+      });
+      if (!uploadRes.ok || !uploadRes.mediaId) {
+        return res.status(400).json({ success: false, error: uploadRes.error || 'Could not upload media to Meta.' });
+      }
+      res.json({
+        success: true,
+        mediaId: uploadRes.mediaId,
+        headerRef: `meta:${uploadRes.mediaId}`,
+        mimeType: mime,
+        filename: file.originalname || 'template-media',
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to upload template media' });
+    }
+  });
+
   app.post('/api/admin/whatsapp/send-media', waMediaUpload.single('file'), async (req: any, res) => {
     try {
       const file = req.file;

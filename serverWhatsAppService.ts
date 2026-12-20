@@ -449,23 +449,32 @@ export async function sendWhatsAppTemplateMessage(params: {
 
   const components: any[] = [];
   const headerFmt = String(params.headerFormat || 'NONE').toUpperCase();
-  if (params.headerMediaUrl && /^https:\/\//i.test(params.headerMediaUrl.trim())) {
-    const cleanUrl = params.headerMediaUrl.trim();
-    if (headerFmt === 'IMAGE') {
-      components.push({
-        type: 'header',
-        parameters: [{ type: 'image', image: { link: cleanUrl } }],
-      });
-    } else if (headerFmt === 'DOCUMENT') {
-      components.push({
-        type: 'header',
-        parameters: [{ type: 'document', document: { link: cleanUrl } }],
-      });
-    } else if (headerFmt === 'VIDEO') {
-      components.push({
-        type: 'header',
-        parameters: [{ type: 'video', video: { link: cleanUrl } }],
-      });
+  const rawHeaderMedia = String(params.headerMediaUrl || '').trim();
+  if (rawHeaderMedia) {
+    const isMetaId = rawHeaderMedia.startsWith('meta:');
+    const mediaRef = isMetaId
+      ? { id: rawHeaderMedia.slice(5).trim() }
+      : /^https:\/\//i.test(rawHeaderMedia)
+      ? { link: rawHeaderMedia }
+      : null;
+
+    if (mediaRef && (!isMetaId || mediaRef.id)) {
+      if (headerFmt === 'IMAGE') {
+        components.push({
+          type: 'header',
+          parameters: [{ type: 'image', image: mediaRef }],
+        });
+      } else if (headerFmt === 'DOCUMENT') {
+        components.push({
+          type: 'header',
+          parameters: [{ type: 'document', document: mediaRef }],
+        });
+      } else if (headerFmt === 'VIDEO') {
+        components.push({
+          type: 'header',
+          parameters: [{ type: 'video', video: mediaRef }],
+        });
+      }
     }
   }
 

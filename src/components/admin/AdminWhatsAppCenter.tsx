@@ -167,6 +167,9 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   const [variableMapping, setVariableMapping] = useState<string[]>(['name', 'shopName']);
   const [fallbackValues, setFallbackValues] = useState<string[]>(['Friend', 'your print shop']);
   const [headerMediaUrl, setHeaderMediaUrl] = useState('');
+  const [uploadingHeaderMedia, setUploadingHeaderMedia] = useState(false);
+  const [uploadedHeaderLabel, setUploadedHeaderLabel] = useState('');
+  const headerMediaInputRef = useRef<HTMLInputElement | null>(null);
   const [sendIntervalSec, setSendIntervalSec] = useState(1.5);
   const [dailyCap, setDailyCap] = useState(250);
   const [optInConfirmed, setOptInConfirmed] = useState(false);
@@ -634,6 +637,83 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     }
   };
 
+  const isValidHeaderMediaRef = (val: string) =>
+    /^https:\/\//i.test(val) || /^meta:[a-zA-Z0-9_-]+$/.test(val);
+
+  const handleUploadHeaderMedia = async (file: File | undefined, opts?: { fallbackUrl?: string }) => {
+    if (!file) return;
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+    if (isImage && file.size > 5 * 1024 * 1024) {
+      toast.error('Image must be 5 MB or smaller for WhatsApp.');
+      return;
+    }
+    if (isVideo && file.size > 16 * 1024 * 1024) {
+      toast.error('Video must be 16 MB or smaller (MP4) for WhatsApp.');
+      return;
+    }
+    setUploadingHeaderMedia(true);
+    try {
+      const headers = await getAdminHeaders();
+      const uploadHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() !== 'content-type') uploadHeaders[k] = v;
+      }
+      const fd = new FormData();
+      fd.append('file', file);
+      const resp = await fetch('/api/admin/whatsapp/upload-template-media', {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: fd,
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data?.success || !data?.headerRef) {
+        if (opts?.fallbackUrl) {
+          setHeaderMediaUrl(opts.fallbackUrl);
+          setUploadedHeaderLabel('');
+          toast.success('Banner URL filled in (will go live once deployed to eaziprints.com).');
+          return;
+        }
+        toast.error(data?.error || 'Could not upload media to Meta.');
+        return;
+      }
+      setHeaderMediaUrl(data.headerRef);
+      setUploadedHeaderLabel(data.filename || file.name);
+      toast.success(`Uploaded to Meta: ${data.filename || file.name}`);
+    } catch (err: any) {
+      if (opts?.fallbackUrl) {
+        setHeaderMediaUrl(opts.fallbackUrl);
+        setUploadedHeaderLabel('');
+        toast.success('Banner URL filled in (will go live once deployed to eaziprints.com).');
+        return;
+      }
+      toast.error(err?.message || 'Media upload failed.');
+    } finally {
+      setUploadingHeaderMedia(false);
+      if (headerMediaInputRef.current) headerMediaInputRef.current.value = '';
+    }
+  };
+
+  const handleUseWorkflowBanner = async () => {
+    setUploadingHeaderMedia(true);
+    try {
+      const res = await fetch('/wa-smart-print-workflow.png');
+      if (!res.ok) throw new Error('Banner file not found.');
+      const blob = await res.blob();
+      const file = new File([blob], 'wa-smart-print-workflow.png', {
+        type: blob.type || 'image/png',
+      });
+      await handleUploadHeaderMedia(file, {
+        fallbackUrl: 'https://www.eaziprints.com/wa-smart-print-workflow.png',
+      });
+    } catch {
+      setHeaderMediaUrl('https://www.eaziprints.com/wa-smart-print-workflow.png');
+      setUploadedHeaderLabel('');
+      toast.success('Banner URL filled in: https://www.eaziprints.com/wa-smart-print-workflow.png');
+      setUploadingHeaderMedia(false);
+    }
+  };
+
   const handleLaunchCampaign = async () => {
     if (!selectedTemplate) {
       toast.error('Select an approved Meta template.');
@@ -654,9 +734,11 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     if (
       selectedTemplate.headerFormat &&
       ['IMAGE', 'DOCUMENT', 'VIDEO'].includes(selectedTemplate.headerFormat.toUpperCase()) &&
-      !/^https:\/\//i.test(headerMediaUrl.trim())
+      !isValidHeaderMediaRef(headerMediaUrl.trim())
     ) {
-      toast.error(`This template requires an HTTPS ${selectedTemplate.headerFormat.toLowerCase()} URL.`);
+      toast.error(
+        `Upload a file or enter an HTTPS ${selectedTemplate.headerFormat.toLowerCase()} URL.`
+      );
       return;
     }
 
@@ -1149,20 +1231,124 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
                   {selectedTemplate &&
                     ['IMAGE', 'DOCUMENT', 'VIDEO'].includes(
                       String(selectedTemplate.headerFormat || '').toUpperCase()
-                    ) && (
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Header {selectedTemplate.headerFormat} HTTPS URL
-                        </label>
-                        <input
-                          type="url"
-                          value={headerMediaUrl}
-                          onChange={(e) => setHeaderMediaUrl(e.target.value)}
-                          placeholder="https://example.com/offer-banner.jpg"
-                          className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 outline-none"
-                        />
-                      </div>
-                    )}
+                    ) && (() => {
+                      const fmt = String(selectedTemplate.headerFormat || '').toUpperCase();
+                      const acceptAttr =
+                        fmt === 'IMAGE'
+                          ? 'image/jpeg,image/png'
+                          : fmt === 'VIDEO'
+                          ? 'video/mp4,video/3gpp'
+                          : 'application/pdf';
+                      const uploadLabel =
+                        fmt === 'IMAGE'
+                          ? 'Upload Image'
+                          : fmt === 'VIDEO'
+                          ? 'Upload Video'
+                          : 'Upload PDF';
+                      const placeholder =
+                        fmt === 'IMAGE'
+                          ? 'https://www.eaziprints.com/wa-smart-print-workflow.png'
+                          : fmt === 'VIDEO'
+                          ? 'https://example.com/demo-video.mp4'
+                          : 'https://example.com/brochure.pdf';
+                      const isMetaRef = headerMediaUrl.trim().startsWith('meta:');
+
+                      return (
+                        <div className="space-y-2">
+                          <label className="block text-xs font-semibold text-slate-700">
+                            Header {fmt} (Upload File or HTTPS URL)
+                          </label>
+
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={headerMediaUrl}
+                              onChange={(e) => {
+                                setHeaderMediaUrl(e.target.value);
+                                if (!e.target.value.trim().startsWith('meta:')) {
+                                  setUploadedHeaderLabel('');
+                                }
+                              }}
+                              placeholder={placeholder}
+                              className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-slate-200 outline-none"
+                            />
+                            <input
+                              ref={headerMediaInputRef}
+                              type="file"
+                              accept={acceptAttr}
+                              className="hidden"
+                              onChange={(e) => handleUploadHeaderMedia(e.target.files?.[0])}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => headerMediaInputRef.current?.click()}
+                              disabled={uploadingHeaderMedia}
+                              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {uploadingHeaderMedia ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="w-3.5 h-3.5" />
+                              )}
+                              <span>{uploadingHeaderMedia ? 'Uploading…' : uploadLabel}</span>
+                            </button>
+                          </div>
+
+                          {isMetaRef && (
+                            <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                              <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">
+                                  Uploaded to Meta: {uploadedHeaderLabel || 'Media ready'}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHeaderMediaUrl('');
+                                  setUploadedHeaderLabel('');
+                                }}
+                                className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 underline shrink-0 cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          )}
+
+                          {fmt === 'IMAGE' && (
+                            <div className="flex items-center gap-3 p-2 rounded-lg border border-slate-200 bg-slate-50">
+                              <img
+                                src="/wa-smart-print-workflow.png"
+                                alt="EaziPrints Smart Print Workflow"
+                                className="w-12 h-12 rounded-md object-cover border border-slate-200 bg-white shrink-0"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs font-semibold text-slate-800 truncate">
+                                  EaziPrints Smart Print Workflow
+                                </p>
+                                <p className="text-[11px] text-slate-500">
+                                  Saved banner (PNG, under 5 MB)
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={handleUseWorkflowBanner}
+                                disabled={uploadingHeaderMedia}
+                                className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
+                              >
+                                Use Workflow Banner
+                              </button>
+                            </div>
+                          )}
+
+                          {fmt === 'VIDEO' && (
+                            <p className="text-[11px] text-slate-500">
+                              MP4 video up to 16 MB (H.264 + AAC). Meta template Header must be set to VIDEO.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                   {selectedTemplate && Number(selectedTemplate.variableCount || 0) > 0 && (
                     <div className="space-y-2.5 pt-1">
