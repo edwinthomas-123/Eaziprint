@@ -14,6 +14,7 @@ import {
   Minus,
   AlertCircle,
   AlertTriangle,
+  CheckCircle2,
   LayoutGrid,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -763,6 +764,16 @@ export function Upload() {
               <X className="w-4 h-4" />
             </button>
           </div>
+        </div>
+      )}
+
+      {!printerChecking && printerReadiness.ready && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-2.5 flex items-center gap-2.5">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <p className="text-xs font-semibold text-emerald-900 truncate">
+            Printer Ready
+            {printerReadiness.printerName ? ` · ${printerReadiness.printerName}` : ''} — instant printing active
+          </p>
         </div>
       )}
 

@@ -1066,7 +1066,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             lastLocalAliveAtRef.current = now;
             syncBridgeOnlineState(true);
             if (data.version) setAgentVersion(String(data.version));
-            if (data.lastOrderError) setLastAgentError(String(data.lastOrderError));
+            if (data.lastOrderError) {
+              setLastAgentError(String(data.lastOrderError));
+            } else if (data.cloudSynced === false && data.cloudError) {
+              setLastAgentError(`Background cloud sync paused (${String(data.cloudError)}). Closing tabs may show printer offline.`);
+            } else if (data.cloudSynced === true) {
+              setLastAgentError((prev) => (prev.startsWith('Background cloud sync paused') ? '' : prev));
+            }
             const savedShopNames = new Set(
               shopPrintersRef.current.map((p: any) => String(p?.name || '').trim().toLowerCase()).filter(Boolean)
             );

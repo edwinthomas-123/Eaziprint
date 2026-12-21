@@ -360,7 +360,7 @@ export function WindowsPrinterManager({
           setTestingPrinter(null);
         }
 
-        // Consider live if agent pinged within the online window (120s)
+        // Consider live if agent pinged within the online window (RELAY_ONLINE_TIMEOUT_MS)
         if (lastPing > 0 && ageMs < RELAY_ONLINE_TIMEOUT_MS) {
           let parsedPrinters: any[] = [];
           try {
@@ -454,11 +454,18 @@ export function WindowsPrinterManager({
               ).catch(() => {});
             }
             if (manual) {
-              toast.success(
-                real.length > 0
-                  ? `Connected! ${real.length} physical printer${real.length === 1 ? '' : 's'} ready.`
-                  : 'Connector is online, but no physical USB/Wi-Fi printer is detected yet.'
-              );
+              if (data.cloudSynced === false && data.cloudError) {
+                toast(
+                  `Printer works locally, but background cloud sync is failing (${data.cloudError}). Keep this tab open or check internet/firewall.`,
+                  { icon: '⚠️', duration: 7000 }
+                );
+              } else {
+                toast.success(
+                  real.length > 0
+                    ? `Connected! ${real.length} physical printer${real.length === 1 ? '' : 's'} ready.`
+                    : 'Connector is online, but no physical USB/Wi-Fi printer is detected yet.'
+                );
+              }
               setCheckingNow(false);
             }
             return;

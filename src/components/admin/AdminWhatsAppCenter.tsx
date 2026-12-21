@@ -893,15 +893,131 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     [fetchRecipientsDirect]
   );
 
+  const sanitizeWaMsgIdClient = (rawId: string, fallbackNow: number) => {
+    const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleaned.length >= 6 && cleaned.length <= 120) return cleaned;
+    return `camp_${fallbackNow}_${Math.random().toString(36).slice(2, 7)}`;
+  };
+
+  const mirrorCampaignSentToInbox = async (args: {
+    campaignName: string;
+    templateName: string;
+    templateLanguage: string;
+    rec: WaRecipientRecord;
+    wamid: string;
+    previewBody: string;
+    status?: 'sent' | 'delivered' | 'read' | 'failed';
+    timestamp?: number;
+  }): Promise<boolean> => {
+    const phone = normalizeWaPhoneClient(args.rec.phone);
+    if (!phone) return false;
+    const ts = Number(args.timestamp || Date.now());
+    const msgId = sanitizeWaMsgIdClient(args.wamid, ts);
+    const bodyStr = String(args.previewBody || `Template: ${args.templateName}`).slice(0, 4096);
+    const msgStatus = args.status || 'sent';
+    try {
+      await setDoc(
+        doc(db, 'wa_conversations', phone),
+        {
+          phone,
+          ...(args.rec.name ? { contactName: String(args.rec.name).slice(0, 160) } : {}),
+          ...(args.rec.shopName ? { shopName: String(args.rec.shopName).slice(0, 160) } : {}),
+          ...(args.rec.city ? { city: String(args.rec.city).slice(0, 120) } : {}),
+          status: 'open',
+          archived: false,
+          unreadCount: 0,
+          lastMessageText: bodyStr.slice(0, 480),
+          lastMessageType: 'template',
+          lastMessageDirection: 'out',
+          lastMessageStatus: msgStatus,
+          lastMessageAt: ts,
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+      await setDoc(
+        doc(db, 'wa_conversations', phone, 'messages', msgId),
+        {
+          id: msgId,
+          phone,
+          ...(args.wamid ? { wamid: String(args.wamid).slice(0, 200) } : {}),
+          direction: 'out',
+          type: 'template',
+          body: bodyStr,
+          templateName: String(args.templateName || '').slice(0, 160),
+          templateLanguage: String(args.templateLanguage || 'en').slice(0, 20),
+          status: msgStatus,
+          sentBy: `Campaign: ${String(args.campaignName || 'Campaign').slice(0, 140)}`.slice(0, 200),
+          timestamp: ts,
+        },
+        { merge: true }
+      );
+      return true;
+    } catch (err) {
+      console.warn('[WA] Client inbox mirror failed:', phone, err);
+      return false;
+    }
+  };
+
+  const backfillMissingInboxForCampaign = async (
+    campaignId: string,
+    prefetchedCamp?: WaCampaignRecord | null,
+    prefetchedRecs?: WaRecipientRecord[]
+  ): Promise<number> => {
+    let camp = prefetchedCamp || campaigns.find((c) => c.id === campaignId) || null;
+    if (!camp) {
+      const snap = await getDoc(doc(db, 'wa_campaigns', campaignId));
+      if (snap.exists()) camp = { ...(snap.data() as WaCampaignRecord), id: snap.id };
+    }
+    if (!camp) return 0;
+    const allRecs = prefetchedRecs || (await fetchRecipientsDirect(campaignId));
+    const tpl = templates.find(
+      (t) => t.name === camp!.templateName && t.language === camp!.templateLanguage
+    );
+    let restored = 0;
+    for (const rec of allRecs) {
+      if (rec.status !== 'sent' && rec.status !== 'delivered' && rec.status !== 'read') continue;
+      const phone = normalizeWaPhoneClient(rec.phone);
+      if (!phone) continue;
+      const convSnap = await getDoc(doc(db, 'wa_conversations', phone)).catch(() => null);
+      const msgId = rec.wamid ? sanitizeWaMsgIdClient(rec.wamid, rec.updatedAt || Date.now()) : '';
+      const msgSnap = msgId
+        ? await getDoc(doc(db, 'wa_conversations', phone, 'messages', msgId)).catch(() => null)
+        : null;
+      if (convSnap?.exists() && (!msgId || msgSnap?.exists())) continue;
+
+      const paramsList = Array.isArray(rec.resolvedParams) ? rec.resolvedParams : [];
+      const preview = tpl?.bodyText
+        ? resolveTemplateBodyPreview(tpl.bodyText, paramsList)
+        : `Template: ${camp.templateName}`;
+      const ok = await mirrorCampaignSentToInbox({
+        campaignName: camp.name,
+        templateName: camp.templateName,
+        templateLanguage: camp.templateLanguage,
+        rec,
+        wamid: rec.wamid || '',
+        previewBody: preview,
+        status: rec.status,
+        timestamp: Number(rec.updatedAt || camp.createdAt || Date.now()),
+      });
+      if (ok) restored++;
+    }
+    return restored;
+  };
+
   const reconcileClientSide = async (campaignId: string) => {
     const campSnap = await getDoc(doc(db, 'wa_campaigns', campaignId));
-    const campData = campSnap.exists() ? (campSnap.data() as WaCampaignRecord) : null;
+    const campData = campSnap.exists() ? ({ ...(campSnap.data() as WaCampaignRecord), id: campSnap.id }) : null;
     const allRecs = await fetchRecipientsDirect(campaignId);
-    const receiptsSnap = await getDocs(query(collection(db, 'wa_message_receipts'), limit(500)));
+    const receiptsSnap = await getDocs(
+      query(collection(db, 'wa_message_receipts'), orderBy('updatedAt', 'desc'), limit(1000))
+    );
     const receiptByWamid = new Map<string, any>();
     receiptsSnap.forEach((d) => {
       const rData = d.data() as any;
-      if (rData?.wamid) receiptByWamid.set(String(rData.wamid), rData);
+      if (rData?.wamid && !receiptByWamid.has(String(rData.wamid))) {
+        receiptByWamid.set(String(rData.wamid), rData);
+      }
     });
     const rank: Record<string, number> = {
       queued: 0,
@@ -930,7 +1046,18 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
         errorMessage: String(rcpt.errorMessage || ''),
         updatedAt: Date.now(),
       });
+      const msgId = sanitizeWaMsgIdClient(rec.wamid, rec.updatedAt || Date.now());
+      await updateDoc(doc(db, 'wa_conversations', rec.phone, 'messages', msgId), {
+        status: nextStatus,
+        ...(rcpt.errorCode ? { errorCode: String(rcpt.errorCode).slice(0, 40) } : {}),
+        ...(rcpt.errorMessage ? { errorMessage: String(rcpt.errorMessage).slice(0, 400) } : {}),
+      }).catch(() => {});
+      await updateDoc(doc(db, 'wa_conversations', rec.phone), {
+        lastMessageStatus: nextStatus,
+        updatedAt: Date.now(),
+      }).catch(() => {});
     }
+    const restoredToInbox = await backfillMissingInboxForCampaign(campaignId, campData, allRecs);
     const counts = computeLocalCounts(allRecs);
     const restoredQueued =
       counts.queued > 0 &&
@@ -942,8 +1069,10 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     });
     const sentTotal = counts.sent + counts.delivered + counts.read;
     const restoredNote = restoredQueued ? ' Queued leads restored — click Resume.' : '';
+    const inboxNote = restoredToInbox > 0 ? ` Restored ${restoredToInbox} missing chat(s) to Inbox.` : '';
+    const failNote = counts.failed > 0 ? ' Open Logs to see Meta failure reasons.' : '';
     toast.success(
-      `Synced: ${counts.total} total · ${sentTotal} sent · ${counts.delivered + counts.read} delivered · ${counts.failed} failed · ${counts.queued} queued.${restoredNote}`
+      `Synced: ${counts.total} total · ${sentTotal} sent · ${counts.delivered + counts.read} delivered · ${counts.failed} failed · ${counts.queued} queued.${inboxNote}${restoredNote}${failNote}`
     );
     await loadFirestoreData();
     if (selectedCampaignId === campaignId) setRecipients(allRecs);
@@ -1072,6 +1201,27 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
             attempts: rec.attempts,
             updatedAt: now,
           });
+          // Guarantee every sent message appears in WhatsApp Inbox even if server REST mirror failed
+          if (sendData.inboxSaved !== true) {
+            const fallbackPreview =
+              sendData.previewBody ||
+              (tpl?.bodyText
+                ? resolveTemplateBodyPreview(
+                    tpl.bodyText,
+                    Array.isArray(rec.resolvedParams) ? rec.resolvedParams : []
+                  )
+                : `Template: ${camp.templateName}`);
+            await mirrorCampaignSentToInbox({
+              campaignName: camp.name,
+              templateName: camp.templateName,
+              templateLanguage: camp.templateLanguage,
+              rec,
+              wamid: rec.wamid,
+              previewBody: fallbackPreview,
+              status: 'sent',
+              timestamp: now,
+            });
+          }
         } else if (sendResp.ok && sendData.success && sendData.status === 'skipped') {
           counts.skipped++;
           rec.status = 'skipped';
@@ -1188,15 +1338,18 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
       }
 
       if (action === 'reconcile') {
+        const restoredToInbox = await backfillMissingInboxForCampaign(campaignId).catch(() => 0);
         const cc = data.counts;
+        const inboxNote = restoredToInbox > 0 ? ` Restored ${restoredToInbox} missing chat(s) to Inbox.` : '';
         if (cc) {
           const sentTotal = (cc.sent || 0) + (cc.delivered || 0) + (cc.read || 0);
           const restoredNote = data.restoredQueued ? ' Queued leads restored — click Resume.' : '';
+          const failNote = (cc.failed || 0) > 0 ? ' Open Logs to see Meta failure reasons.' : '';
           toast.success(
-            `Synced: ${cc.total || 0} total · ${sentTotal} sent · ${cc.delivered + cc.read || 0} delivered · ${cc.failed || 0} failed · ${cc.queued || 0} queued.${restoredNote}`
+            `Synced: ${cc.total || 0} total · ${sentTotal} sent · ${cc.delivered + cc.read || 0} delivered · ${cc.failed || 0} failed · ${cc.queued || 0} queued.${inboxNote}${restoredNote}${failNote}`
           );
         } else {
-          toast.success(`Synced delivery receipts (${data.updated || 0} updated).`);
+          toast.success(`Synced delivery receipts (${data.updated || 0} updated).${inboxNote}`);
         }
       } else if (action === 'start') {
         if (data.started === false && data.reason === 'nothing_queued') {

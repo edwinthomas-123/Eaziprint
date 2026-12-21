@@ -3,8 +3,8 @@
 //         shrinks file size ~50%, adds Windows 7 (PS 2.0) compatibility + polite /shutdown upgrades.
 
 export const LOCAL_AGENT_PORT = 17777;
-export const AGENT_VERSION = '4.6.3';
-export const RELAY_ONLINE_TIMEOUT_MS = 120_000;
+export const AGENT_VERSION = '4.7.0';
+export const RELAY_ONLINE_TIMEOUT_MS = 240_000;
 
 export interface WindowsAgentTemplateParams {
   shopId: string;
@@ -190,6 +190,8 @@ function Invoke-SafeHttp([string]$Url, [string]$Method = "GET", [string]$Body = 
 }
 
 $InstalledPs1 = Join-Path $InstallDir "eaziprints-agent.ps1"
+$LauncherVbs = Join-Path $InstallDir "start-agent.vbs"
+$TaskXmlFile = Join-Path $InstallDir "agent-task.xml"
 
 if ($Install) {
     $selfPs1 = $MyInvocation.MyCommand.Path
@@ -206,11 +208,20 @@ if ($Install) {
     $psExe = Join-Path $PSHOME "powershell.exe"
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
-    $runCmd = '"' + $psExe + '" -NoProfile -WindowStyle Minimized -ExecutionPolicy Bypass -File "' + $targetPs1 + '"'
-    try { Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EaziPrintsPrinterAgent" -Value $runCmd -Force -EA SilentlyContinue } catch {}
-    try { & schtasks.exe /Create /TN "EaziPrintsPrinterAgent" /TR $runCmd /SC ONLOGON /RL LIMITED /F 2>$null | Out-Null } catch {}
+    $wscriptExe = Join-Path $env:SystemRoot "System32\\wscript.exe"
+    if (-not (Test-Path -LiteralPath $wscriptExe)) { $wscriptExe = "wscript.exe" }
 
-    # Politely stop any previous agent instance on port 17777 (zero taskkill /F)
+    # Create silent zero-window background launcher (no taskbar tab, never closed by staff)
+    $vbsWritten = $false
+    try {
+        $vbsExe = $psExe.Replace('"', '""')
+        $vbsPs1 = $targetPs1.Replace('"', '""')
+        $vbsBody = 'CreateObject("WScript.Shell").Run """' + $vbsExe + '"" -NoProfile -ExecutionPolicy Bypass -File ""' + $vbsPs1 + '""", 0, False'
+        Set-Content -LiteralPath $LauncherVbs -Value $vbsBody -Encoding ASCII -Force
+        $vbsWritten = (Test-Path -LiteralPath $LauncherVbs)
+    } catch {}
+
+    # Politely stop any previous agent instance on port 17777 (closes any old visible window too)
     try {
         $hdr = @{}
         if ($AgentToken) { $hdr["X-EaziPrints-Token"] = $AgentToken }
@@ -235,21 +246,46 @@ if ($Install) {
         Start-Sleep -Milliseconds 250
     }
 
-    $quotedFile = '"' + $targetPs1 + '"'
+    # Try launching 100% silently via wscript.exe first (zero window / zero taskbar button)
+    $silentMode = $false
     $startErr = ""
-    try {
-        Start-Process -FilePath $psExe -WindowStyle Minimized -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $quotedFile) -ErrorAction Stop
-    } catch {
-        $startErr = [string]$_.Exception.Message
+    if ($vbsWritten) {
+        try {
+            $vbsArg = '"' + $LauncherVbs + '"'
+            Start-Process -FilePath $wscriptExe -ArgumentList @("//B", "//NoLogo", $vbsArg) -ErrorAction Stop
+            $silentMode = $true
+        } catch {
+            $startErr = [string]$_.Exception.Message
+        }
     }
 
     $h = $null
-    for ($i = 0; $i -lt 18; $i++) {
-        Start-Sleep -Milliseconds 500
+    if ($silentMode) {
+        for ($i = 0; $i -lt 14; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $h = Invoke-SafeHttp "http://127.0.0.1:${LOCAL_AGENT_PORT}/health" "GET" "" 2 $null
+                if ($h -and $h.version -eq "${AGENT_VERSION}") { break }
+            } catch {}
+        }
+    }
+
+    # Safe fallback if IT policy / antivirus blocks wscript.exe
+    if (-not $h -or $h.version -ne "${AGENT_VERSION}") {
+        $silentMode = $false
+        $quotedFile = '"' + $targetPs1 + '"'
         try {
-            $h = Invoke-SafeHttp "http://127.0.0.1:${LOCAL_AGENT_PORT}/health" "GET" "" 2 $null
-            if ($h -and $h.version -eq "${AGENT_VERSION}") { break }
-        } catch {}
+            Start-Process -FilePath $psExe -WindowStyle Minimized -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $quotedFile) -ErrorAction Stop
+        } catch {
+            if (-not $startErr) { $startErr = [string]$_.Exception.Message }
+        }
+        for ($i = 0; $i -lt 16; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $h = Invoke-SafeHttp "http://127.0.0.1:${LOCAL_AGENT_PORT}/health" "GET" "" 2 $null
+                if ($h -and $h.version -eq "${AGENT_VERSION}") { break }
+            } catch {}
+        }
     }
     if (-not $h -or $h.version -ne "${AGENT_VERSION}") {
         Write-Host "Retrying launcher via Windows cmd start..." -ForegroundColor Yellow
@@ -267,6 +303,50 @@ if ($Install) {
         }
     }
 
+    # Persist auto-start (every logon) + silent watchdog (checks every 2 minutes, never expires, works on battery)
+    if ($silentMode -and $vbsWritten) {
+        $runCmd = '"' + $wscriptExe + '" //B //NoLogo "' + $LauncherVbs + '"'
+        $taskCmd = $wscriptExe
+        $taskArgs = '//B //NoLogo "' + $LauncherVbs + '"'
+    } else {
+        $runCmd = '"' + $psExe + '" -NoProfile -WindowStyle Minimized -ExecutionPolicy Bypass -File "' + $targetPs1 + '"'
+        $taskCmd = $psExe
+        $taskArgs = '-NoProfile -WindowStyle Minimized -ExecutionPolicy Bypass -File "' + $targetPs1 + '"'
+    }
+    try { Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EaziPrintsPrinterAgent" -Value $runCmd -Force -EA SilentlyContinue } catch {}
+    $taskRegistered = $false
+    try {
+        $escCmd = [System.Security.SecurityElement]::Escape($taskCmd)
+        $escArgs = [System.Security.SecurityElement]::Escape($taskArgs)
+        $startBoundary = (Get-Date).AddMinutes(1).ToString("yyyy-MM-ddTHH:mm:ss")
+        $taskXml = '<?xml version="1.0" encoding="UTF-16"?>' +
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' +
+            '<Triggers>' +
+            '<LogonTrigger><Enabled>true</Enabled><Delay>PT10S</Delay></LogonTrigger>' +
+            '<TimeTrigger><Repetition><Interval>PT2M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>' + $startBoundary + '</StartBoundary><Enabled>true</Enabled></TimeTrigger>' +
+            '</Triggers>' +
+            '<Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>' +
+            '<Settings>' +
+            '<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' +
+            '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' +
+            '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' +
+            '<StartWhenAvailable>true</StartWhenAvailable>' +
+            '<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>' +
+            '<Enabled>true</Enabled>' +
+            '<Hidden>true</Hidden>' +
+            '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>' +
+            '<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>' +
+            '</Settings>' +
+            '<Actions Context="Author"><Exec><Command>' + $escCmd + '</Command><Arguments>' + $escArgs + '</Arguments></Exec></Actions>' +
+            '</Task>'
+        [IO.File]::WriteAllText($TaskXmlFile, $taskXml, [Text.Encoding]::Unicode)
+        $out = & schtasks.exe /Create /TN "EaziPrintsPrinterAgent" /XML "$TaskXmlFile" /F 2>$null
+        if ($LASTEXITCODE -eq 0) { $taskRegistered = $true }
+    } catch {}
+    if (-not $taskRegistered) {
+        try { & schtasks.exe /Create /TN "EaziPrintsPrinterAgent" /TR $runCmd /SC ONLOGON /RL LIMITED /F 2>$null | Out-Null } catch {}
+    }
+
     $r = $null
     if ($h -and $h.ok) {
         for ($j = 0; $j -lt 10; $j++) {
@@ -279,9 +359,17 @@ if ($Install) {
     }
     if ($r -and $r.ok) {
         if ($r.cloudSynced) {
-            Write-Host "[CONNECTED] Local + Cloud Sync v$($r.version) LIVE! (Auto-starts with Windows)" -ForegroundColor Green
+            if ($silentMode) {
+                Write-Host "[CONNECTED] Silent Background Service v$($r.version) LIVE!" -ForegroundColor Green
+                Write-Host "[INFO] Runs completely invisible in the background. You never need to run this file again!" -ForegroundColor Gray
+                Write-Host "[INFO] Auto-starts with Windows, reconnects automatically, and monitors printer errors live." -ForegroundColor Gray
+            } else {
+                Write-Host "[CONNECTED] Local + Cloud Sync v$($r.version) LIVE! (Auto-starts with Windows)" -ForegroundColor Green
+                Write-Host "[INFO] Closing your browser tabs is OK! Just minimize the 'EaziPrints Printer Agent' window (this PC blocked silent mode)." -ForegroundColor Yellow
+            }
         } else {
             Write-Host "[LOCAL OK] v$($r.version) - retrying cloud sync... ($($r.cloudError))" -ForegroundColor Yellow
+            Write-Host "[WARN] Cloud sync is still retrying. Check internet/firewall so orders arrive when tabs close." -ForegroundColor Yellow
         }
         Write-Host "[PRINTERS] Found $(@($r.printers).Count) physical printer(s):" -ForegroundColor Cyan
         foreach ($p in @($r.printers)) {
@@ -318,6 +406,15 @@ try {
 } catch {}
 
 try { Set-Content -LiteralPath $PidFile -Value ([string]$PID) -Encoding ASCII -Force } catch {}
+try { $host.UI.RawUI.WindowTitle = "EaziPrints Printer Agent v${AGENT_VERSION} (Keep Open - Minimize Only)" } catch {}
+try {
+    Write-Host "==================================================================" -ForegroundColor Cyan
+    Write-Host "  EAZIPRINTS PRINTER AGENT v${AGENT_VERSION} (BACKGROUND SERVICE)" -ForegroundColor Green
+    Write-Host "==================================================================" -ForegroundColor Cyan
+    Write-Host "  Closing your browser tabs is OK!" -ForegroundColor White
+    Write-Host "  Please MINIMIZE this window - closing it pauses auto-printing." -ForegroundColor Yellow
+    Write-Host "==================================================================" -ForegroundColor Cyan
+} catch {}
 Write-AgentLog "Booting EaziPrints Printer Agent v${AGENT_VERSION} (PID $PID)"
 
 $script:UnixEpoch = New-Object DateTime(1970,1,1,0,0,0,[DateTimeKind]::Utc)
@@ -682,6 +779,8 @@ $script:LastOrderDoneId = ""
 $script:LastOrderMsg = ""
 $script:LastOrderErr = ""
 
+$script:CloudEverLoggedOk = $false
+
 function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrderId, $DoneOrderMsg, $OrderErrMsg) {
     if (-not $FsDocUrl -or -not $FsApiKey) { $script:LastCloudErr = "Missing cloud config"; return $false }
     try {
@@ -694,13 +793,14 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
         }
         $fields = @{
             shopId = @{ stringValue = $ShopId }
+            online = @{ booleanValue = $true }
             hostName = @{ stringValue = [string]$env:COMPUTERNAME }
             platform = @{ stringValue = "win32" }
             version = @{ stringValue = "${AGENT_VERSION}" }
             lastPing = @{ integerValue = $nowMs }
             printersJson = @{ stringValue = $prnJson }
         }
-        $masks = @("shopId","hostName","platform","version","lastPing","printersJson")
+        $masks = @("shopId","online","hostName","platform","version","lastPing","printersJson")
         if ($DoneTestId) {
             $fields["lastTestDoneId"] = @{ stringValue = [string]$DoneTestId }
             $fields["lastTestMessage"] = @{ stringValue = [string]$DoneTestMsg }
@@ -718,13 +818,23 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
         $maskQs = ($masks | ForEach-Object { "updateMask.fieldPaths=$_" }) -join "&"
         $url = "$FsDocUrl" + "?" + $maskQs + "&key=" + $FsApiKey
         $body = To-SafeJson @{ fields = $fields }
-        Invoke-SafeHttp $url "PATCH" $body 6 $null | Out-Null
+        try {
+            Invoke-SafeHttp $url "PATCH" $body 7 $null | Out-Null
+        } catch {
+            # Fallback for firewalls/proxies that block HTTP PATCH
+            Invoke-SafeHttp $url "POST" $body 7 @{ "X-HTTP-Method-Override" = "PATCH" } | Out-Null
+        }
+        if (-not $script:CloudEverLoggedOk -or $script:LastCloudErr) {
+            $script:CloudEverLoggedOk = $true
+            try { Write-Host ("[LIVE] Synced " + $prnArr.Count + " printer(s) with EaziPrints Cloud (staying online even when tabs close).") -ForegroundColor Green } catch {}
+        }
         $script:LastCloudErr = ""
         return $true
     } catch {
         $errTxt = [string]$_.Exception.Message
         if ($errTxt -ne $script:LastCloudErr) {
             Write-AgentLog ("Cloud heartbeat error: " + $errTxt)
+            try { Write-Host ("[RETRY] Cloud sync error: " + $errTxt) -ForegroundColor Yellow } catch {}
         }
         $script:LastCloudErr = $errTxt
         return $false
@@ -1022,11 +1132,23 @@ for ($try = 0; $try -lt 10; $try++) {
 }
 if (-not $started) { Write-AgentLog ("Port $Port bind failed ($bindErr) - running in Cloud-Sync-Only mode") }
 
+function Get-PrinterSignature($List) {
+    $arr = Normalize-PrinterArray $List
+    if ($arr.Count -eq 0) { return "NONE" }
+    $parts = @()
+    foreach ($p in $arr) {
+        $parts += ([string]$p.name + "|" + [string]$p.status + "|" + [string]$p.isReady + "|" + [string]$p.isDefault)
+    }
+    return ($parts -join ";")
+}
+
 $cloudOk = $false
 $script:InitWarmupDone = $false
 $script:CachedPrinters = @()
+$script:LastPrinterSig = ""
 $script:ShouldStop = $false
 $lastHb = [DateTime]::MinValue
+$lastPrnCheck = [DateTime]::MinValue
 $lastPoll = [DateTime]::UtcNow
 $lastLoopUtc = [DateTime]::UtcNow
 $lastBindRetryUtc = [DateTime]::UtcNow
@@ -1041,6 +1163,7 @@ try {
             $script:CloudBackoffUntilUtc = [DateTime]::MinValue
             try { [Net.ServicePointManager]::FindServicePoint([Uri]$FsDocUrl).CloseConnectionGroup("") } catch {}
             $lastHb = [DateTime]::MinValue
+            $lastPrnCheck = [DateTime]::MinValue
             $lastPoll = [DateTime]::MinValue
         }
         $lastLoopUtc = $nowUtc
@@ -1057,27 +1180,43 @@ try {
         if (-not $script:InitWarmupDone -and (-not $started -or -not $listener.Pending())) {
             $script:InitWarmupDone = $true
             $curPrn = Refresh-CachedPrinters $true
+            $curSig = Get-PrinterSignature $curPrn
             $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
+            if ($cloudOk) { $script:LastPrinterSig = $curSig }
             $lastHb = [DateTime]::UtcNow
+            $lastPrnCheck = $lastHb
         }
 
         $nowUtc = [DateTime]::UtcNow
         if ($script:InitWarmupDone -and $nowUtc -ge $script:CloudBackoffUntilUtc) {
-            if (($nowUtc - $lastHb).TotalSeconds -ge 10) {
-                $lastHb = $nowUtc
+            $didSync = $false
+            if (($nowUtc - $lastPrnCheck).TotalSeconds -ge 4) {
+                $lastPrnCheck = $nowUtc
                 $curPrn = Refresh-CachedPrinters $true
-                $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
-                if ($cloudOk) {
-                    $script:ConsecutiveCloudFails = 0
-                } else {
-                    $script:ConsecutiveCloudFails++
-                    $waitSec = [Math]::Min(18, 3 * $script:ConsecutiveCloudFails)
-                    $script:CloudBackoffUntilUtc = [DateTime]::UtcNow.AddSeconds($waitSec)
-                    if ($script:ConsecutiveCloudFails -ge 3) {
-                        try { [Net.ServicePointManager]::FindServicePoint([Uri]$FsDocUrl).CloseConnectionGroup("") } catch {}
+                $curSig = Get-PrinterSignature $curPrn
+                $statusChanged = ($curSig -ne $script:LastPrinterSig)
+                $keepAliveDue = (($nowUtc - $lastHb).TotalSeconds -ge 12)
+                if ($statusChanged -or $keepAliveDue) {
+                    $didSync = $true
+                    $lastHb = $nowUtc
+                    if ($statusChanged) {
+                        Write-AgentLog ("Printer state changed -> " + $curSig)
+                    }
+                    $cloudOk = Sync-CloudHeartbeat $curPrn "" "" "" "" ""
+                    if ($cloudOk) {
+                        $script:LastPrinterSig = $curSig
+                        $script:ConsecutiveCloudFails = 0
+                    } else {
+                        $script:ConsecutiveCloudFails++
+                        $waitSec = [Math]::Min(15, 3 * $script:ConsecutiveCloudFails)
+                        $script:CloudBackoffUntilUtc = [DateTime]::UtcNow.AddSeconds($waitSec)
+                        if ($script:ConsecutiveCloudFails -ge 3) {
+                            try { [Net.ServicePointManager]::FindServicePoint([Uri]$FsDocUrl).CloseConnectionGroup("") } catch {}
+                        }
                     }
                 }
-            } elseif (($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
+            }
+            if (-not $didSync -and ($nowUtc - $lastPoll).TotalSeconds -ge 1.5) {
                 $lastPoll = $nowUtc
                 Poll-CloudJobs
             }
@@ -1272,7 +1411,8 @@ export function buildWindowsSelfContainedCmdCore(params: WindowsAgentTemplatePar
     '  echo [TIP] If Windows blocked scripts, use Safe ZIP or Copy-Paste PowerShell on your dashboard.',
     ')',
     'echo.',
-    'echo Done! Return to your EaziPrints browser tab.',
+    'echo Done! EaziPrints now runs silently in the background.',
+    'echo You can close this window and your browser tabs - you never need to run this file again.',
     'pause',
     'exit /b',
     '#__EAZI_PS1_START__',
@@ -1304,7 +1444,8 @@ export function buildWindowsZipLauncherCmd(): string {
     'if not exist "%PS_BIN%" set "PS_BIN=powershell.exe"',
     '"%PS_BIN%" -NoProfile -ExecutionPolicy Bypass -File "%EP_OUT%" -Install',
     'echo.',
-    'echo Done! Return to your EaziPrints browser tab.',
+    'echo Done! EaziPrints now runs silently in the background.',
+    'echo You can close this window and your browser tabs - you never need to run this file again.',
     'pause',
     'exit /b',
   ].join('\r\n');
@@ -1339,7 +1480,8 @@ export function buildWindowsTinyCmd(psDownloadUrl: string): string {
     ')',
     '"%PS_BIN%" -NoProfile -ExecutionPolicy Bypass -File "%EP_OUT%" -Install',
     'echo.',
-    'echo Done! Return to your EaziPrints browser tab.',
+    'echo Done! EaziPrints now runs silently in the background.',
+    'echo You can close this window and your browser tabs - you never need to run this file again.',
     'pause',
     'exit /b',
   ].join('\r\n');

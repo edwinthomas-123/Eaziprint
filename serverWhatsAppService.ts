@@ -895,52 +895,58 @@ export async function runCampaignWorker(params: {
             authToken
           );
 
-          // Mirror sent campaign template into WhatsApp Inbox so admin sees outgoing history & replies in context
+          // Mirror sent campaign template into WhatsApp Inbox (with 1 retry so threads are never silently dropped)
           try {
             const msgId = sanitizeWaMessageId(
               sendResult.wamid || `camp_${now}_${Math.random().toString(36).slice(2, 7)}`
             );
             const resolvedPreview = resolveWaTemplatePreviewText(tplBodyText, bodyParams);
             const bodyStr = (resolvedPreview || `Template: ${templateName}`).slice(0, 4096);
-            const convOk = await upsertConversationWithIncrement({
-              fs,
+            const convFields = {
               phone,
-              authToken,
-              fields: {
+              ...(rData.name ? { contactName: String(rData.name).slice(0, 160) } : {}),
+              ...(rData.shopName ? { shopName: String(rData.shopName).slice(0, 160) } : {}),
+              ...(rData.city ? { city: String(rData.city).slice(0, 120) } : {}),
+              status: 'open',
+              archived: false,
+              unreadCount: 0,
+              lastMessageText: bodyStr.slice(0, 480),
+              lastMessageType: 'template',
+              lastMessageDirection: 'out',
+              lastMessageStatus: 'sent',
+              lastMessageAt: now,
+              updatedAt: now,
+            };
+            const msgFields = {
+              id: msgId,
+              phone,
+              ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
+              direction: 'out',
+              type: 'template',
+              body: bodyStr,
+              templateName: templateName.slice(0, 160),
+              templateLanguage: templateLanguage.slice(0, 20),
+              status: 'sent',
+              sentBy: `Campaign: ${campaignName}`.slice(0, 200),
+              timestamp: now,
+            };
+            for (let mTry = 0; mTry < 2; mTry++) {
+              const convOk = await upsertConversationWithIncrement({
+                fs,
                 phone,
-                ...(rData.name ? { contactName: String(rData.name).slice(0, 160) } : {}),
-                ...(rData.shopName ? { shopName: String(rData.shopName).slice(0, 160) } : {}),
-                ...(rData.city ? { city: String(rData.city).slice(0, 120) } : {}),
-                status: 'open',
-                archived: false,
-                unreadCount: 0,
-                lastMessageText: bodyStr.slice(0, 480),
-                lastMessageType: 'template',
-                lastMessageDirection: 'out',
-                lastMessageStatus: 'sent',
-                lastMessageAt: now,
-                updatedAt: now,
-              },
-            });
-            if (convOk) {
-              await fs.updateDoc(
-                `wa_conversations/${phone}/messages`,
-                msgId,
-                {
-                  id: msgId,
-                  phone,
-                  ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
-                  direction: 'out',
-                  type: 'template',
-                  body: bodyStr,
-                  templateName: templateName.slice(0, 160),
-                  templateLanguage: templateLanguage.slice(0, 20),
-                  status: 'sent',
-                  sentBy: `Campaign: ${campaignName}`.slice(0, 200),
-                  timestamp: now,
-                },
-                authToken
-              );
+                authToken,
+                fields: convFields,
+              });
+              if (convOk) {
+                const msgSaved = await fs.updateDoc(
+                  `wa_conversations/${phone}/messages`,
+                  msgId,
+                  msgFields,
+                  authToken
+                );
+                if (msgSaved !== false) break;
+              }
+              if (mTry === 0) await sleep(350);
             }
           } catch (inboxErr: any) {
             console.warn('[WA WORKER] Inbox mirror warning:', inboxErr?.message || inboxErr);
@@ -1079,6 +1085,31 @@ export async function reconcileCampaignReceipts(params: {
       },
       authToken
     );
+
+    const recPhone = normalizeWaPhone(rec.data?.phone || rec.id);
+    if (recPhone) {
+      const msgId = sanitizeWaMessageId(wamid);
+      await fs
+        .updateDoc(
+          `wa_conversations/${recPhone}/messages`,
+          msgId,
+          {
+            status: nextStatus,
+            ...(rcpt.errorCode ? { errorCode: String(rcpt.errorCode).slice(0, 40) } : {}),
+            ...(rcpt.errorMessage ? { errorMessage: String(rcpt.errorMessage).slice(0, 400) } : {}),
+          },
+          authToken
+        )
+        .catch(() => {});
+      await fs
+        .updateDoc(
+          'wa_conversations',
+          recPhone,
+          { lastMessageStatus: nextStatus, updatedAt: Date.now() },
+          authToken
+        )
+        .catch(() => {});
+    }
   }
 
   const counts = computeCountsFromRecipients(recipients);
@@ -1124,6 +1155,8 @@ export async function sendSingleCampaignRecipient(params: {
   errorMessage?: string;
   fatal?: boolean;
   previewBody?: string;
+  inboxSaved?: boolean;
+  inboxError?: string;
 }> {
   const { fs, campaignId, authToken } = params;
   const phone = normalizeWaPhone(params.phone);
@@ -1202,59 +1235,76 @@ export async function sendSingleCampaignRecipient(params: {
   const resolvedPreview = resolveWaTemplatePreviewText(tplBodyText, bodyParams);
   const bodyStr = (resolvedPreview || `Template: ${templateName}`).slice(0, 4096);
 
-  // Mirror sent campaign template into WhatsApp Inbox so outgoing history & replies stay together
+  // Mirror sent campaign template into WhatsApp Inbox (with 1 retry) and report inboxSaved explicitly
+  let inboxSaved = false;
+  let inboxError = '';
   try {
     const msgId = sanitizeWaMessageId(
       sendResult.wamid || `camp_${now}_${Math.random().toString(36).slice(2, 7)}`
     );
-    const convOk = await upsertConversationWithIncrement({
-      fs,
+    const convFields = {
       phone,
-      authToken,
-      fields: {
+      ...(params.name ? { contactName: String(params.name).slice(0, 160) } : {}),
+      ...(params.shopName ? { shopName: String(params.shopName).slice(0, 160) } : {}),
+      ...(params.city ? { city: String(params.city).slice(0, 120) } : {}),
+      status: 'open',
+      archived: false,
+      unreadCount: 0,
+      lastMessageText: bodyStr.slice(0, 480),
+      lastMessageType: 'template',
+      lastMessageDirection: 'out',
+      lastMessageStatus: 'sent',
+      lastMessageAt: now,
+      updatedAt: now,
+    };
+    const msgFields = {
+      id: msgId,
+      phone,
+      ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
+      direction: 'out',
+      type: 'template',
+      body: bodyStr,
+      templateName: templateName.slice(0, 160),
+      templateLanguage: templateLanguage.slice(0, 20),
+      status: 'sent',
+      sentBy: `Campaign: ${String(params.campaignName || campaignId).slice(0, 140)}`.slice(0, 200),
+      timestamp: now,
+    };
+    for (let mTry = 0; mTry < 2; mTry++) {
+      const convOk = await upsertConversationWithIncrement({
+        fs,
         phone,
-        ...(params.name ? { contactName: String(params.name).slice(0, 160) } : {}),
-        ...(params.shopName ? { shopName: String(params.shopName).slice(0, 160) } : {}),
-        ...(params.city ? { city: String(params.city).slice(0, 120) } : {}),
-        status: 'open',
-        archived: false,
-        unreadCount: 0,
-        lastMessageText: bodyStr.slice(0, 480),
-        lastMessageType: 'template',
-        lastMessageDirection: 'out',
-        lastMessageStatus: 'sent',
-        lastMessageAt: now,
-        updatedAt: now,
-      },
-    });
-    if (convOk) {
-      await fs.updateDoc(
-        `wa_conversations/${phone}/messages`,
-        msgId,
-        {
-          id: msgId,
-          phone,
-          ...(sendResult.wamid ? { wamid: sendResult.wamid.slice(0, 200) } : {}),
-          direction: 'out',
-          type: 'template',
-          body: bodyStr,
-          templateName: templateName.slice(0, 160),
-          templateLanguage: templateLanguage.slice(0, 20),
-          status: 'sent',
-          sentBy: `Campaign: ${String(params.campaignName || campaignId).slice(0, 140)}`.slice(0, 200),
-          timestamp: now,
-        },
-        authToken
-      );
+        authToken,
+        fields: convFields,
+      });
+      if (convOk) {
+        const msgOk = await fs.updateDoc(
+          `wa_conversations/${phone}/messages`,
+          msgId,
+          msgFields,
+          authToken
+        );
+        if (msgOk !== false) {
+          inboxSaved = true;
+          break;
+        }
+        inboxError = 'Could not save message entry to WhatsApp Inbox.';
+      } else {
+        inboxError = 'Could not save conversation entry to WhatsApp Inbox.';
+      }
+      if (mTry === 0) await sleep(350);
     }
   } catch (inboxErr: any) {
-    console.warn('[WA SEND ONE] Inbox mirror warning:', inboxErr?.message || inboxErr);
+    inboxError = String(inboxErr?.message || inboxErr).slice(0, 240);
+    console.warn('[WA SEND ONE] Inbox mirror warning:', inboxError);
   }
 
   return {
     status: 'sent',
     wamid: sendResult.wamid || '',
     previewBody: bodyStr,
+    inboxSaved,
+    ...(inboxError ? { inboxError } : {}),
   };
 }
 

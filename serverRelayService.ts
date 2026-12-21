@@ -37,6 +37,7 @@ interface ShopRelayState {
   version: string;
   airprintCapable: boolean;
   lastHeartbeat: number;
+  lastFirestorePingAt?: number;
   printers: RelayPrinter[];
   deletedPrinterNames: Set<string>;
   jobs: RelayJob[];
@@ -378,8 +379,13 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
       state.lastHeartbeat = Date.now();
       state.printers = filtered;
 
-      // Persist printer snapshot in device_sessions/relay_<shopId> when printer list changes
-      if (prevSignature !== nextSignature) {
+      // Persist printer snapshot & live lastPing in device_sessions/relay_<shopId>
+      // on printer changes AND every 30s so steady printers never falsely expire to Offline.
+      const nowMs = Date.now();
+      const shouldPersistPing =
+        prevSignature !== nextSignature ||
+        nowMs - (state.lastFirestorePingAt || 0) >= 30_000;
+      if (shouldPersistPing) {
         const cleanShopId = shopId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'shop';
         try {
           await deps.updateFirestoreDoc('device_sessions', `relay_${cleanShopId}`, {
@@ -390,8 +396,9 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
             version,
             lastPing: state.lastHeartbeat,
             printersJson: JSON.stringify(filtered),
-            updatedAt: Date.now(),
+            updatedAt: nowMs,
           });
+          state.lastFirestorePingAt = nowMs;
         } catch (_) {}
       }
 
@@ -416,6 +423,18 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
       }
 
       state.lastHeartbeat = Date.now();
+      if (state.lastHeartbeat - (state.lastFirestorePingAt || 0) >= 30_000) {
+        const cleanShopId = shopId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'shop';
+        try {
+          await deps.updateFirestoreDoc('device_sessions', `relay_${cleanShopId}`, {
+            shopId: cleanShopId,
+            online: true,
+            lastPing: state.lastHeartbeat,
+            updatedAt: state.lastHeartbeat,
+          });
+          state.lastFirestorePingAt = state.lastHeartbeat;
+        } catch (_) {}
+      }
 
       // Clean old completed jobs (> 5 min)
       const cutoff = Date.now() - 5 * 60 * 1000;
@@ -781,7 +800,7 @@ foreach ($p in $detected) {
     Write-Host "   -> $($p.name) ($($p.port))$tag" -ForegroundColor White
 }
 Write-Host ""
-Write-Host "You can minimize or close this window anytime — auto-start keeps it running." -ForegroundColor Gray
+Write-Host "Auto-start is installed — this runs silently in the background every time Windows starts." -ForegroundColor Gray
 
 # Prevent duplicate background loops using a named Mutex
 $mutexName = "Global\\EaziPrintsRelay_$ShopId"
