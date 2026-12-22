@@ -491,6 +491,48 @@
         "hoursEnd": { "type": "string", "maxLength": 10 },
         "updatedAt": { "type": "number" }
       }
+    },
+    "SiteAnalyticsDaily": {
+      "title": "SiteAnalyticsDaily",
+      "description": "Compact privacy-safe daily website analytics rollup document",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "maxLength": 10, "pattern": "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$" },
+        "pageViews": { "type": "number" },
+        "visits": { "type": "number" },
+        "newVisitors": { "type": "number" },
+        "returningVisitors": { "type": "number" },
+        "toolOpens": { "type": "number" },
+        "qrScans": { "type": "number" },
+        "devices": { "type": "object" },
+        "sources": { "type": "object" },
+        "pages": { "type": "object" },
+        "tools": { "type": "object" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["date", "updatedAt"]
+    },
+    "SiteAnalyticsEvent": {
+      "title": "SiteAnalyticsEvent",
+      "description": "Anonymous recent session or tool usage event for the Super Admin live feed",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["visit", "tool_open", "qr_scan"] },
+        "visitorTag": { "type": "string", "maxLength": 24, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isNew": { "type": "boolean" },
+        "page": { "type": "string", "maxLength": 40 },
+        "path": { "type": "string", "maxLength": 120 },
+        "toolSlug": { "type": "string", "maxLength": 80 },
+        "toolTitle": { "type": "string", "maxLength": 120 },
+        "toolCategory": { "type": "string", "maxLength": 40 },
+        "device": { "type": "string", "enum": ["mobile", "tablet", "desktop"] },
+        "source": { "type": "string", "enum": ["direct", "google", "whatsapp", "instagram", "facebook", "youtube", "other"] },
+        "browser": { "type": "string", "maxLength": 32 },
+        "dateKey": { "type": "string", "maxLength": 10, "pattern": "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "type", "visitorTag", "isNew", "device", "source", "dateKey", "createdAt"]
     }
   },
   "firestore": {
@@ -605,6 +647,14 @@
     "wa_business_settings/{docId}": {
       "schema": "WaBusinessSettings",
       "description": "Admin-only WhatsApp greeting and away automation settings"
+    },
+    "site_analytics_daily/{dateKey}": {
+      "schema": "SiteAnalyticsDaily",
+      "description": "Admin-readable daily website traffic, new/returning visitors, devices, sources, pages, and tool usage aggregates"
+    },
+    "site_analytics_events/{eventId}": {
+      "schema": "SiteAnalyticsEvent",
+      "description": "Anonymous recent visit, QR scan, and tool usage events readable only by Super Admin"
     }
   }
 }

@@ -17,6 +17,7 @@ import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
 import { AdminMailCenter } from '../components/admin/AdminMailCenter';
 import { AdminWhatsAppCenter } from '../components/admin/AdminWhatsAppCenter';
+import { AdminAnalyticsPanel } from '../components/admin/AdminAnalyticsPanel';
 import {
   TEST_DEMO_DURATION_MS,
   getTestDemoRemainingMs,
@@ -35,7 +36,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [updatingPin, setUpdatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'whatsapp' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'whatsapp' | 'settings'>('overview');
 
   // Data states
   const [stats, setStats] = useState<GlobalPlatformStats | null>(null);
@@ -1042,6 +1043,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
       <div className="flex items-center gap-2 border-b border-slate-200/80 pb-2 overflow-x-auto">
         {[
           { id: 'overview', label: 'Platform Overview' },
+          { id: 'analytics', label: 'Website Analytics' },
           { id: 'shops', label: `Print Shops (${shops.length})`, badge: pendingShops.length > 0 ? `${pendingShops.length} Pending` : undefined },
           {
             id: 'settlements',
@@ -2406,6 +2408,9 @@ export function MasterAdmin({ user }: { user: User | null }) {
           getAdminHeaders={getAdminHeaders}
         />
       )}
+
+      {/* TAB 1B: WEBSITE ANALYTICS & TOOL USAGE */}
+      {activeTab === 'analytics' && <AdminAnalyticsPanel />}
 
       {/* TAB 7: SYSTEM & ANNOUNCEMENT & ADMIN ROLES */}
       {activeTab === 'settings' && (

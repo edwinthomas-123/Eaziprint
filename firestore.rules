@@ -473,6 +473,55 @@ service cloud.firestore {
         (!('updatedAt' in data) || data.updatedAt is number);
     }
 
+    function isValidDateKey(dateKey) {
+      return dateKey is string && dateKey.size() == 10 && dateKey.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidAnalyticsDailyPayload(data, dateKey) {
+      return data.keys().hasAll(['date', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'date', 'pageViews', 'visits', 'newVisitors', 'returningVisitors',
+          'toolOpens', 'qrScans', 'devices', 'sources', 'pages', 'tools', 'updatedAt'
+        ]) &&
+        isValidDateKey(dateKey) &&
+        data.date == dateKey &&
+        data.updatedAt is number &&
+        (!('pageViews' in data) || (data.pageViews is int && data.pageViews >= 0 && data.pageViews <= 100000000)) &&
+        (!('visits' in data) || (data.visits is int && data.visits >= 0 && data.visits <= 100000000)) &&
+        (!('newVisitors' in data) || (data.newVisitors is int && data.newVisitors >= 0 && data.newVisitors <= 100000000)) &&
+        (!('returningVisitors' in data) || (data.returningVisitors is int && data.returningVisitors >= 0 && data.returningVisitors <= 100000000)) &&
+        (!('toolOpens' in data) || (data.toolOpens is int && data.toolOpens >= 0 && data.toolOpens <= 100000000)) &&
+        (!('qrScans' in data) || (data.qrScans is int && data.qrScans >= 0 && data.qrScans <= 100000000)) &&
+        (!('devices' in data) || (data.devices is map && data.devices.size() <= 5)) &&
+        (!('sources' in data) || (data.sources is map && data.sources.size() <= 15)) &&
+        (!('pages' in data) || (data.pages is map && data.pages.size() <= 30)) &&
+        (!('tools' in data) || (data.tools is map && data.tools.size() <= 200));
+    }
+
+    function isValidAnalyticsEventPayload(data, eventId) {
+      return data.keys().hasAll(['id', 'type', 'visitorTag', 'isNew', 'device', 'source', 'dateKey', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'type', 'visitorTag', 'isNew', 'page', 'path',
+          'toolSlug', 'toolTitle', 'toolCategory',
+          'device', 'source', 'browser', 'dateKey', 'createdAt'
+        ]) &&
+        isValidId(eventId) &&
+        data.id == eventId &&
+        data.type is string && data.type in ['visit', 'tool_open', 'qr_scan'] &&
+        data.visitorTag is string && data.visitorTag.size() >= 2 && data.visitorTag.size() <= 24 && data.visitorTag.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.isNew is bool &&
+        (!('page' in data) || (data.page is string && data.page.size() <= 40)) &&
+        (!('path' in data) || (data.path is string && data.path.size() <= 120)) &&
+        (!('toolSlug' in data) || (data.toolSlug is string && data.toolSlug.size() <= 80)) &&
+        (!('toolTitle' in data) || (data.toolTitle is string && data.toolTitle.size() <= 120)) &&
+        (!('toolCategory' in data) || (data.toolCategory is string && data.toolCategory.size() <= 40)) &&
+        data.device is string && data.device in ['mobile', 'tablet', 'desktop'] &&
+        data.source is string && data.source in ['direct', 'google', 'whatsapp', 'instagram', 'facebook', 'youtube', 'other'] &&
+        (!('browser' in data) || (data.browser is string && data.browser.size() <= 32)) &&
+        isValidDateKey(data.dateKey) &&
+        data.createdAt is number;
+    }
+
     // =====================================================
     // SHOPS COLLECTION
     // =====================================================
@@ -974,6 +1023,57 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow create, update: if isValidId(docId) && isSuperAdmin() && isValidWaBusinessSettingsPayload(incoming());
       allow delete: if isValidId(docId) && isSuperAdmin();
+    }
+
+    // =====================================================
+    // WEBSITE ANALYTICS (Anonymous Write, Super Admin Read)
+    // =====================================================
+    match /site_analytics_daily/{dateKey} {
+      allow get: if isValidDateKey(dateKey) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidDateKey(dateKey) && isValidAnalyticsDailyPayload(incoming(), dateKey) && (
+        isSuperAdmin() || (
+          incoming().get('pageViews', 0) <= 1 &&
+          incoming().get('visits', 0) <= 1 &&
+          incoming().get('newVisitors', 0) <= 1 &&
+          incoming().get('returningVisitors', 0) <= 1 &&
+          incoming().get('toolOpens', 0) <= 1 &&
+          incoming().get('qrScans', 0) <= 1
+        )
+      );
+      allow update: if isValidDateKey(dateKey) && isValidAnalyticsDailyPayload(incoming(), dateKey) && (
+        isSuperAdmin() || (
+          incoming().date == existing().date &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pageViews', 'visits', 'newVisitors', 'returningVisitors',
+            'toolOpens', 'qrScans', 'devices', 'sources', 'pages', 'tools', 'updatedAt'
+          ]) &&
+          incoming().get('pageViews', 0) >= existing().get('pageViews', 0) &&
+          incoming().get('pageViews', 0) - existing().get('pageViews', 0) <= 1 &&
+          incoming().get('visits', 0) >= existing().get('visits', 0) &&
+          incoming().get('visits', 0) - existing().get('visits', 0) <= 1 &&
+          incoming().get('newVisitors', 0) >= existing().get('newVisitors', 0) &&
+          incoming().get('newVisitors', 0) - existing().get('newVisitors', 0) <= 1 &&
+          incoming().get('returningVisitors', 0) >= existing().get('returningVisitors', 0) &&
+          incoming().get('returningVisitors', 0) - existing().get('returningVisitors', 0) <= 1 &&
+          incoming().get('toolOpens', 0) >= existing().get('toolOpens', 0) &&
+          incoming().get('toolOpens', 0) - existing().get('toolOpens', 0) <= 1 &&
+          incoming().get('qrScans', 0) >= existing().get('qrScans', 0) &&
+          incoming().get('qrScans', 0) - existing().get('qrScans', 0) <= 1 &&
+          incoming().get('devices', {}).size() >= existing().get('devices', {}).size() &&
+          incoming().get('sources', {}).size() >= existing().get('sources', {}).size() &&
+          incoming().get('pages', {}).size() >= existing().get('pages', {}).size() &&
+          incoming().get('tools', {}).size() >= existing().get('tools', {}).size()
+        )
+      );
+      allow delete: if isValidDateKey(dateKey) && isSuperAdmin();
+    }
+
+    match /site_analytics_events/{eventId} {
+      allow get: if isValidId(eventId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(eventId) && isValidAnalyticsEventPayload(incoming(), eventId);
+      allow update, delete: if isValidId(eventId) && isSuperAdmin();
     }
 
     // =====================================================

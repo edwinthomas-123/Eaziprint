@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { trackToolOpen } from '../services/analyticsService';
 import { ToolsLayout, ToolCategory } from './ToolsLayout';
 import { MergePDFTool, SplitPDFTool } from '../components/PDFTools';
 import { SmartIDPrintTool } from '../components/SmartIDPrintTool';
@@ -385,6 +386,11 @@ export function Tools() {
     () => (activeTool ? ALL_TOOLS.find((t) => t.id === activeTool) || null : null),
     [activeTool]
   );
+
+  useEffect(() => {
+    if (!activeToolItem) return;
+    void trackToolOpen(activeToolItem.slug, activeToolItem.title, activeToolItem.category);
+  }, [activeToolItem?.slug, activeToolItem?.title, activeToolItem?.category]);
 
   if (activeTool && activeToolItem) {
     const engine = activeToolItem.engine;

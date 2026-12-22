@@ -17,6 +17,7 @@ import { AdminProtectedGuard } from './components/admin/AdminProtectedGuard';
 import { unlockPageScroll } from './utils/razorpay';
 import { Track } from './pages/Track';
 import { APP_WHATSAPP_SUPPORT_URL } from './constants/contact';
+import { trackPageView } from './services/analyticsService';
 
 function isChunkLoadError(err: unknown): boolean {
   const msg = String((err as any)?.message || err || '');
@@ -127,6 +128,7 @@ function AppContent() {
   // Ensure mobile scrolling is never left locked after navigating back from payment or modal overlays
   useEffect(() => {
     unlockPageScroll(true);
+    void trackPageView(location.pathname);
   }, [location.pathname]);
 
   useEffect(() => {
