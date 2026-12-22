@@ -182,6 +182,20 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
 
       await setDoc(doc(db, 'settlement_requests', requestId), payload);
 
+      auth.currentUser
+        ?.getIdToken()
+        .then((token) =>
+          fetch('/api/settlements/notify-requested', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ requestId }),
+          })
+        )
+        .catch(() => {});
+
       setShowRequestModal(false);
       setJustInitiatedNotice(true);
       toast.success('Your request is initiated. It will be credited within 24 hours.', {

@@ -114,13 +114,15 @@ const DEFAULT_MAILBOXES: Record<MailboxKey, MailboxIdentity> = {
   },
 };
 
+const OWNER_ALERT_EMAIL = 'edwinmoothedan2006@gmail.com';
+
 const DEFAULT_TRIGGERS: Record<MailTriggerKey, boolean> = {
   planPurchased: true,
   planRenewed: true,
   shopVerified: true,
   settlementPaid: true,
   storeOrders: true,
-  printOrders: true,
+  printOrders: false,
   adminAlerts: true,
 };
 
@@ -791,7 +793,7 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
 }
 
 /**
- * 1B. Automated New Shop Registered Welcome Email (noreply@eaziprints.com, replyTo info@eaziprints.com)
+ * 1B. Automated New Shop Registered Welcome Email + Owner Alert to edwinmoothedan2006@gmail.com
  */
 export async function sendShopRegisteredEmail(params: {
   shop: any;
@@ -801,50 +803,152 @@ export async function sendShopRegisteredEmail(params: {
   const noReplyIdentity = currentConfig.mailboxes.noreply;
   const executiveEmail = getExecutiveAlertRecipient();
   const recipient = String(shop?.email || shop?.ownerEmail || fallbackEmail || '').trim();
-  if (!recipient || !recipient.includes('@')) {
-    return { success: false, error: 'No valid shop email' };
-  }
-
   const shopName = shop?.name || 'Your Print Shop';
   const ownerName = shop?.ownerName || shop?.upiName || 'Partner';
+  const phone = shop?.phone || 'Not provided';
   const location = [shop?.city, shop?.district].filter(Boolean).join(', ') || 'Kerala';
+  const statusLabel = shop?.status === 'approved' ? 'Verified & Live' : 'Pending Quick Verification';
 
-  const bodyHtml = `
-    <p style="margin:0 0 14px 0;">Hello <strong>${escapeHtml(ownerName)}</strong>,</p>
-    <p style="margin:0 0 16px 0;">
-      Welcome to EaziPrints! Your print shop <strong>${escapeHtml(shopName)}</strong> has been registered successfully. You can open your Partner Dashboard right away while we complete quick verification.
-    </p>
+  let res: { success: boolean; simulated?: boolean; error?: string } = {
+    success: true,
+    simulated: false,
+  };
+
+  if (recipient && recipient.includes('@')) {
+    const bodyHtml = `
+      <p style="margin:0 0 14px 0;">Hello <strong>${escapeHtml(ownerName)}</strong>,</p>
+      <p style="margin:0 0 16px 0;">
+        Welcome to EaziPrints! Your print shop <strong>${escapeHtml(shopName)}</strong> has been registered successfully. You can open your Partner Dashboard right away while we complete quick verification.
+      </p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:20px;font-size:13px;">
+        <tr><td style="padding:5px 10px;color:#64748b;">Shop Name</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td></tr>
+        <tr><td style="padding:5px 10px;color:#64748b;">Location</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(location)}</td></tr>
+        <tr><td style="padding:5px 10px;color:#64748b;">Status</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#d97706;">${escapeHtml(statusLabel)}</td></tr>
+      </table>
+      <div style="margin:20px 0;">
+        <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#4338ca;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
+          Open Partner Dashboard
+        </a>
+      </div>
+    `;
+
+    const html = wrapBrandEmailShell({
+      eyebrow: 'Welcome to EaziPrints',
+      title: `Shop Registered: ${shopName}`,
+      accentHex: '#1e1b4b',
+      bodyHtml,
+      fromIdentity: noReplyIdentity,
+      footerNote: 'Automated no-reply notice. Questions? Reply directly or email info@eaziprints.com.',
+    });
+
+    res = await sendEmail({
+      mailbox: 'noreply',
+      replyTo: 'info@eaziprints.com',
+      to: recipient,
+      bcc: recipient.toLowerCase() !== executiveEmail.toLowerCase() && isTriggerEnabled('adminAlerts')
+        ? executiveEmail
+        : undefined,
+      subject: `Welcome to EaziPrints — ${shopName} is registered!`,
+      html,
+      type: 'SHOP_VERIFICATION',
+    });
+  }
+
+  // Send direct alert to owner Gmail for every new shop registration
+  const alertBodyHtml = `
+    <p style="margin:0 0 14px 0;">A new print shop just registered on EaziPrints and is ready for review.</p>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:20px;font-size:13px;">
       <tr><td style="padding:5px 10px;color:#64748b;">Shop Name</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Owner</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(ownerName)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Email</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(recipient || 'Not provided')}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Phone</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(String(phone))}</td></tr>
       <tr><td style="padding:5px 10px;color:#64748b;">Location</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(location)}</td></tr>
-      <tr><td style="padding:5px 10px;color:#64748b;">Status</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#d97706;">${shop?.status === 'approved' ? 'Verified &amp; Live' : 'Pending Quick Verification'}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Status</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#d97706;">${escapeHtml(statusLabel)}</td></tr>
     </table>
     <div style="margin:20px 0;">
-      <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#4338ca;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
-        Open Partner Dashboard
+      <a href="https://eaziprints.com/admin" style="display:inline-block;background-color:#0f172a;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
+        Review in Master Admin
+      </a>
+    </div>
+  `;
+
+  const alertHtml = wrapBrandEmailShell({
+    eyebrow: 'EaziPrints Admin Alert',
+    title: `New Shop Registered: ${shopName}`,
+    accentHex: '#0f172a',
+    bodyHtml: alertBodyHtml,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated owner alert sent to edwinmoothedan2006@gmail.com.',
+  });
+
+  const alertRes = await sendEmail({
+    mailbox: 'noreply',
+    replyTo: 'info@eaziprints.com',
+    to: OWNER_ALERT_EMAIL,
+    subject: `[New Shop Alert] ${shopName} (${location}) registered`,
+    html: alertHtml,
+    type: 'ADMIN_ALERT',
+  });
+
+  return {
+    success: res.success || alertRes.success,
+    simulated: res.simulated && alertRes.simulated,
+    error: alertRes.error || res.error,
+  };
+}
+
+/**
+ * 1C. Automated New Early Settlement Request Alert to edwinmoothedan2006@gmail.com
+ */
+export async function sendSettlementRequestAlertEmail(params: {
+  request: any;
+}): Promise<{ success: boolean; simulated?: boolean; error?: string }> {
+  const { request } = params;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
+  const shopName = request?.shopName || 'Partner Print Shop';
+  const reqId = request?.id || 'STLREQ';
+  const netAmount = Number(request?.netPayoutAmount || 0);
+  const grossAmount = Number(request?.grossAmount || 0);
+  const expressFee = Number(request?.expressFee || 0);
+  const orderCount = Number(request?.orderCount || 0);
+  const upiId = request?.upiId || 'Not provided';
+  const upiName = request?.upiName || 'Not provided';
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px 0;">A partner shop has submitted an early settlement request (24h payout SLA).</p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:20px;font-size:13px;">
+      <tr><td style="padding:5px 10px;color:#64748b;">Request ID</td><td style="padding:5px 10px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(String(reqId))}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Shop Name</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Orders Count</td><td style="padding:5px 10px;text-align:right;color:#334155;">${orderCount} order(s)</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Gross Amount</td><td style="padding:5px 10px;text-align:right;color:#334155;">₹${grossAmount.toFixed(2)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Express Fee</td><td style="padding:5px 10px;text-align:right;color:#334155;">-₹${expressFee.toFixed(2)}</td></tr>
+      <tr><td style="padding:10px 10px;border-top:1px solid #cbd5e1;font-weight:800;color:#0f172a;">Net Payout Due</td><td style="padding:10px 10px;border-top:1px solid #cbd5e1;text-align:right;font-weight:800;font-size:16px;color:#059669;">₹${netAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">UPI ID</td><td style="padding:5px 10px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(String(upiId))}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">UPI Name</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(String(upiName))}</td></tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="https://eaziprints.com/admin" style="display:inline-block;background-color:#d97706;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
+        Open Settlements in Admin
       </a>
     </div>
   `;
 
   const html = wrapBrandEmailShell({
-    eyebrow: 'Welcome to EaziPrints',
-    title: `Shop Registered: ${shopName}`,
-    accentHex: '#1e1b4b',
+    eyebrow: 'EaziPrints Settlement Alert',
+    title: `New Settlement Request: ₹${netAmount.toFixed(2)}`,
+    accentHex: '#92400e',
     bodyHtml,
     fromIdentity: noReplyIdentity,
-    footerNote: 'Automated no-reply notice. Questions? Reply directly or email info@eaziprints.com.',
+    footerNote: 'Automated owner alert sent to edwinmoothedan2006@gmail.com.',
   });
 
   const res = await sendEmail({
     mailbox: 'noreply',
-    replyTo: 'info@eaziprints.com',
-    to: recipient,
-    bcc: recipient.toLowerCase() !== executiveEmail.toLowerCase() && isTriggerEnabled('adminAlerts')
-      ? executiveEmail
-      : undefined,
-    subject: `Welcome to EaziPrints — ${shopName} is registered!`,
+    replyTo: 'edwinthomas@eaziprints.com',
+    to: OWNER_ALERT_EMAIL,
+    subject: `[Settlement Request] ₹${netAmount.toFixed(2)} · ${shopName}`,
     html,
-    type: 'SHOP_VERIFICATION',
+    type: 'ADMIN_ALERT',
   });
   return { success: res.success, simulated: res.simulated, error: res.error };
 }

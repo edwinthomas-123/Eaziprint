@@ -14,8 +14,8 @@ import {
   sendPartnerSubscriptionConfirmationEmail,
   sendShopVerificationEmail,
   sendShopRegisteredEmail,
+  sendSettlementRequestAlertEmail,
   sendSettlementPayoutEmail,
-  sendPrintOrderPaidEmail,
   sendSalesUpdateBroadcast,
   generateSalesUpdateEmailHtml,
   sendDirectBrandedEmail,
@@ -3060,17 +3060,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                   { alreadyClaimedLock: true }
                 );
               }
-              const targetShopId = order.shopId || notes.shopId;
-              if (targetShopId) {
-                void getFirestoreDoc('shops', targetShopId)
-                  .then((shopDoc) =>
-                    sendPrintOrderPaidEmail({
-                      order: { ...order, id: orderId, amountPaid: paidPaise / 100 },
-                      shop: shopDoc || { id: targetShopId, name: 'EaziPrints Partner' },
-                    })
-                  )
-                  .catch(() => {});
-              }
               console.log(`[ORDER PAID] Order ${orderId} marked PAID via webhook`);
             }
           }
@@ -4609,17 +4598,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       source: 'customer_order'
     }).catch(() => {});
 
-    if (order.shopId) {
-      void getFirestoreDoc('shops', order.shopId)
-        .then((shopDoc) =>
-          sendPrintOrderPaidEmail({
-            order: { ...order, id: orderId, amountPaid: Number(payment.amount) / 100 },
-            shop: shopDoc || { id: order.shopId, name: 'EaziPrints Partner' },
-          })
-        )
-        .catch(() => {});
-    }
-
     return {
       ok: true,
       status: 200,
@@ -5586,10 +5564,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       console.log(`[Store] Placed ${orderType} Order #${orderNumber}. Total: ₹${totalAmount}`);
 
-      // Trigger automated store order confirmation email to customer & admin
-      sendStoreOrderConfirmationEmail(newStoreOrder).catch((mailErr) => {
+      // Trigger automated store order confirmation email to customer & admin before serverless response ends
+      try {
+        await sendStoreOrderConfirmationEmail(newStoreOrder);
+      } catch (mailErr) {
         console.error('[Store] Failed to send automated order email:', mailErr);
-      });
+      }
 
       res.json({ success: true, order: newStoreOrder });
     } catch (e: any) {
@@ -6299,6 +6279,50 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Notification failed' });
+    }
+  });
+
+  // Authenticated one-time alert to edwinmoothedan2006@gmail.com for new settlement requests
+  const sentSettlementAlerts = new Map<string, number>();
+  app.post('/api/settlements/notify-requested', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ success: false, error: 'Authentication required' });
+      }
+      const token = authHeader.split('Bearer ')[1].trim();
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified?.uid) {
+        return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+      }
+
+      const requestId = String(req.body?.requestId || '').trim();
+      if (!requestId || !/^stlreq_[a-zA-Z0-9_-]+$/.test(requestId)) {
+        return res.status(400).json({ success: false, error: 'Invalid settlement request ID' });
+      }
+
+      const lastSentAt = sentSettlementAlerts.get(requestId);
+      if (lastSentAt && Date.now() - lastSentAt < 24 * 60 * 60 * 1000) {
+        return res.json({ success: true, skipped: true });
+      }
+
+      const reqDoc = await getFirestoreDoc('settlement_requests', requestId, token);
+      if (!reqDoc) {
+        return res.status(404).json({ success: false, error: 'Settlement request not found' });
+      }
+      if (reqDoc.requestedBy !== verified.uid && reqDoc.shopId !== verified.uid) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
+      const createdAt = Number(reqDoc.createdAt || 0);
+      if (!createdAt || Date.now() - createdAt > 15 * 60 * 1000) {
+        return res.json({ success: true, skipped: true });
+      }
+
+      sentSettlementAlerts.set(requestId, Date.now());
+      const result = await sendSettlementRequestAlertEmail({ request: reqDoc });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Alert failed' });
     }
   });
 
