@@ -730,11 +730,21 @@ export function DigitalSignatureTool({ onBack }: { onBack: () => void }) {
 export const RotatePDFTool = (props: any) => <GenericMockTool {...props} name="Rotate PDF" desc="Rotate pages in your PDF." icon={null} btnLabel="Rotate PDF" />;
 export { CompressPDFTool } from './CompressPDFTool';
 export const ShopLayoutTool = (props: any) => <GenericMockTool {...props} name="Shop Layout" desc="Design shop layout." icon={null} btnLabel="Save Layout" />;
-export function PassportPhotoTool({ onBack, initialImage }: { onBack: () => void; initialImage?: string | null }) {
+export function PassportPhotoTool({
+  onBack,
+  initialImage,
+  initialSizePreset,
+}: {
+  onBack: () => void;
+  initialImage?: string | null;
+  initialSizePreset?: 'indian' | 'indian_alt' | 'us' | 'stamp' | 'custom' | null;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [imageElement, setImageElement] = useState<HTMLImageElement | null>(null);
   
-  const [photoSizePreset, setPhotoSizePreset] = useState<'indian' | 'indian_alt' | 'us' | 'stamp' | 'custom'>('indian');
+  const [photoSizePreset, setPhotoSizePreset] = useState<'indian' | 'indian_alt' | 'us' | 'stamp' | 'custom'>(
+    initialSizePreset || 'indian'
+  );
   const [customPhotoWidth, setCustomPhotoWidth] = useState<number>(3.5);
   const [customPhotoHeight, setCustomPhotoHeight] = useState<number>(4.5);
   
@@ -753,34 +763,48 @@ export function PassportPhotoTool({ onBack, initialImage }: { onBack: () => void
   const [loading, setLoading] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const usingInitialRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (initialSizePreset) {
+      setPhotoSizePreset(initialSizePreset);
+    }
+  }, [initialSizePreset]);
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.[0]) {
-      const f = e.target.files[0];
-      setFile(f);
+      usingInitialRef.current = false;
+      setFile(e.target.files[0]);
     }
   };
 
   useEffect(() => {
-    if (initialImage) {
-      const img = new Image();
-      img.onload = () => {
-        setImageElement(img);
-      };
-      img.src = initialImage;
-      const mockFile = new File([new Blob()], "ai-passport-photo.jpg", { type: "image/jpeg" });
-      setFile(mockFile);
-    }
+    if (!initialImage) return;
+    let cancelled = false;
+    usingInitialRef.current = true;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      setImageElement(img);
+    };
+    img.onerror = () => {
+      if (!cancelled) toast.error('Could not load photo into grid. Please try again.');
+    };
+    img.src = initialImage;
+    setFile(new File(['studio'], 'ai-passport-photo.jpg', { type: 'image/jpeg' }));
+    return () => {
+      cancelled = true;
+    };
   }, [initialImage]);
 
   useEffect(() => {
     if (!file) {
+      usingInitialRef.current = false;
       setImageElement(null);
       return;
     }
-    
-    if (file.name === "ai-passport-photo.jpg" && file.size === 0) {
-      // It's the initialized mock file, imageElement is already being loaded from initialImage
+
+    if (usingInitialRef.current) {
       return;
     }
 

@@ -572,10 +572,38 @@ export async function analyzeAndSegmentPortrait(
   const imgData = ctx.getImageData(0, 0, w, h);
 
   try {
-    const { segmenter, kind } = await getOrCreateSegmenter(onStatus);
+    const runWithDelegate = async (preferCpu: boolean) => {
+      if (preferCpu) {
+        segmenterPromise = null;
+        const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_CDN);
+        const seg = await ImageSegmenter.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: SELFIE_MODEL_URL,
+            delegate: 'CPU',
+          },
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+          runningMode: 'IMAGE',
+        });
+        segmenterPromise = Promise.resolve({ segmenter: seg, kind: 'selfie' as const });
+        return { segmenter: seg, kind: 'selfie' as const };
+      }
+      return getOrCreateSegmenter(onStatus);
+    };
+
+    let segInfo = await runWithDelegate(false);
     onStatus?.('Separating portrait from background…');
 
-    const result = segmenter.segment(workCanvas);
+    let result;
+    try {
+      result = segInfo.segmenter.segment(workCanvas);
+    } catch {
+      onStatus?.('Switching to safe compatibility mode…');
+      segInfo = await runWithDelegate(true);
+      result = segInfo.segmenter.segment(workCanvas);
+    }
+
+    const kind = segInfo.kind;
     let rawMask: Float32Array | null = null;
     let mw = w;
     let mh = h;

@@ -196,7 +196,7 @@ const ALL_TOOLS: ToolItem[] = [
   { id: 'Ruled / Graph Paper PDF', slug: 'blank-ruled-pdf', title: 'Ruled, Grid & Dot PDF', desc: 'Generate lined, graph, dot-grid, or music sheet A4 PDFs.', category: 'pdf', icon: FileSpreadsheet, keywords: 'notebook lined graph grid dot blank paper pdf', engine: { kind: 'pdf-extra', toolId: 'blank-ruled-pdf' } },
 
   // ======================== IMAGE & PHOTO (25 TOOLS) ========================
-  { id: 'AI Passport Maker', slug: 'ai-passport', title: 'AI Passport Studio', desc: 'Free background removal, any color, 36+ dresses, angles & 600 DPI export.', category: 'image', icon: Camera, keywords: 'ai passport studio suit coat dress background remove color angle free', engine: { kind: 'legacy' } },
+  { id: 'AI Passport Maker', slug: 'ai-passport', title: 'AI Passport Studio', desc: 'Free background removal, Face Enhance, 34 real studio dresses & direct print sheet.', category: 'image', icon: Camera, keywords: 'ai passport studio suit coat dress saree kurti background remove color enhance free', engine: { kind: 'legacy' } },
   { id: 'Image to PDF', slug: 'image-to-pdf', title: 'Image to PDF', desc: 'Combine JPG or PNG photos into one PDF.', category: 'image', icon: ImageIcon, keywords: 'jpg png convert pdf', engine: { kind: 'legacy' } },
   { id: 'Image Editor', slug: 'image-editor', title: 'Photo Editor', desc: 'Crop, rotate, brighten, or convert to B&W.', category: 'image', icon: SlidersHorizontal, keywords: 'crop filter brightness contrast edit photo', engine: { kind: 'legacy' } },
   { id: 'Image Converter', slug: 'image-converter', title: 'Image Converter & Resizer', desc: 'Convert JPG/PNG/WebP & resize to print sizes.', category: 'image', icon: RefreshCw, keywords: 'resize dimensions dpi format', engine: { kind: 'legacy' } },
@@ -322,6 +322,7 @@ export function Tools() {
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyHighlighted, setOnlyHighlighted] = useState(false);
   const [sharedImage, setSharedImage] = useState<string | null>(null);
+  const [sharedPhotoPreset, setSharedPhotoPreset] = useState<'indian' | 'indian_alt' | 'us' | 'stamp' | 'custom' | null>(null);
 
   useEffect(() => {
     const t = resolveInitialTool(searchParams.get('tool'));
@@ -337,6 +338,7 @@ export function Tools() {
   const closeTool = () => {
     setActiveTool(null);
     setSharedImage(null);
+    setSharedPhotoPreset(null);
     setSearchParams({});
   };
 
@@ -482,16 +484,21 @@ export function Tools() {
               </div>
             )}
             {activeTool === 'Passport Photo' && (
-              <div className="max-w-2xl mx-auto">
-                <PassportPhotoTool onBack={closeTool} initialImage={sharedImage} />
+              <div className="max-w-3xl mx-auto">
+                <PassportPhotoTool
+                  onBack={closeTool}
+                  initialImage={sharedImage}
+                  initialSizePreset={sharedPhotoPreset}
+                />
               </div>
             )}
             {activeTool === 'AI Passport Maker' && (
               <div className="max-w-7xl w-full mx-auto">
                 <AIPassportImageMaker
                   onBack={closeTool}
-                  onUseInGrid={(imgUrl) => {
+                  onUseInGrid={(imgUrl, preset) => {
                     setSharedImage(imgUrl);
+                    setSharedPhotoPreset(preset || 'indian');
                     openTool('Passport Photo');
                   }}
                 />
@@ -598,7 +605,7 @@ export function Tools() {
                   AI Passport Studio
                 </h2>
                 <p className="text-sm text-indigo-100/90 max-w-xl leading-relaxed">
-                  Remove backgrounds with edge-refined precision, switch to any background color or transparent PNG, try 36+ formal &amp; traditional dresses with auto-fit, adjust head angles &amp; lighting, and export 600 DPI passport sheets — free forever in your browser.
+                  Remove backgrounds cleanly, enhance your face free in 1 click, choose any background color, try 34 real studio outfits (suits, shirts, sarees, kurtis, Nehru jackets, doctor coat &amp; uniforms), and send straight to your Passport Photo Sheet grid.
                 </p>
                 <div className="flex flex-wrap items-center gap-3 pt-1">
                   <button
@@ -623,9 +630,9 @@ export function Tools() {
 
               <div className="lg:col-span-5 grid grid-cols-3 gap-2.5">
                 {[
-                  'photo-navy-suit',
-                  'photo-women-navy-blazer',
-                  'photo-nehru-slate',
+                  'navy-suit-wine',
+                  'saree-maroon-gold',
+                  'doctor-lab-coat',
                 ].map((id) => {
                   const attire = ATTIRE_CATALOG.find((a) => a.id === id);
                   if (!attire?.photoSrc) return null;

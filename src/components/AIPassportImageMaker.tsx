@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   Eraser,
   Eye,
@@ -20,7 +22,6 @@ import {
   RotateCcw,
   RotateCw,
   Shirt,
-  SlidersHorizontal,
   Sparkles,
   Undo2,
   Upload,
@@ -33,8 +34,6 @@ import {
   ATTIRE_CATEGORIES,
   AttireCategory,
   AttireItem,
-  buildAttireSvgMarkup,
-  svgMarkupToDataUrl,
 } from '../data/passportAttireCatalog';
 import {
   BgRemovalOptions,
@@ -44,18 +43,26 @@ import {
   buildCutoutCanvas,
   loadAndKeyPhotoGarment,
 } from '../utils/passportBgRemover';
+import {
+  FACE_ENHANCE_PRESETS,
+  FaceEnhancePreset,
+  enhancePortraitCanvas,
+} from '../utils/passportFaceEnhancer';
+
+export type SheetPhotoPreset = 'indian' | 'indian_alt' | 'us' | 'stamp' | 'custom';
 
 interface AIPassportImageMakerProps {
   onBack: () => void;
-  onUseInGrid?: (imgUrl: string) => void;
+  onUseInGrid?: (imgUrl: string, sizePreset?: SheetPhotoPreset) => void;
   shopId?: string | null;
 }
 
-type StudioTab = 'background' | 'dress' | 'angles';
+type StudioTab = 'background' | 'enhance' | 'dress';
 type CanvasToolMode = 'move-photo' | 'move-dress' | 'erase' | 'restore' | 'wand';
 
 interface SizePreset {
   id: string;
+  sheetId: SheetPhotoPreset;
   label: string;
   shortLabel: string;
   widthMm: number;
@@ -63,18 +70,17 @@ interface SizePreset {
 }
 
 const SIZE_PRESETS: SizePreset[] = [
-  { id: 'in-35x45', label: 'India / UK / EU (35 × 45 mm)', shortLabel: '35×45 mm', widthMm: 35, heightMm: 45 },
-  { id: 'us-2x2', label: 'US Visa / Passport (2 × 2 in)', shortLabel: '2×2 in', widthMm: 50.8, heightMm: 50.8 },
-  { id: 'stamp-25x35', label: 'PAN / Stamp (25 × 35 mm)', shortLabel: '25×35 mm', widthMm: 25, heightMm: 35 },
-  { id: 'cn-33x48', label: 'Schengen / China (33 × 48 mm)', shortLabel: '33×48 mm', widthMm: 33, heightMm: 48 },
-  { id: 'custom', label: 'Custom Size (mm)', shortLabel: 'Custom', widthMm: 35, heightMm: 45 },
+  { id: 'in-35x45', sheetId: 'indian', label: 'India / UK / EU (35 × 45 mm)', shortLabel: '35×45 mm', widthMm: 35, heightMm: 45 },
+  { id: 'us-2x2', sheetId: 'us', label: 'US Visa / Passport (2 × 2 in)', shortLabel: '2×2 in', widthMm: 50.8, heightMm: 50.8 },
+  { id: 'stamp-25x35', sheetId: 'stamp', label: 'PAN / Stamp (25 × 35 mm)', shortLabel: '25×35 mm', widthMm: 25, heightMm: 35 },
+  { id: 'cn-33x48', sheetId: 'custom', label: 'Schengen / China (33 × 48 mm)', shortLabel: '33×48 mm', widthMm: 33, heightMm: 48 },
+  { id: 'custom', sheetId: 'custom', label: 'Custom Size (mm)', shortLabel: 'Custom', widthMm: 35, heightMm: 45 },
 ];
 
 const BG_SWATCHES: { name: string; value: string }[] = [
   { name: 'Pure White', value: '#FFFFFF' },
-  { name: 'Off White', value: '#F5F5F4' },
+  { name: 'Soft White', value: '#F5F5F4' },
   { name: 'Studio Grey', value: '#E5E7EB' },
-  { name: 'Cool Grey', value: '#CBD5E1' },
   { name: 'Sky Light', value: '#DBEAFE' },
   { name: 'Passport Blue', value: '#60A5FA' },
   { name: 'Studio Blue', value: '#2563EB' },
@@ -87,41 +93,41 @@ const BG_SWATCHES: { name: string; value: string }[] = [
 ];
 
 interface PhotoTransform {
-  x: number; // fraction of canvas width
-  y: number; // fraction of canvas height
-  scale: number; // 1 = cover-fit baseline
-  rotate: number; // degrees (-45..45 fine + 90 increments)
+  x: number;
+  y: number;
+  scale: number;
+  rotate: number;
   flipH: boolean;
   flipV: boolean;
 }
 
 interface PhotoTone {
-  brightness: number; // 50..150
-  contrast: number; // 50..150
-  saturation: number; // 0..180
-  warmth: number; // -30..30
-  sharpness: number; // 0..100
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  warmth: number;
+  sharpness: number;
 }
 
 interface DressTransform {
-  x: number; // fraction of canvas width
-  y: number; // fraction of canvas height (center)
-  scale: number; // multiplier relative to canvas width
-  rotate: number; // degrees (-35..35)
-  tiltX: number; // skew perspective (-25..25)
+  x: number;
+  y: number;
+  scale: number;
+  rotate: number;
+  tiltX: number;
   flipH: boolean;
-  opacity: number; // 0..1
-  shadow: number; // 0..1 neck collar shadow
-  hue: number; // -180..180
-  brightness: number; // 50..150
-  contrast: number; // 50..150
-  saturation: number; // 0..200
+  opacity: number;
+  shadow: number;
+  hue: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
 }
 
 const DEFAULT_PHOTO_TRANSFORM: PhotoTransform = {
   x: 0,
   y: 0,
-  scale: 1.0,
+  scale: 1,
   rotate: 0,
   flipH: false,
   flipV: false,
@@ -143,7 +149,7 @@ const DEFAULT_BG_OPTS: BgRemovalOptions = {
 };
 
 function makeDefaultDressTransform(item: AttireItem | null): DressTransform {
-  const fit = item?.defaultFit || { offsetX: 0, offsetY: 0.85, scale: 1.1, collarY: 0.22 };
+  const fit = item?.defaultFit || { offsetX: 0, offsetY: 0.85, scale: 1.12, collarY: 0.22 };
   return {
     x: fit.offsetX,
     y: fit.offsetY,
@@ -179,6 +185,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const brushRafRef = useRef<number | null>(null);
 
   // Source image & segmentation
   const [sourceImg, setSourceImg] = useState<HTMLImageElement | null>(null);
@@ -190,7 +197,14 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
   const [bgRemoved, setBgRemoved] = useState(true);
   const [bgOpts, setBgOpts] = useState<BgRemovalOptions>(DEFAULT_BG_OPTS);
 
-  // Manual touch-up brush delta mask (same dimensions as bundle)
+  // Face enhance (100% client-side, cached offscreen)
+  const [enhancePreset, setEnhancePreset] = useState<FaceEnhancePreset>('natural');
+  const [enhanceStrength, setEnhanceStrength] = useState(75);
+  const [isEnhancing, setIsEnhancing] = useState(false);
+  const [enhancedCutoutCanvas, setEnhancedCutoutCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [enhancedRawCanvas, setEnhancedRawCanvas] = useState<HTMLCanvasElement | null>(null);
+
+  // Manual touch-up brush delta mask
   const manualMaskRef = useRef<Float32Array | null>(null);
   const undoStackRef = useRef<Float32Array[]>([]);
   const redoStackRef = useRef<Float32Array[]>([]);
@@ -205,12 +219,17 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
   const [bgColor, setBgColor] = useState('#FFFFFF');
   const [studioVignette, setStudioVignette] = useState(false);
 
-  // Output passport dimensions
+  // Passport size
   const [sizePresetId, setSizePresetId] = useState<string>('in-35x45');
   const [customWidthMm, setCustomWidthMm] = useState(35);
   const [customHeightMm, setCustomHeightMm] = useState(45);
 
-  // UI state
+  // Progressive disclosure toggles
+  const [showBgAdvanced, setShowBgAdvanced] = useState(false);
+  const [showEnhanceAdvanced, setShowEnhanceAdvanced] = useState(false);
+  const [showDressAdvanced, setShowDressAdvanced] = useState(false);
+
+  // Studio UI
   const [activeTab, setActiveTab] = useState<StudioTab>('background');
   const [toolMode, setToolMode] = useState<CanvasToolMode>('move-photo');
   const [showGuides, setShowGuides] = useState(true);
@@ -223,23 +242,17 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
   const [photoTransform, setPhotoTransform] = useState<PhotoTransform>(DEFAULT_PHOTO_TRANSFORM);
   const [photoTone, setPhotoTone] = useState<PhotoTone>(DEFAULT_PHOTO_TONE);
 
-  // Wardrobe / dress state
+  // Wardrobe / real studio photo dresses
   const [dressCategory, setDressCategory] = useState<AttireCategory>('all');
   const [selectedDressId, setSelectedDressId] = useState<string | null>(null);
   const [customDressCanvas, setCustomDressCanvas] = useState<HTMLCanvasElement | null>(null);
   const [customDressName, setCustomDressName] = useState<string | null>(null);
-  const [dressColors, setDressColors] = useState({
-    primary: '#1e293b',
-    secondary: '#ffffff',
-    accent: '#991b1b',
-  });
   const [dressTransform, setDressTransform] = useState<DressTransform>(
     makeDefaultDressTransform(null)
   );
   const [activeDressCanvas, setActiveDressCanvas] = useState<HTMLCanvasElement | null>(null);
   const [isLoadingDress, setIsLoadingDress] = useState(false);
   const garmentCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
-  const svgImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   // Pointer drag state on preview canvas
   const dragStateRef = useRef<{
@@ -264,22 +277,25 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     lastMaskY: 0,
   });
 
+  const activePreset = useMemo(
+    () => SIZE_PRESETS.find((p) => p.id === sizePresetId) || SIZE_PRESETS[0],
+    [sizePresetId]
+  );
+
   const activeSize = useMemo(() => {
-    const preset = SIZE_PRESETS.find((p) => p.id === sizePresetId) || SIZE_PRESETS[0];
-    if (preset.id === 'custom') {
+    if (activePreset.id === 'custom') {
       return {
         widthMm: Math.max(15, Math.min(200, customWidthMm || 35)),
         heightMm: Math.max(15, Math.min(200, customHeightMm || 45)),
       };
     }
-    return { widthMm: preset.widthMm, heightMm: preset.heightMm };
-  }, [sizePresetId, customWidthMm, customHeightMm]);
+    return { widthMm: activePreset.widthMm, heightMm: activePreset.heightMm };
+  }, [activePreset, customWidthMm, customHeightMm]);
 
-  // Preview canvas pixel dimensions (crisp aspect ratio up to 640px high)
   const previewDims = useMemo(() => {
     const ratio = activeSize.widthMm / activeSize.heightMm;
-    const maxH = 600;
-    const maxW = 540;
+    const maxH = 560;
+    const maxW = 500;
     let h = maxH;
     let w = Math.round(h * ratio);
     if (w > maxW) {
@@ -299,7 +315,6 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     return ATTIRE_CATALOG.filter((item) => item.category.includes(dressCategory));
   }, [dressCategory]);
 
-  // Stop webcam helper
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -311,6 +326,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
   useEffect(() => {
     return () => {
       stopCamera();
+      if (brushRafRef.current) cancelAnimationFrame(brushRafRef.current);
       if (sourceUrl && sourceUrl.startsWith('blob:')) {
         URL.revokeObjectURL(sourceUrl);
       }
@@ -318,7 +334,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Recompute cutout whenever segmentation, edge options, or brush strokes change
+  // Build cutout canvas whenever segmentation, edge options, or brush strokes update
   useEffect(() => {
     if (!bundle) {
       setCutoutCanvas(null);
@@ -328,7 +344,53 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     setCutoutCanvas(c);
   }, [bundle, bgOpts, brushVersion]);
 
-  // Build / key active dress overlay whenever selected dress or colors change
+  // Run fast offline face enhancement (debounced cleanly so sliders stay smooth)
+  useEffect(() => {
+    if (!sourceImg && !cutoutCanvas) {
+      setEnhancedCutoutCanvas(null);
+      setEnhancedRawCanvas(null);
+      return;
+    }
+    if (enhancePreset === 'off' || enhanceStrength <= 0) {
+      setEnhancedCutoutCanvas(cutoutCanvas);
+      setEnhancedRawCanvas(null);
+      setIsEnhancing(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsEnhancing(true);
+    const timer = window.setTimeout(() => {
+      try {
+        if (cutoutCanvas) {
+          const out = enhancePortraitCanvas(cutoutCanvas, enhancePreset, enhanceStrength / 100);
+          if (!cancelled) setEnhancedCutoutCanvas(out);
+        } else {
+          setEnhancedCutoutCanvas(null);
+        }
+        if (sourceImg && !bgRemoved) {
+          const rawOut = enhancePortraitCanvas(sourceImg, enhancePreset, enhanceStrength / 100);
+          if (!cancelled) setEnhancedRawCanvas(rawOut);
+        } else {
+          setEnhancedRawCanvas(null);
+        }
+      } catch {
+        if (!cancelled) {
+          setEnhancedCutoutCanvas(cutoutCanvas);
+          setEnhancedRawCanvas(null);
+        }
+      } finally {
+        if (!cancelled) setIsEnhancing(false);
+      }
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [cutoutCanvas, sourceImg, bgRemoved, enhancePreset, enhanceStrength]);
+
+  // Load / key real studio garment photograph
   useEffect(() => {
     let cancelled = false;
 
@@ -336,7 +398,6 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       setActiveDressCanvas(customDressCanvas);
       return;
     }
-
     if (!selectedDressItem) {
       setActiveDressCanvas(null);
       return;
@@ -345,46 +406,18 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     const loadDress = async () => {
       setIsLoadingDress(true);
       try {
-        if (selectedDressItem.kind === 'photo' && selectedDressItem.photoSrc && selectedDressItem.keyConfig) {
-          const cacheKey = selectedDressItem.photoSrc;
-          let keyed = garmentCacheRef.current.get(cacheKey);
-          if (!keyed) {
-            keyed = await loadAndKeyPhotoGarment(
-              selectedDressItem.photoSrc,
-              selectedDressItem.keyConfig
-            );
-            garmentCacheRef.current.set(cacheKey, keyed);
-          }
-          if (!cancelled) setActiveDressCanvas(keyed);
-        } else if (selectedDressItem.kind === 'svg' && selectedDressItem.svgTemplate) {
-          const markup = buildAttireSvgMarkup(
-            selectedDressItem.svgTemplate,
-            dressColors.primary,
-            dressColors.secondary,
-            dressColors.accent
+        const cacheKey = selectedDressItem.id;
+        let keyed = garmentCacheRef.current.get(cacheKey);
+        if (!keyed) {
+          keyed = await loadAndKeyPhotoGarment(
+            selectedDressItem.photoSrc,
+            selectedDressItem.keyConfig
           );
-          const url = svgMarkupToDataUrl(markup);
-          let img = svgImgCacheRef.current.get(url);
-          if (!img) {
-            img = await new Promise<HTMLImageElement>((resolve, reject) => {
-              const el = new Image();
-              el.onload = () => resolve(el);
-              el.onerror = () => reject(new Error('SVG dress render failed'));
-              el.src = url;
-            });
-            svgImgCacheRef.current.set(url, img);
-          }
-          const c = document.createElement('canvas');
-          c.width = 800;
-          c.height = 540;
-          const ctx = c.getContext('2d')!;
-          ctx.drawImage(img, 0, 0, 800, 540);
-          if (!cancelled) setActiveDressCanvas(c);
+          garmentCacheRef.current.set(cacheKey, keyed);
         }
+        if (!cancelled) setActiveDressCanvas(keyed);
       } catch {
-        if (!cancelled) {
-          toast.error('Could not load selected dress. Please try another.');
-        }
+        if (!cancelled) toast.error('Could not load selected outfit. Please try another.');
       } finally {
         if (!cancelled) setIsLoadingDress(false);
       }
@@ -394,9 +427,8 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     return () => {
       cancelled = true;
     };
-  }, [selectedDressId, selectedDressItem, dressColors, customDressCanvas]);
+  }, [selectedDressId, selectedDressItem, customDressCanvas]);
 
-  // Run automatic portrait segmentation
   const runBgRemoval = useCallback(async (img: HTMLImageElement) => {
     setIsRemovingBg(true);
     setStatusMessage('Preparing portrait cutout…');
@@ -411,11 +443,9 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       setBrushVersion((v) => v + 1);
       setBgRemoved(true);
 
-      // Gently auto-frame face nicely inside passport frame using detected head/chin metrics
       const { centerX, headTopY, chinY } = seg.metrics;
       const headSpan = Math.max(0.18, chinY - headTopY);
-      const targetHeadSpan = 0.52;
-      const idealScale = Math.max(0.75, Math.min(2.2, targetHeadSpan / headSpan));
+      const idealScale = Math.max(0.75, Math.min(2.2, 0.52 / headSpan));
       const headMidY = (headTopY + chinY) / 2;
       setPhotoTransform({
         x: Math.max(-0.4, Math.min(0.4, (0.5 - centerX) * 0.9)),
@@ -427,31 +457,32 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       });
 
       if (seg.engine === 'chroma') {
-        toast('Basic local cutout applied. Use the Erase / Restore brush to fine-tune edges.', {
+        toast('Quick edge cutout applied. Use Erase or Restore if any spot needs touch-up.', {
           icon: 'ℹ️',
-          duration: 5000,
+          duration: 4500,
         });
       }
     } catch {
-      toast.error('Background removal could not start. Try again or use manual settings.');
+      toast.error('Background removal could not start. Please try again.');
     } finally {
       setIsRemovingBg(false);
       setStatusMessage(null);
     }
   }, []);
 
-  // Handle user uploading or capturing a photo
   const loadPhotoFromUrl = useCallback(
-    (url: string, shouldRevoke = false) => {
+    (url: string) => {
       const img = new Image();
       img.onload = () => {
-        if (sourceUrl && sourceUrl.startsWith('blob:')) {
+        if (sourceUrl && sourceUrl.startsWith('blob:') && sourceUrl !== url) {
           URL.revokeObjectURL(sourceUrl);
         }
-        setSourceUrl(shouldRevoke ? url : url);
+        setSourceUrl(url);
         setSourceImg(img);
         setBundle(null);
         setCutoutCanvas(null);
+        setEnhancedCutoutCanvas(null);
+        setEnhancedRawCanvas(null);
         setPhotoTransform(DEFAULT_PHOTO_TRANSFORM);
         setPhotoTone(DEFAULT_PHOTO_TONE);
         setSelectedDressId(null);
@@ -475,11 +506,9 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       toast.error('Please upload an image file (JPG, PNG, or WebP).');
       return;
     }
-    const url = URL.createObjectURL(file);
-    loadPhotoFromUrl(url, true);
+    loadPhotoFromUrl(URL.createObjectURL(file));
   };
 
-  // Start live camera
   const openCamera = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -495,7 +524,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
         }
       }, 60);
     } catch {
-      toast.error('Camera permission denied or no camera found. Please upload a photo instead.');
+      toast.error('Camera permission denied or unavailable. Please upload a photo instead.');
     }
   };
 
@@ -508,16 +537,13 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     c.width = vw;
     c.height = vh;
     const ctx = c.getContext('2d')!;
-    // Mirror selfie so it matches preview
     ctx.translate(vw, 0);
     ctx.scale(-1, 1);
     ctx.drawImage(video, 0, 0, vw, vh);
-    const dataUrl = c.toDataURL('image/jpeg', 0.95);
     stopCamera();
-    loadPhotoFromUrl(dataUrl, false);
+    loadPhotoFromUrl(c.toDataURL('image/jpeg', 0.95));
   };
 
-  // Handle custom PNG dress upload
   const handleCustomDressUpload = (file?: File | null) => {
     if (!file) return;
     const url = URL.createObjectURL(file);
@@ -537,7 +563,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       setDressTransform({
         x: 0,
         y: 0.85,
-        scale: 1.05,
+        scale: 1.08,
         rotate: 0,
         tiltX: 0,
         flipH: false,
@@ -549,7 +575,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
         saturation: 100,
       });
       setToolMode('move-dress');
-      toast.success('Custom dress loaded! Drag it directly on the photo to align.');
+      toast.success('Custom dress loaded! Drag it directly on the photo to fit.');
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -558,7 +584,6 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     img.src = url;
   };
 
-  // Compute smart Auto-Fit position so a dress collar sits right under the user's chin
   const computeAutoFitDress = useCallback(
     (item: AttireItem | null, currentPhotoTransform: PhotoTransform) => {
       const base = makeDefaultDressTransform(item);
@@ -568,7 +593,6 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       const imgAspect = bundle.width / bundle.height;
       const canvasAspect = previewDims.w / previewDims.h;
 
-      // Base cover-fit image placement in normalized canvas coordinates
       const drawW = imgAspect > canvasAspect ? imgAspect / canvasAspect : 1;
       const drawH = imgAspect > canvasAspect ? 1 : canvasAspect / imgAspect;
 
@@ -582,12 +606,9 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       );
 
       const collarRatio = item?.defaultFit.collarY ?? 0.22;
-      const dressAspect = 4 / 3; // photo garments are 4:3, svg ~ 1.48
-      const effectiveScale = Math.max(0.85, Math.min(1.65, subjShoulderW));
-      const dressCanvasH =
-        (effectiveScale * previewDims.w) / (item?.kind === 'svg' ? 1.48 : dressAspect) / previewDims.h;
+      const effectiveScale = Math.max(0.88, Math.min(1.65, subjShoulderW));
+      const dressCanvasH = (effectiveScale * previewDims.w) / (4 / 3) / previewDims.h;
 
-      // Place collar opening just below chin line (+2% for natural neck length)
       const desiredCollarCanvasY = Math.min(0.76, subjChinCanvasY + 0.045);
       const centerY = desiredCollarCanvasY + (0.5 - collarRatio) * dressCanvasH;
 
@@ -603,17 +624,12 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
 
   const selectDress = (item: AttireItem) => {
     setSelectedDressId(item.id);
-    if (item.defaultColors) {
-      setDressColors(item.defaultColors);
-    }
-    const autoFit = computeAutoFitDress(item, photoTransform);
-    setDressTransform(autoFit);
+    setDressTransform(computeAutoFitDress(item, photoTransform));
     if (toolMode === 'erase' || toolMode === 'restore' || toolMode === 'wand') {
       setToolMode('move-dress');
     }
   };
 
-  // Auto-center portrait inside passport oval
   const autoCenterPortrait = () => {
     if (!bundle) {
       setPhotoTransform(DEFAULT_PHOTO_TRANSFORM);
@@ -631,10 +647,10 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       flipH: photoTransform.flipH,
       flipV: photoTransform.flipV,
     });
-    toast.success('Portrait centered to biometric guide.');
+    toast.success('Face centered cleanly!');
   };
 
-  // Draw final composition to ANY canvas (used for live preview AND high-res 300/600 DPI export)
+  // Render final single passport photo onto any canvas
   const renderComposition = useCallback(
     (
       ctx: CanvasRenderingContext2D,
@@ -643,11 +659,10 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       options: { includeGuides?: boolean; forExport?: boolean; forceOpaque?: boolean; showRawBefore?: boolean } = {}
     ) => {
       ctx.clearRect(0, 0, cw, ch);
-
       const useTransparent =
         !options.forceOpaque && !options.showRawBefore && bgColor === 'transparent';
 
-      // 1. Background Layer
+      // 1. Background
       if (useTransparent) {
         if (!options.forExport) {
           drawCheckerboard(ctx, cw, ch, Math.max(12, Math.round(cw / 28)));
@@ -670,15 +685,20 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
           );
           grad.addColorStop(0, 'rgba(255,255,255,0.28)');
           grad.addColorStop(0.55, 'rgba(255,255,255,0)');
-          grad.addColorStop(1, 'rgba(15,23,42,0.22)');
+          grad.addColorStop(1, 'rgba(15,23,42,0.2)');
           ctx.fillStyle = grad;
           ctx.fillRect(0, 0, cw, ch);
         }
       }
 
-      // 2. Portrait + 3. Dress Layer (composited cleanly so collar shadow never leaks onto background)
-      const portraitSource =
-        options.showRawBefore || !bgRemoved || !cutoutCanvas ? sourceImg : cutoutCanvas;
+      const activeCutout = enhancePreset !== 'off' && enhancedCutoutCanvas ? enhancedCutoutCanvas : cutoutCanvas;
+      const activeRaw = enhancePreset !== 'off' && enhancedRawCanvas ? enhancedRawCanvas : sourceImg;
+      const portraitSource = options.showRawBefore
+        ? sourceImg
+        : bgRemoved && activeCutout
+        ? activeCutout
+        : activeRaw;
+
       const showDress = !options.showRawBefore && Boolean(selectedDressId && activeDressCanvas);
 
       const drawPortraitOn = (targetCtx: CanvasRenderingContext2D) => {
@@ -748,7 +768,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
         const targetW = cw * dressTransform.scale;
         const targetH = targetW * (dh / dw);
 
-        // Clip natural collar shadow strictly inside the portrait alpha silhouette
+        // Clip natural collar shadow inside portrait silhouette only
         if (dressTransform.shadow > 0.02 && portraitSource) {
           const off = document.createElement('canvas');
           off.width = cw;
@@ -770,84 +790,63 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
           drawPortraitOn(ctx);
         }
 
-        // Draw crisp dress overlay without outer shoulder halo
         ctx.save();
         applyDressTransform(ctx);
         ctx.globalAlpha = dressTransform.opacity;
-        const dFilters = [
+        ctx.filter = [
           `hue-rotate(${dressTransform.hue}deg)`,
           `brightness(${dressTransform.brightness}%)`,
           `contrast(${dressTransform.contrast}%)`,
           `saturate(${dressTransform.saturation}%)`,
-        ];
-        ctx.filter = dFilters.join(' ');
+        ].join(' ');
         ctx.drawImage(activeDressCanvas, -targetW / 2, -targetH / 2, targetW, targetH);
         ctx.restore();
       } else {
         drawPortraitOn(ctx);
       }
 
-      // 4. Optional Biometric Alignment Guide Overlay (never exported)
+      // Optional biometric oval guide (preview only)
       if (options.includeGuides && !options.forExport && !options.showRawBefore) {
         ctx.save();
         const cx = cw * 0.5;
         const ovalCy = ch * 0.43;
         const ovalRx = cw * 0.27;
         const ovalRy = ch * 0.31;
-
-        ctx.strokeStyle = 'rgba(79, 70, 229, 0.72)';
+        ctx.strokeStyle = 'rgba(79, 70, 229, 0.65)';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([6, 5]);
-
-        // Head oval
         ctx.beginPath();
         ctx.ellipse(cx, ovalCy, ovalRx, ovalRy, 0, 0, Math.PI * 2);
         ctx.stroke();
 
-        // Vertical centerline
-        ctx.strokeStyle = 'rgba(79, 70, 229, 0.38)';
-        ctx.beginPath();
-        ctx.moveTo(cx, ch * 0.04);
-        ctx.lineTo(cx, ch * 0.96);
-        ctx.stroke();
-
-        // Eye line
         const eyeY = ovalCy - ovalRy * 0.14;
+        ctx.strokeStyle = 'rgba(79, 70, 229, 0.34)';
         ctx.beginPath();
-        ctx.moveTo(cw * 0.08, eyeY);
-        ctx.lineTo(cw * 0.92, eyeY);
+        ctx.moveTo(cw * 0.1, eyeY);
+        ctx.lineTo(cw * 0.9, eyeY);
         ctx.stroke();
-
-        // Chin line
-        const chinLineY = ovalCy + ovalRy;
-        ctx.beginPath();
-        ctx.moveTo(cw * 0.18, chinLineY);
-        ctx.lineTo(cw * 0.82, chinLineY);
-        ctx.stroke();
-
         ctx.setLineDash([]);
-        ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
-        ctx.fillStyle = 'rgba(67, 56, 202, 0.88)';
-        ctx.fillText('EYE LINE', cw * 0.09, eyeY - 4);
-        ctx.fillText('CHIN', cw * 0.19, chinLineY - 4);
         ctx.restore();
       }
     },
     [
       bgColor,
       studioVignette,
-      bgRemoved,
+      enhancePreset,
+      enhancedCutoutCanvas,
+      enhancedRawCanvas,
       cutoutCanvas,
       sourceImg,
-      photoTone,
-      photoTransform,
+      bgRemoved,
       selectedDressId,
       activeDressCanvas,
+      photoTone,
+      photoTransform,
       dressTransform,
     ]
   );
 
-  // Trigger live canvas repaint whenever visual state changes
+  // Paint single passport preview canvas
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
@@ -859,7 +858,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     });
   }, [renderComposition, previewDims, showGuides, showBefore]);
 
-  // Convert preview pointer event into source bundle normalized coords (inverting photoTransform)
+  // Pointer helpers for brush & drag
   const pointerToBundleCoords = (clientX: number, clientY: number) => {
     const canvas = previewCanvasRef.current;
     if (!canvas || !bundle) return null;
@@ -874,28 +873,19 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     const baseW = sAspect > cAspect ? ch * sAspect : cw;
     const baseH = sAspect > cAspect ? ch : cw / sAspect;
 
-    // Invert translate
-    let dx = px - cw * (0.5 + photoTransform.x);
-    let dy = py - ch * (0.5 + photoTransform.y);
-    // Invert rotate
+    const dx = px - cw * (0.5 + photoTransform.x);
+    const dy = py - ch * (0.5 + photoTransform.y);
     const rad = (-photoTransform.rotate * Math.PI) / 180;
     const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
     const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
-    // Invert scale & flips
     const sx = rx / (photoTransform.scale * (photoTransform.flipH ? -1 : 1));
     const sy = ry / (photoTransform.scale * (photoTransform.flipV ? -1 : 1));
 
     const normX = sx / baseW + 0.5;
     const normY = sy / baseH + 0.5;
-    return {
-      normX,
-      normY,
-      mx: normX * bundle.width,
-      my: normY * bundle.height,
-    };
+    return { normX, normY, mx: normX * bundle.width, my: normY * bundle.height };
   };
 
-  // Paint soft circular dab onto manualMaskRef
   const paintBrushAt = (mx: number, my: number, isErase: boolean) => {
     const mask = manualMaskRef.current;
     if (!mask || !bundle) return;
@@ -921,10 +911,17 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
             ? 1
             : Math.max(0, 1 - (distNorm - brushHardness) / Math.max(0.01, 1 - brushHardness));
         const idx = row + x;
-        const target = deltaSign;
-        mask[idx] = mask[idx] * (1 - falloff) + target * falloff;
+        mask[idx] = mask[idx] * (1 - falloff) + deltaSign * falloff;
       }
     }
+  };
+
+  const scheduleBrushRefresh = () => {
+    if (brushRafRef.current) return;
+    brushRafRef.current = window.requestAnimationFrame(() => {
+      brushRafRef.current = null;
+      setBrushVersion((v) => v + 1);
+    });
   };
 
   const pushUndoSnapshot = () => {
@@ -960,7 +957,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     pushUndoSnapshot();
     manualMaskRef.current = new Float32Array(bundle.width * bundle.height);
     setBrushVersion((v) => v + 1);
-    toast.success('Manual brush edits cleared.');
+    toast.success('Brush edits cleared.');
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -972,17 +969,9 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       const pt = pointerToBundleCoords(e.clientX, e.clientY);
       if (!pt || pt.normX < 0 || pt.normX > 1 || pt.normY < 0 || pt.normY > 1) return;
       pushUndoSnapshot();
-      const count = applyMagicWandErase(
-        bundle,
-        manualMaskRef.current,
-        pt.normX,
-        pt.normY,
-        wandTolerance
-      );
+      const count = applyMagicWandErase(bundle, manualMaskRef.current, pt.normX, pt.normY, wandTolerance);
       setBrushVersion((v) => v + 1);
-      if (count > 0) {
-        toast.success('Erased matching background pocket.', { duration: 1500 });
-      }
+      if (count > 0) toast.success('Background pocket erased!', { duration: 1400 });
       return;
     }
 
@@ -991,7 +980,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       if (!pt) return;
       pushUndoSnapshot();
       paintBrushAt(pt.mx, pt.my, toolMode === 'erase');
-      setBrushVersion((v) => v + 1);
+      scheduleBrushRefresh();
       dragStateRef.current = {
         active: true,
         startX: e.clientX,
@@ -1045,20 +1034,14 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     } else if (toolMode === 'erase' || toolMode === 'restore') {
       const pt = pointerToBundleCoords(e.clientX, e.clientY);
       if (!pt) return;
-      // Interpolate between last & current point for smooth continuous stroke
-      const steps = Math.max(
-        1,
-        Math.ceil(Math.hypot(pt.mx - st.lastMaskX, pt.my - st.lastMaskY) / 8)
-      );
+      const steps = Math.max(1, Math.ceil(Math.hypot(pt.mx - st.lastMaskX, pt.my - st.lastMaskY) / 8));
       for (let i = 1; i <= steps; i++) {
         const t = i / steps;
-        const ix = st.lastMaskX + (pt.mx - st.lastMaskX) * t;
-        const iy = st.lastMaskY + (pt.my - st.lastMaskY) * t;
-        paintBrushAt(ix, iy, toolMode === 'erase');
+        paintBrushAt(st.lastMaskX + (pt.mx - st.lastMaskX) * t, st.lastMaskY + (pt.my - st.lastMaskY) * t, toolMode === 'erase');
       }
       st.lastMaskX = pt.mx;
       st.lastMaskY = pt.my;
-      setBrushVersion((v) => v + 1);
+      scheduleBrushRefresh();
     }
   };
 
@@ -1066,8 +1049,8 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     dragStateRef.current.active = false;
   };
 
-  // High-resolution print export (600 DPI sharp!)
-  const exportDataUrl = (format: 'jpeg' | 'png', forceOpaque = false): string | null => {
+  // Export single photo at crisp 600 DPI
+  const exportSingleDataUrl = (format: 'jpeg' | 'png', forceOpaque = false): string | null => {
     if (!sourceImg) return null;
     const dpi = 600;
     const pxW = Math.max(413, Math.round((activeSize.widthMm / 25.4) * dpi));
@@ -1076,19 +1059,14 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
     out.width = pxW;
     out.height = pxH;
     const ctx = out.getContext('2d')!;
-    renderComposition(ctx, pxW, pxH, {
-      forExport: true,
-      forceOpaque: forceOpaque || format === 'jpeg',
-    });
-    return format === 'png'
-      ? out.toDataURL('image/png')
-      : out.toDataURL('image/jpeg', 0.96);
+    renderComposition(ctx, pxW, pxH, { forExport: true, forceOpaque: forceOpaque || format === 'jpeg' });
+    return format === 'png' ? out.toDataURL('image/png') : out.toDataURL('image/jpeg', 0.96);
   };
 
-  const handleDownload = (format: 'jpeg' | 'png') => {
+  const handleDownloadSingle = (format: 'jpeg' | 'png') => {
     setIsExporting(true);
     try {
-      const url = exportDataUrl(format, format === 'jpeg');
+      const url = exportSingleDataUrl(format, format === 'jpeg');
       if (!url) return;
       const a = document.createElement('a');
       a.href = url;
@@ -1096,33 +1074,27 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      toast.success(`High-resolution ${format.toUpperCase()} downloaded!`);
+      toast.success(`${format.toUpperCase()} downloaded!`);
     } finally {
       setIsExporting(false);
     }
   };
 
-  const handleSendToSheet = () => {
-    if (!onUseInGrid) return;
+  // Hand off edited photo directly to the existing Passport Photo Sheet tool!
+  const handleSendToExistingGrid = () => {
+    if (!onUseInGrid) {
+      handleDownloadSingle('jpeg');
+      return;
+    }
     setIsExporting(true);
     try {
-      const url = exportDataUrl('jpeg', true);
+      const url = exportSingleDataUrl('jpeg', true);
       if (!url) return;
-      onUseInGrid(url);
-      toast.success('Opening Passport Photo Sheet with your finished photo.');
+      onUseInGrid(url, activePreset.sheetId);
+      toast.success('Photo added directly to Passport Photo Sheet!');
     } finally {
       setIsExporting(false);
     }
-  };
-
-  const applyTonePreset = (preset: 'natural' | 'bright' | 'warm' | 'bw') => {
-    if (preset === 'natural') setPhotoTone(DEFAULT_PHOTO_TONE);
-    if (preset === 'bright')
-      setPhotoTone({ brightness: 112, contrast: 106, saturation: 104, warmth: 4, sharpness: 25 });
-    if (preset === 'warm')
-      setPhotoTone({ brightness: 105, contrast: 104, saturation: 108, warmth: 14, sharpness: 15 });
-    if (preset === 'bw')
-      setPhotoTone({ brightness: 106, contrast: 116, saturation: 0, warmth: 0, sharpness: 30 });
   };
 
   const cursorClass =
@@ -1133,8 +1105,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
       : 'cursor-grab active:cursor-grabbing';
 
   return (
-    <div className="space-y-5">
-      {/* Hidden File Inputs */}
+    <div className="space-y-4">
       <input
         ref={fileInputRef}
         type="file"
@@ -1156,8 +1127,8 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
         }}
       />
 
-      {/* Top Studio Header Bar */}
-      <div className="bg-white border border-slate-200 rounded-2xl px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      {/* Clean Header Bar */}
+      <div className="bg-white border border-slate-200 rounded-2xl px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -1172,7 +1143,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               AI Passport Studio
             </h1>
             <p className="text-xs text-slate-500 truncate">
-              100% free · Instant background removal, 36+ dresses, custom colors &amp; angles
+              Free forever · Background remove, Face Enhance &amp; 34 real studio dresses
             </p>
           </div>
         </div>
@@ -1190,7 +1161,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
             <button
               type="button"
               disabled={isExporting}
-              onClick={() => handleDownload('png')}
+              onClick={() => handleDownloadSingle('png')}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
@@ -1199,23 +1170,21 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
             <button
               type="button"
               disabled={isExporting}
-              onClick={() => handleDownload('jpeg')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition cursor-pointer disabled:opacity-50"
+              onClick={() => handleDownloadSingle('jpeg')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              Download JPG
+              JPG
             </button>
-            {onUseInGrid && (
-              <button
-                type="button"
-                disabled={isExporting}
-                onClick={handleSendToSheet}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition cursor-pointer disabled:opacity-50"
-              >
-                <Grid className="w-3.5 h-3.5" />
-                Print Sheet
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={handleSendToExistingGrid}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition cursor-pointer disabled:opacity-50"
+            >
+              <Grid className="w-3.5 h-3.5" />
+              Add to Grid
+            </button>
           </div>
         )}
       </div>
@@ -1242,12 +1211,11 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                 autoPlay
                 className="w-full h-full object-cover -scale-x-100"
               />
-              {/* Biometric Face Oval Guide */}
               <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
                 <div className="w-[56%] h-[62%] -translate-y-6 rounded-full border-2 border-dashed border-white/85 shadow-[0_0_0_9999px_rgba(15,23,42,0.38)]" />
               </div>
               <p className="absolute bottom-3 left-0 right-0 text-center text-xs font-medium text-white/95 drop-shadow">
-                Center your face inside the oval with even front light
+                Face forward inside the oval with even light
               </p>
             </div>
             <div className="p-4 flex items-center justify-center gap-3">
@@ -1264,17 +1232,16 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                 className="inline-flex items-center gap-2 px-6 py-2.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer"
               >
                 <Camera className="w-4 h-4" />
-                Capture Photo
+                Capture
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ENTRY STATE: No Photo Uploaded Yet */}
+      {/* ENTRY STATE */}
       {!sourceImg ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          {/* Left: Drop Zone & Camera */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -1296,13 +1263,12 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               <Camera className="w-8 h-8" />
             </div>
             <h2 className="text-xl font-bold text-slate-900 tracking-tight">
-              Upload a portrait to start
+              Upload your photo to get started
             </h2>
             <p className="text-sm text-slate-500 mt-1.5 max-w-md leading-relaxed">
-              Automatically removes the background right inside your browser — free forever with no login or upload to external servers.
+              Removes the background, enhances your face, fits real studio suits, shirts, sarees &amp; kurtis, and sends straight to your Passport Photo Sheet grid.
             </p>
 
-            {/* Quick Size Selector */}
             <div className="mt-5 flex flex-wrap justify-center gap-1.5">
               {SIZE_PRESETS.filter((p) => p.id !== 'custom').map((preset) => (
                 <button
@@ -1339,87 +1305,68 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               </button>
             </div>
             <p className="text-[11px] text-slate-400 mt-4">
-              Supports JPG, PNG &amp; WebP · Works on phones, tablets &amp; desktops
+              3 easy steps: Background → Enhance Face → Real Dress → Send to Grid
             </p>
           </div>
 
-          {/* Right: Studio Wardrobe Preview & Features */}
           <div className="lg:col-span-5 bg-white border border-slate-200 rounded-3xl p-6 flex flex-col justify-between gap-5">
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                Everything included free for every user
+                34 real studio dresses included free
               </h3>
-              <ul className="mt-3.5 space-y-2.5 text-xs text-slate-600">
+              <ul className="mt-3 space-y-2 text-xs text-slate-600">
                 <li className="flex items-start gap-2.5">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>
-                    <strong className="text-slate-900">Edge-refined cutout</strong> with automatic hair/shoulder separation, halo removal, magic wand &amp; manual Erase/Restore brush.
-                  </span>
+                  <span><strong className="text-slate-900">1-Click Background Remove</strong> + any solid color or transparent PNG.</span>
                 </li>
                 <li className="flex items-start gap-2.5">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>
-                    <strong className="text-slate-900">Any background color</strong> — official passport presets, custom HEX picker, studio glow vignette, or transparent PNG.
-                  </span>
+                  <span><strong className="text-slate-900">Free Face Enhance</strong> — clears noise, brightens shadows &amp; sharpens eyes.</span>
                 </li>
                 <li className="flex items-start gap-2.5">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>
-                    <strong className="text-slate-900">36+ tailored dresses</strong> — photorealistic suits, shirts, women blazers, Nehru jackets, sarees, doctor coats &amp; school uniforms with auto-fit.
-                  </span>
+                  <span><strong className="text-slate-900">Real studio photos only</strong> — suits, shirts, women blazers, silk sarees, kurtis, Nehru jackets, doctor coat &amp; school uniform.</span>
                 </li>
                 <li className="flex items-start gap-2.5">
                   <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>
-                    <strong className="text-slate-900">Angles, framing &amp; print sheets</strong> — straighten rotation, flip, tilt, color-match, and send directly to a 4×6 / A4 print grid.
-                  </span>
+                  <span><strong className="text-slate-900">Direct to existing Grid</strong> — opens your finished photo right inside Passport Photo Sheet.</span>
                 </li>
               </ul>
             </div>
 
-            <div>
-              <p className="text-[11px] font-semibold text-slate-500 mb-2">
-                Sample Real Studio Wardrobe
-              </p>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  'photo-navy-suit',
-                  'photo-women-navy-blazer',
-                  'photo-nehru-slate',
-                  'photo-charcoal-suit',
-                  'photo-men-blue-shirt',
-                  'photo-doctor-coat',
-                ].map((id) => {
-                  const item = ATTIRE_CATALOG.find((a) => a.id === id);
-                  if (!item?.photoSrc) return null;
-                  return (
-                    <div
-                      key={id}
-                      className="rounded-xl border border-slate-200 bg-slate-50 aspect-[4/3] overflow-hidden p-1"
-                    >
-                      <img
-                        src={item.photoSrc}
-                        alt={item.name}
-                        className="w-full h-full object-contain"
-                      />
-                    </div>
-                  );
-                })}
-              </div>
+            <div className="grid grid-cols-3 gap-2">
+              {[
+                'navy-suit-wine',
+                'saree-maroon-gold',
+                'doctor-lab-coat',
+                'black-suit-charcoal',
+                'kurti-royal-teal',
+                'school-uniform-tie',
+              ].map((id) => {
+                const item = ATTIRE_CATALOG.find((a) => a.id === id);
+                if (!item) return null;
+                return (
+                  <div
+                    key={id}
+                    className="rounded-xl border border-slate-200 bg-slate-50 aspect-[4/3] overflow-hidden p-1"
+                  >
+                    <img src={item.photoSrc} alt={item.name} className="w-full h-full object-contain" />
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
       ) : (
-        /* ACTIVE STUDIO WORKSPACE */
+        /* ACTIVE WORKSPACE */
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* LEFT / CENTER: Canvas Stage */}
-          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-3xl p-4 sm:p-5 space-y-3.5">
-            {/* Compact Canvas Mode Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+          {/* LEFT: Live Passport Photo Canvas */}
+          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-3xl p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
               <div className="flex flex-wrap items-center gap-1">
                 {(
                   [
-                    { id: 'move-photo', label: 'Photo', icon: Hand },
+                    { id: 'move-photo', label: 'Move', icon: Hand },
                     { id: 'move-dress', label: 'Dress', icon: Shirt, disabled: !selectedDressId },
                     { id: 'erase', label: 'Erase', icon: Eraser },
                     { id: 'restore', label: 'Restore', icon: Paintbrush },
@@ -1453,7 +1400,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                   type="button"
                   disabled={!canUndo}
                   onClick={handleUndo}
-                  title="Undo brush edit"
+                  title="Undo"
                   className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
                 >
                   <Undo2 className="w-3.5 h-3.5" />
@@ -1462,7 +1409,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                   type="button"
                   disabled={!canRedo}
                   onClick={handleRedo}
-                  title="Redo brush edit"
+                  title="Redo"
                   className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
                 >
                   <Redo2 className="w-3.5 h-3.5" />
@@ -1470,15 +1417,14 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                 <button
                   type="button"
                   onClick={() => setShowGuides((g) => !g)}
-                  title="Toggle biometric oval guide"
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
                     showGuides
                       ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                       : 'border border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  Guides
+                  Guide
                 </button>
                 <button
                   type="button"
@@ -1487,18 +1433,16 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                   onMouseLeave={() => setShowBefore(false)}
                   onTouchStart={() => setShowBefore(true)}
                   onTouchEnd={() => setShowBefore(false)}
-                  title="Hold to compare original photo"
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer select-none"
                 >
                   <Eye className="w-3.5 h-3.5" />
-                  Before
+                  Compare
                 </button>
               </div>
             </div>
 
-            {/* Canvas Preview Area */}
-            <div className="relative bg-slate-100/90 rounded-2xl p-4 sm:p-6 flex items-center justify-center min-h-[420px] sm:min-h-[520px] overflow-hidden">
-              <div className="relative shadow-xl rounded-md overflow-hidden border border-slate-300/80 max-w-full">
+            <div className="relative bg-slate-100 rounded-2xl p-4 sm:p-6 flex items-center justify-center min-h-[420px] sm:min-h-[500px] overflow-hidden">
+              <div className="relative shadow-xl rounded-md overflow-hidden border border-slate-300 max-w-full">
                 <canvas
                   ref={previewCanvasRef}
                   width={previewDims.w}
@@ -1507,60 +1451,55 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                   onPointerMove={handleCanvasPointerMove}
                   onPointerUp={handleCanvasPointerUp}
                   onPointerCancel={handleCanvasPointerUp}
-                  className={`block max-w-full max-h-[560px] w-auto h-auto touch-none ${cursorClass}`}
+                  className={`block max-w-full max-h-[540px] w-auto h-auto touch-none ${cursorClass}`}
                 />
 
                 {isRemovingBg && (
-                  <div className="absolute inset-0 bg-white/85 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 p-6 text-center">
+                  <div className="absolute inset-0 bg-white/85 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 p-6 text-center">
                     <Loader2 className="w-7 h-7 text-indigo-600 animate-spin" />
                     <p className="text-sm font-semibold text-slate-900">
                       {statusMessage || 'Removing background…'}
                     </p>
-                    <p className="text-xs text-slate-500">
-                      First run caches the local cutout engine for instant future photos.
-                    </p>
                   </div>
                 )}
 
-                {isLoadingDress && !isRemovingBg && (
+                {(isLoadingDress || isEnhancing) && !isRemovingBg && (
                   <div className="absolute top-3 right-3 bg-white/95 border border-slate-200 rounded-lg px-2.5 py-1.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 shadow-sm">
                     <Loader2 className="w-3.5 h-3.5 text-indigo-600 animate-spin" />
-                    Fitting dress…
+                    {isEnhancing ? 'Enhancing face…' : 'Fitting dress…'}
                   </div>
                 )}
 
                 {showBefore && (
                   <div className="absolute top-3 left-3 bg-slate-900/90 text-white text-[11px] font-semibold px-2.5 py-1 rounded-md">
-                    Original
+                    Original Photo
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Bottom Stage Hint & Quick Dimension Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
               <span>
-                {toolMode === 'move-photo' && 'Drag directly on the canvas to position the portrait.'}
-                {toolMode === 'move-dress' && 'Drag the dress collar directly under the chin to align perfectly.'}
-                {toolMode === 'erase' && 'Paint over any leftover background areas to erase them cleanly.'}
-                {toolMode === 'restore' && 'Paint over ears, hair, or glasses to restore accidentally removed parts.'}
-                {toolMode === 'wand' && 'Click any trapped background pocket between hair or shoulders to erase it.'}
+                {toolMode === 'move-photo' && 'Tip: Drag photo to position your face inside the oval.'}
+                {toolMode === 'move-dress' && 'Tip: Drag the dress collar right under your chin.'}
+                {toolMode === 'erase' && 'Paint over leftover background spots to erase them.'}
+                {toolMode === 'restore' && 'Paint over missing hair, ears, or glasses to bring them back.'}
+                {toolMode === 'wand' && 'Tap any background gap to erase matching color instantly.'}
               </span>
               <span className="font-semibold text-slate-700 tabular-nums shrink-0">
-                {activeSize.widthMm} × {activeSize.heightMm} mm · 600 DPI export
+                {activeSize.widthMm} × {activeSize.heightMm} mm · 600 DPI
               </span>
             </div>
           </div>
 
-          {/* RIGHT: Studio Controls */}
+          {/* RIGHT: Simple 3-Step Controls */}
           <div className="xl:col-span-5 bg-white border border-slate-200 rounded-3xl overflow-hidden flex flex-col">
-            {/* 3 Studio Tabs */}
-            <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50/70">
+            <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50">
               {(
                 [
-                  { id: 'background', label: 'Background', icon: Palette },
-                  { id: 'dress', label: 'Dress (36+)', icon: Shirt },
-                  { id: 'angles', label: 'Angles & Edit', icon: SlidersHorizontal },
+                  { id: 'background', label: '1. Background', icon: Palette },
+                  { id: 'enhance', label: '2. Enhance', icon: Sparkles },
+                  { id: 'dress', label: '3. Dress (34)', icon: Shirt },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -1570,7 +1509,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`py-3 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer border-b-2 ${
+                    className={`py-3 px-2 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer border-b-2 ${
                       active
                         ? 'bg-white text-indigo-700 border-indigo-600'
                         : 'text-slate-600 border-transparent hover:text-slate-900'
@@ -1583,23 +1522,20 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               })}
             </div>
 
-            <div className="p-4 sm:p-5 space-y-5 max-h-[700px] overflow-y-auto">
-              {/* TAB 1: BACKGROUND */}
+            <div className="p-4 sm:p-5 space-y-5 max-h-[680px] overflow-y-auto">
+              {/* STEP 1: BACKGROUND */}
               {activeTab === 'background' && (
                 <>
-                  {/* Cutout Toggle & Re-run */}
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => setBgRemoved((v) => !v)}
                       className={`flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
-                        bgRemoved
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        bgRemoved ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5" />
-                      {bgRemoved ? 'BG Removed (On)' : 'Remove Background'}
+                      {bgRemoved ? 'Background Removed' : 'Remove Background'}
                     </button>
                     <button
                       type="button"
@@ -1612,22 +1548,21 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                     </button>
                   </div>
 
-                  {/* Background Colors */}
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <label className="text-xs font-bold text-slate-800">Background Color</label>
+                      <span className="text-xs font-bold text-slate-800">Pick Background Color</span>
                       <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={studioVignette}
                           onChange={(e) => setStudioVignette(e.target.checked)}
-                          className="rounded border-slate-300 accent-indigo-600"
+                          className="accent-indigo-600 rounded"
                         />
-                        Studio lighting glow
+                        Soft studio glow
                       </label>
                     </div>
 
-                    <div className="grid grid-cols-7 gap-2">
+                    <div className="grid grid-cols-6 gap-2">
                       {BG_SWATCHES.map((swatch) => {
                         const selected = bgColor.toLowerCase() === swatch.value.toLowerCase();
                         return (
@@ -1636,10 +1571,8 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                             type="button"
                             title={swatch.name}
                             onClick={() => setBgColor(swatch.value)}
-                            className={`h-8 rounded-lg border transition cursor-pointer relative overflow-hidden ${
-                              selected
-                                ? 'border-indigo-600 ring-2 ring-indigo-200 scale-105'
-                                : 'border-slate-300 hover:border-slate-400'
+                            className={`h-9 rounded-xl border transition cursor-pointer ${
+                              selected ? 'border-indigo-600 ring-2 ring-indigo-200 scale-105' : 'border-slate-300 hover:border-slate-400'
                             }`}
                             style={
                               swatch.value === 'transparent'
@@ -1654,10 +1587,8 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                           >
                             {selected && (
                               <Check
-                                className={`w-3.5 h-3.5 mx-auto ${
-                                  ['#FFFFFF', '#F5F5F4', '#E5E7EB', '#CBD5E1', '#DBEAFE', '#CCFBF1', '#FEF3C7', 'transparent'].includes(
-                                    swatch.value
-                                  )
+                                className={`w-4 h-4 mx-auto ${
+                                  ['#FFFFFF', '#F5F5F4', '#E5E7EB', '#DBEAFE', '#CCFBF1', '#FEF3C7', 'transparent'].includes(swatch.value)
                                     ? 'text-slate-900'
                                     : 'text-white'
                                 }`}
@@ -1668,458 +1599,149 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                       })}
                     </div>
 
-                    {/* Custom Color Picker + HEX Input */}
-                    <div className="flex items-center gap-2 pt-1">
-                      <div className="relative flex items-center gap-2 flex-1 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
-                        <input
-                          type="color"
-                          value={bgColor === 'transparent' ? '#2563EB' : bgColor}
-                          onChange={(e) => setBgColor(e.target.value.toUpperCase())}
-                          className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent p-0"
-                          aria-label="Pick any background color"
-                        />
-                        <input
-                          type="text"
-                          value={bgColor === 'transparent' ? 'TRANSPARENT' : bgColor.toUpperCase()}
-                          onChange={(e) => {
-                            const val = e.target.value.trim();
-                            if (/^#[0-9a-fA-F]{6}$/.test(val)) setBgColor(val.toUpperCase());
-                          }}
-                          placeholder="#2563EB"
-                          className="w-full text-xs font-mono font-semibold text-slate-800 bg-transparent outline-none"
-                        />
-                      </div>
-                      <span className="text-[11px] text-slate-400 shrink-0">Any color</span>
+                    <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
+                      <input
+                        type="color"
+                        value={bgColor === 'transparent' ? '#2563EB' : bgColor}
+                        onChange={(e) => setBgColor(e.target.value.toUpperCase())}
+                        className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent p-0"
+                        aria-label="Custom background color"
+                      />
+                      <input
+                        type="text"
+                        value={bgColor === 'transparent' ? 'TRANSPARENT' : bgColor.toUpperCase()}
+                        onChange={(e) => {
+                          const val = e.target.value.trim();
+                          if (/^#[0-9a-fA-F]{6}$/.test(val)) setBgColor(val.toUpperCase());
+                        }}
+                        className="w-full text-xs font-mono font-semibold text-slate-800 bg-transparent outline-none"
+                      />
+                      <span className="text-[11px] text-slate-400 shrink-0">Custom</span>
                     </div>
                   </div>
 
-                  {/* Edge Perfection Sliders */}
-                  <div className="space-y-3 pt-3 border-t border-slate-100">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold text-slate-800">Edge Perfection</h3>
-                      <button
-                        type="button"
-                        onClick={() => setBgOpts(DEFAULT_BG_OPTS)}
-                        className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 cursor-pointer"
-                      >
-                        Reset edges
-                      </button>
-                    </div>
-                    <SliderControl
-                      label="Cutout Sensitivity"
-                      value={Math.round(bgOpts.threshold * 100)}
-                      min={15}
-                      max={85}
-                      unit="%"
-                      onChange={(v) => setBgOpts((p) => ({ ...p, threshold: v / 100 }))}
-                    />
-                    <SliderControl
-                      label="Edge Softness (Feather)"
-                      value={bgOpts.feather}
-                      min={0}
-                      max={8}
-                      step={0.5}
-                      unit="px"
-                      onChange={(v) => setBgOpts((p) => ({ ...p, feather: v }))}
-                    />
-                    <SliderControl
-                      label="Shrink / Expand Edge"
-                      value={bgOpts.edgeShift}
-                      min={-5}
-                      max={5}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => setBgOpts((p) => ({ ...p, edgeShift: v }))}
-                    />
-                    <SliderControl
-                      label="Halo Removal (De-fringe)"
-                      value={Math.round(bgOpts.despill * 100)}
-                      min={0}
-                      max={100}
-                      unit="%"
-                      onChange={(v) => setBgOpts((p) => ({ ...p, despill: v / 100 }))}
-                    />
-                  </div>
-
-                  {/* Touch-Up Brush Settings */}
-                  <div className="space-y-3 pt-3 border-t border-slate-100">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold text-slate-800">Manual Touch-Up Brush</h3>
-                      <button
-                        type="button"
-                        onClick={handleClearBrush}
-                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
-                      >
-                        Clear edits
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setToolMode('erase')}
-                        className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                          toolMode === 'erase'
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        <Eraser className="w-3.5 h-3.5" />
-                        Erase
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setToolMode('restore')}
-                        className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                          toolMode === 'restore'
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        <Paintbrush className="w-3.5 h-3.5" />
-                        Restore
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setToolMode('wand')}
-                        className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                          toolMode === 'wand'
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        <Wand2 className="w-3.5 h-3.5" />
-                        Wand
-                      </button>
-                    </div>
-                    <SliderControl
-                      label="Brush Size"
-                      value={brushSize}
-                      min={6}
-                      max={100}
-                      unit=""
-                      onChange={setBrushSize}
-                    />
-                    <SliderControl
-                      label="Brush Hardness"
-                      value={Math.round(brushHardness * 100)}
-                      min={10}
-                      max={100}
-                      unit="%"
-                      onChange={(v) => setBrushHardness(v / 100)}
-                    />
-                    <SliderControl
-                      label="Magic Wand Tolerance"
-                      value={wandTolerance}
-                      min={10}
-                      max={85}
-                      unit=""
-                      onChange={setWandTolerance}
-                    />
-                  </div>
-                </>
-              )}
-
-              {/* TAB 2: DRESS WARDROBE */}
-              {activeTab === 'dress' && (
-                <>
-                  {/* Category Filter Pills */}
-                  <div className="flex flex-wrap gap-1.5">
-                    {ATTIRE_CATEGORIES.map((cat) => (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setDressCategory(cat.id)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
-                          dressCategory === cat.id
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {cat.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Quick Actions: Keep Original + Upload Custom PNG */}
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedDressId(null);
-                        setToolMode('move-photo');
-                      }}
-                      className={`py-2 px-3 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                        !selectedDressId
-                          ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      onClick={() => setToolMode('erase')}
+                      className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
+                        toolMode === 'erase' ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      Keep Original Clothes
+                      <Eraser className="w-3.5 h-3.5" />
+                      Erase
                     </button>
                     <button
                       type="button"
-                      onClick={() => customDressInputRef.current?.click()}
-                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold border border-dashed border-indigo-300 bg-indigo-50/40 text-indigo-700 hover:bg-indigo-50 transition cursor-pointer"
+                      onClick={() => setToolMode('restore')}
+                      className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
+                        toolMode === 'restore' ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
                     >
-                      <ImageIcon className="w-3.5 h-3.5" />
-                      Upload PNG Dress
+                      <Paintbrush className="w-3.5 h-3.5" />
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setToolMode('wand')}
+                      className={`inline-flex items-center justify-center gap-1 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
+                        toolMode === 'wand' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      Wand
                     </button>
                   </div>
 
-                  {/* Dress Grid */}
-                  <div className="grid grid-cols-3 gap-2 max-h-[270px] overflow-y-auto pr-1">
-                    {customDressCanvas && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedDressId('custom-upload')}
-                        className={`rounded-xl border p-1.5 text-left transition cursor-pointer ${
-                          selectedDressId === 'custom-upload'
-                            ? 'border-indigo-600 ring-2 ring-indigo-200 bg-indigo-50/30'
-                            : 'border-slate-200 hover:border-slate-300 bg-white'
-                        }`}
-                      >
-                        <div className="aspect-[4/3] rounded-lg bg-slate-50 flex items-center justify-center overflow-hidden">
-                          <img
-                            src={customDressCanvas.toDataURL()}
-                            alt={customDressName || 'Custom Dress'}
-                            className="w-full h-full object-contain"
-                          />
+                  <div className="border-t border-slate-100 pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowBgAdvanced((s) => !s)}
+                      className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      <span>Fine-tune edges &amp; brush</span>
+                      {showBgAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    </button>
+                    {showBgAdvanced && (
+                      <div className="mt-3 space-y-3">
+                        <SliderControl label="Sensitivity" value={Math.round(bgOpts.threshold * 100)} min={15} max={85} unit="%" onChange={(v) => setBgOpts((p) => ({ ...p, threshold: v / 100 }))} />
+                        <SliderControl label="Edge Softness" value={bgOpts.feather} min={0} max={8} step={0.5} unit="px" onChange={(v) => setBgOpts((p) => ({ ...p, feather: v }))} />
+                        <SliderControl label="Shrink / Expand" value={bgOpts.edgeShift} min={-5} max={5} unit="px" onChange={(v) => setBgOpts((p) => ({ ...p, edgeShift: v }))} />
+                        <SliderControl label="Halo Removal" value={Math.round(bgOpts.despill * 100)} min={0} max={100} unit="%" onChange={(v) => setBgOpts((p) => ({ ...p, despill: v / 100 }))} />
+                        <SliderControl label="Brush Size" value={brushSize} min={6} max={100} unit="" onChange={setBrushSize} />
+                        <SliderControl label="Brush Softness" value={Math.round(brushHardness * 100)} min={10} max={100} unit="%" onChange={(v) => setBrushHardness(v / 100)} />
+                        <SliderControl label="Wand Tolerance" value={wandTolerance} min={10} max={85} unit="" onChange={setWandTolerance} />
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => setBgOpts(DEFAULT_BG_OPTS)} className="flex-1 py-1.5 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                            Reset edges
+                          </button>
+                          <button type="button" onClick={handleClearBrush} className="flex-1 py-1.5 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                            Clear brush
+                          </button>
                         </div>
-                        <p className="text-[10px] font-semibold text-slate-700 mt-1 truncate">
-                          {customDressName || 'Custom Dress'}
-                        </p>
-                      </button>
+                      </div>
                     )}
-
-                    {filteredAttire.map((item) => {
-                      const active = selectedDressId === item.id;
-                      const previewFilter = item.filterPreset
-                        ? `hue-rotate(${item.filterPreset.hue ?? 0}deg) saturate(${Math.round(
-                            (item.filterPreset.sat ?? 1) * 100
-                          )}%) brightness(${Math.round(
-                            (item.filterPreset.bright ?? 1) * 100
-                          )}%) contrast(${Math.round((item.filterPreset.contrast ?? 1) * 100)}%)`
-                        : undefined;
-                      const thumbSrc =
-                        item.kind === 'photo' && item.photoSrc
-                          ? item.photoSrc
-                          : item.svgTemplate && item.defaultColors
-                          ? svgMarkupToDataUrl(
-                              buildAttireSvgMarkup(
-                                item.svgTemplate,
-                                item.defaultColors.primary,
-                                item.defaultColors.secondary,
-                                item.defaultColors.accent
-                              )
-                            )
-                          : '';
-
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => selectDress(item)}
-                          className={`rounded-xl border p-1.5 text-left transition cursor-pointer ${
-                            active
-                              ? 'border-indigo-600 ring-2 ring-indigo-200 bg-indigo-50/30'
-                              : 'border-slate-200 hover:border-slate-300 bg-white'
-                          }`}
-                        >
-                          <div className="aspect-[4/3] rounded-lg bg-slate-50 flex items-center justify-center overflow-hidden p-0.5">
-                            <img
-                              src={thumbSrc}
-                              alt={item.name}
-                              loading="lazy"
-                              style={previewFilter ? { filter: previewFilter } : undefined}
-                              className="w-full h-full object-contain"
-                            />
-                          </div>
-                          <p className="text-[10px] font-semibold text-slate-700 mt-1 truncate leading-tight">
-                            {item.name}
-                          </p>
-                        </button>
-                      );
-                    })}
                   </div>
 
-                  {/* Active Dress Alignment & Color Controls */}
-                  {selectedDressId && (
-                    <div className="space-y-3.5 pt-3 border-t border-slate-100">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-xs font-bold text-slate-800">Dress Fit &amp; Angle</h3>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDressTransform(computeAutoFitDress(selectedDressItem, photoTransform))
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-[11px] font-semibold hover:bg-indigo-100 cursor-pointer"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            Auto-Fit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDressTransform((p) => ({ ...p, flipH: !p.flipH }))
-                            }
-                            title="Flip dress horizontally"
-                            className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                          >
-                            <FlipHorizontal2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDressTransform(makeDefaultDressTransform(selectedDressItem))}
-                            title="Reset dress placement"
-                            className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <SliderControl
-                        label="Dress Width / Scale"
-                        value={Math.round(dressTransform.scale * 100)}
-                        min={60}
-                        max={200}
-                        unit="%"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, scale: v / 100 }))}
-                      />
-                      <SliderControl
-                        label="Move Left / Right"
-                        value={Math.round(dressTransform.x * 100)}
-                        min={-50}
-                        max={50}
-                        unit="%"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, x: v / 100 }))}
-                      />
-                      <SliderControl
-                        label="Move Up / Down"
-                        value={Math.round(dressTransform.y * 100)}
-                        min={40}
-                        max={120}
-                        unit="%"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, y: v / 100 }))}
-                      />
-                      <SliderControl
-                        label="Shoulder Angle (Rotate)"
-                        value={dressTransform.rotate}
-                        min={-35}
-                        max={35}
-                        unit="°"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, rotate: v }))}
-                      />
-                      <SliderControl
-                        label="Perspective Tilt"
-                        value={dressTransform.tiltX}
-                        min={-25}
-                        max={25}
-                        unit="°"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, tiltX: v }))}
-                      />
-                      <SliderControl
-                        label="Natural Collar Shadow"
-                        value={Math.round(dressTransform.shadow * 100)}
-                        min={0}
-                        max={100}
-                        unit="%"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, shadow: v / 100 }))}
-                      />
-                      <SliderControl
-                        label="Dress Opacity"
-                        value={Math.round(dressTransform.opacity * 100)}
-                        min={30}
-                        max={100}
-                        unit="%"
-                        onChange={(v) => setDressTransform((p) => ({ ...p, opacity: v / 100 }))}
-                      />
-
-                      {/* Color Controls */}
-                      <div className="space-y-3 pt-3 border-t border-slate-100">
-                        <h3 className="text-xs font-bold text-slate-800">
-                          {selectedDressItem?.isColorEditable
-                            ? 'Customize Dress Colors'
-                            : 'Recolor & Match Lighting'}
-                        </h3>
-
-                        {selectedDressItem?.isColorEditable && (
-                          <div className="grid grid-cols-3 gap-2">
-                            {(
-                              [
-                                { key: 'primary', label: 'Fabric / Coat' },
-                                { key: 'secondary', label: 'Shirt / Collar' },
-                                { key: 'accent', label: 'Tie / Accent' },
-                              ] as const
-                            ).map((part) => (
-                              <label
-                                key={part.key}
-                                className="flex flex-col items-center gap-1 p-2 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer"
-                              >
-                                <input
-                                  type="color"
-                                  value={dressColors[part.key]}
-                                  onChange={(e) =>
-                                    setDressColors((prev) => ({
-                                      ...prev,
-                                      [part.key]: e.target.value,
-                                    }))
-                                  }
-                                  className="w-8 h-7 rounded border-0 bg-transparent p-0 cursor-pointer"
-                                />
-                                <span className="text-[10px] font-semibold text-slate-600 text-center">
-                                  {part.label}
-                                </span>
-                              </label>
-                            ))}
-                          </div>
-                        )}
-
-                        <SliderControl
-                          label="Fabric Hue Shift"
-                          value={dressTransform.hue}
-                          min={-180}
-                          max={180}
-                          unit="°"
-                          onChange={(v) => setDressTransform((p) => ({ ...p, hue: v }))}
-                        />
-                        <SliderControl
-                          label="Dress Brightness"
-                          value={dressTransform.brightness}
-                          min={50}
-                          max={150}
-                          unit="%"
-                          onChange={(v) => setDressTransform((p) => ({ ...p, brightness: v }))}
-                        />
-                        <SliderControl
-                          label="Dress Contrast"
-                          value={dressTransform.contrast}
-                          min={50}
-                          max={150}
-                          unit="%"
-                          onChange={(v) => setDressTransform((p) => ({ ...p, contrast: v }))}
-                        />
-                        <SliderControl
-                          label="Dress Saturation"
-                          value={dressTransform.saturation}
-                          min={0}
-                          max={200}
-                          unit="%"
-                          onChange={(v) => setDressTransform((p) => ({ ...p, saturation: v }))}
-                        />
-                      </div>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('enhance')}
+                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Next: Enhance Face &amp; Angle →
+                  </button>
                 </>
               )}
 
-              {/* TAB 3: ANGLES & CROP */}
-              {activeTab === 'angles' && (
+              {/* STEP 2: FACE ENHANCE, ANGLE & SIZE */}
+              {activeTab === 'enhance' && (
                 <>
-                  {/* Passport Size Presets */}
                   <div className="space-y-2.5">
-                    <label className="text-xs font-bold text-slate-800">Passport Photo Size</label>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-800">Enhance Face (Free)</span>
+                      <span className="text-[11px] text-emerald-700 font-semibold">Auto clear &amp; bright</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['off', 'natural', 'studio', 'hd'] as FaceEnhancePreset[]).map((id) => {
+                        const preset = FACE_ENHANCE_PRESETS[id];
+                        const active = enhancePreset === id;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setEnhancePreset(id)}
+                            className={`text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                              active
+                                ? 'border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-200'
+                                : 'border-slate-200 hover:border-slate-300 bg-white'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-slate-900">{preset.label}</span>
+                              {active && <Check className="w-3.5 h-3.5 text-indigo-600" />}
+                            </div>
+                            <span className="text-[10px] text-slate-500 block mt-0.5">{preset.desc}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {enhancePreset !== 'off' && (
+                      <div className="pt-1">
+                        <SliderControl
+                          label="Enhance Strength"
+                          value={enhanceStrength}
+                          min={15}
+                          max={100}
+                          unit="%"
+                          onChange={setEnhanceStrength}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2.5 pt-3 border-t border-slate-100">
+                    <label className="text-xs font-bold text-slate-800 block">Passport Size</label>
                     <select
                       value={sizePresetId}
                       onChange={(e) => setSizePresetId(e.target.value)}
@@ -2133,99 +1755,55 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                     </select>
                     {sizePresetId === 'custom' && (
                       <div className="grid grid-cols-2 gap-2">
-                        <label className="space-y-1">
-                          <span className="text-[11px] font-medium text-slate-500">Width (mm)</span>
-                          <input
-                            type="number"
-                            min={15}
-                            max={200}
-                            value={customWidthMm}
-                            onChange={(e) => setCustomWidthMm(Number(e.target.value))}
-                            className="w-full px-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl"
-                          />
-                        </label>
-                        <label className="space-y-1">
-                          <span className="text-[11px] font-medium text-slate-500">Height (mm)</span>
-                          <input
-                            type="number"
-                            min={15}
-                            max={200}
-                            value={customHeightMm}
-                            onChange={(e) => setCustomHeightMm(Number(e.target.value))}
-                            className="w-full px-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl"
-                          />
-                        </label>
+                        <input
+                          type="number"
+                          min={15}
+                          max={200}
+                          value={customWidthMm}
+                          onChange={(e) => setCustomWidthMm(Number(e.target.value))}
+                          placeholder="Width mm"
+                          className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl"
+                        />
+                        <input
+                          type="number"
+                          min={15}
+                          max={200}
+                          value={customHeightMm}
+                          onChange={(e) => setCustomHeightMm(Number(e.target.value))}
+                          placeholder="Height mm"
+                          className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl"
+                        />
                       </div>
                     )}
-                  </div>
 
-                  {/* Portrait Angle & Framing */}
-                  <div className="space-y-3 pt-3 border-t border-slate-100">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold text-slate-800">Head Angle &amp; Framing</h3>
+                    <div className="grid grid-cols-4 gap-1.5 pt-1">
                       <button
                         type="button"
                         onClick={autoCenterPortrait}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-[11px] font-semibold hover:bg-indigo-100 cursor-pointer"
+                        className="col-span-2 py-2 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 cursor-pointer"
                       >
-                        <Sparkles className="w-3 h-3" />
-                        Auto-Center
+                        Auto-Center Face
                       </button>
-                    </div>
-
-                    <div className="grid grid-cols-4 gap-1.5">
                       <button
                         type="button"
-                        onClick={() =>
-                          setPhotoTransform((p) => ({ ...p, rotate: p.rotate - 90 }))
-                        }
-                        className="py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1 cursor-pointer"
+                        onClick={() => setPhotoTransform((p) => ({ ...p, rotate: p.rotate - 90 }))}
+                        title="Rotate left"
+                        className="py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        -90°
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          setPhotoTransform((p) => ({ ...p, rotate: p.rotate + 90 }))
-                        }
-                        className="py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1 cursor-pointer"
+                        onClick={() => setPhotoTransform((p) => ({ ...p, rotate: p.rotate + 90 }))}
+                        title="Rotate right"
+                        className="py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center cursor-pointer"
                       >
                         <RotateCw className="w-3.5 h-3.5" />
-                        +90°
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPhotoTransform((p) => ({ ...p, flipH: !p.flipH }))
-                        }
-                        className={`py-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer ${
-                          photoTransform.flipH
-                            ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
-                            : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <FlipHorizontal2 className="w-3.5 h-3.5" />
-                        Flip H
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPhotoTransform((p) => ({ ...p, flipV: !p.flipV }))
-                        }
-                        className={`py-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer ${
-                          photoTransform.flipV
-                            ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
-                            : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <FlipVertical2 className="w-3.5 h-3.5" />
-                        Flip V
                       </button>
                     </div>
 
                     <SliderControl
-                      label="Straighten / Fine Angle"
+                      label="Straighten Angle"
                       value={Math.round(((photoTransform.rotate + 180) % 360) - 180)}
                       min={-45}
                       max={45}
@@ -2240,94 +1818,236 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                       unit="%"
                       onChange={(v) => setPhotoTransform((p) => ({ ...p, scale: v / 100 }))}
                     />
-                    <SliderControl
-                      label="Move Left / Right"
-                      value={Math.round(photoTransform.x * 100)}
-                      min={-50}
-                      max={50}
-                      unit="%"
-                      onChange={(v) => setPhotoTransform((p) => ({ ...p, x: v / 100 }))}
-                    />
-                    <SliderControl
-                      label="Move Up / Down"
-                      value={Math.round(photoTransform.y * 100)}
-                      min={-50}
-                      max={50}
-                      unit="%"
-                      onChange={(v) => setPhotoTransform((p) => ({ ...p, y: v / 100 }))}
-                    />
+                  </div>
+
+                  <div className="border-t border-slate-100 pt-3">
                     <button
                       type="button"
-                      onClick={() => setPhotoTransform(DEFAULT_PHOTO_TRANSFORM)}
-                      className="w-full py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                      onClick={() => setShowEnhanceAdvanced((s) => !s)}
+                      className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
                     >
-                      Reset Angle &amp; Position
+                      <span>More lighting &amp; flip controls</span>
+                      {showEnhanceAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    </button>
+                    {showEnhanceAdvanced && (
+                      <div className="mt-3 space-y-3">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPhotoTransform((p) => ({ ...p, flipH: !p.flipH }))}
+                            className="py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <FlipHorizontal2 className="w-3.5 h-3.5" /> Flip H
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPhotoTransform((p) => ({ ...p, flipV: !p.flipV }))}
+                            className="py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <FlipVertical2 className="w-3.5 h-3.5" /> Flip V
+                          </button>
+                        </div>
+                        <SliderControl label="Brightness" value={photoTone.brightness} min={50} max={150} unit="%" onChange={(v) => setPhotoTone((p) => ({ ...p, brightness: v }))} />
+                        <SliderControl label="Contrast" value={photoTone.contrast} min={50} max={150} unit="%" onChange={(v) => setPhotoTone((p) => ({ ...p, contrast: v }))} />
+                        <SliderControl label="Saturation" value={photoTone.saturation} min={0} max={180} unit="%" onChange={(v) => setPhotoTone((p) => ({ ...p, saturation: v }))} />
+                        <SliderControl label="Skin Warmth" value={photoTone.warmth} min={-30} max={30} unit="" onChange={(v) => setPhotoTone((p) => ({ ...p, warmth: v }))} />
+                        <SliderControl label="Clarity" value={photoTone.sharpness} min={0} max={100} unit="%" onChange={(v) => setPhotoTone((p) => ({ ...p, sharpness: v }))} />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPhotoTone(DEFAULT_PHOTO_TONE);
+                            setPhotoTransform(DEFAULT_PHOTO_TRANSFORM);
+                          }}
+                          className="w-full py-1.5 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                        >
+                          Reset lighting &amp; angle
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('dress')}
+                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Next: Choose Real Dress →
+                  </button>
+                </>
+              )}
+
+              {/* STEP 3: REAL STUDIO DRESSES ONLY */}
+              {activeTab === 'dress' && (
+                <>
+                  <div className="flex flex-wrap gap-1">
+                    {ATTIRE_CATEGORIES.map((cat) => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setDressCategory(cat.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                          dressCategory === cat.id
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDressId(null);
+                        setToolMode('move-photo');
+                      }}
+                      className={`py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                        !selectedDressId
+                          ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Keep Original
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => customDressInputRef.current?.click()}
+                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold border border-dashed border-indigo-300 bg-indigo-50/40 text-indigo-700 hover:bg-indigo-50 cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      Upload PNG
                     </button>
                   </div>
 
-                  {/* Studio Lighting & Retouch */}
-                  <div className="space-y-3 pt-3 border-t border-slate-100">
-                    <h3 className="text-xs font-bold text-slate-800">Studio Lighting &amp; Tone</h3>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {(
-                        [
-                          { id: 'natural', label: 'Natural' },
-                          { id: 'bright', label: 'Bright' },
-                          { id: 'warm', label: 'Warm' },
-                          { id: 'bw', label: 'B&W' },
-                        ] as const
-                      ).map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => applyTonePreset(p.id)}
-                          className="py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
+                  <div className="grid grid-cols-3 gap-2 max-h-[300px] overflow-y-auto pr-1">
+                    {customDressCanvas && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDressId('custom-upload')}
+                        className={`rounded-xl border p-1.5 text-left cursor-pointer ${
+                          selectedDressId === 'custom-upload'
+                            ? 'border-indigo-600 ring-2 ring-indigo-200 bg-indigo-50/30'
+                            : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <div className="aspect-[4/3] rounded-lg bg-slate-50 flex items-center justify-center overflow-hidden">
+                          <img src={customDressCanvas.toDataURL()} alt={customDressName || 'Custom'} className="w-full h-full object-contain" />
+                        </div>
+                        <p className="text-[10px] font-semibold text-slate-700 mt-1 truncate">{customDressName || 'Custom'}</p>
+                      </button>
+                    )}
 
-                    <SliderControl
-                      label="Brightness"
-                      value={photoTone.brightness}
-                      min={50}
-                      max={150}
-                      unit="%"
-                      onChange={(v) => setPhotoTone((p) => ({ ...p, brightness: v }))}
-                    />
-                    <SliderControl
-                      label="Contrast"
-                      value={photoTone.contrast}
-                      min={50}
-                      max={150}
-                      unit="%"
-                      onChange={(v) => setPhotoTone((p) => ({ ...p, contrast: v }))}
-                    />
-                    <SliderControl
-                      label="Saturation"
-                      value={photoTone.saturation}
-                      min={0}
-                      max={180}
-                      unit="%"
-                      onChange={(v) => setPhotoTone((p) => ({ ...p, saturation: v }))}
-                    />
-                    <SliderControl
-                      label="Skin Warmth"
-                      value={photoTone.warmth}
-                      min={-30}
-                      max={30}
-                      unit=""
-                      onChange={(v) => setPhotoTone((p) => ({ ...p, warmth: v }))}
-                    />
-                    <SliderControl
-                      label="Crispness / Clarity"
-                      value={photoTone.sharpness}
-                      min={0}
-                      max={100}
-                      unit="%"
-                      onChange={(v) => setPhotoTone((p) => ({ ...p, sharpness: v }))}
-                    />
+                    {filteredAttire.map((item) => {
+                      const active = selectedDressId === item.id;
+                      const previewFilter = item.filterPreset
+                        ? `hue-rotate(${item.filterPreset.hue ?? 0}deg) saturate(${Math.round(
+                            (item.filterPreset.sat ?? 1) * 100
+                          )}%) brightness(${Math.round((item.filterPreset.bright ?? 1) * 100)}%) contrast(${Math.round(
+                            (item.filterPreset.contrast ?? 1) * 100
+                          )}%)`
+                        : undefined;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => selectDress(item)}
+                          className={`rounded-xl border p-1.5 text-left transition cursor-pointer ${
+                            active
+                              ? 'border-indigo-600 ring-2 ring-indigo-200 bg-indigo-50/30'
+                              : 'border-slate-200 hover:border-slate-300 bg-white'
+                          }`}
+                        >
+                          <div className="aspect-[4/3] rounded-lg bg-slate-50 flex items-center justify-center overflow-hidden p-0.5">
+                            <img
+                              src={item.photoSrc}
+                              alt={item.name}
+                              loading="lazy"
+                              style={previewFilter ? { filter: previewFilter } : undefined}
+                              className="w-full h-full object-contain"
+                            />
+                          </div>
+                          <p className="text-[10px] font-semibold text-slate-700 mt-1 truncate">{item.name}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedDressId && (
+                    <div className="space-y-3 pt-3 border-t border-slate-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-800">Quick Fit</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setDressTransform(computeAutoFitDress(selectedDressItem, photoTransform))}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Sparkles className="w-3 h-3" /> Auto-Fit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDressTransform((p) => ({ ...p, flipH: !p.flipH }))}
+                            className="p-1.5 rounded-lg border border-slate-200 text-slate-600 cursor-pointer"
+                            title="Flip dress"
+                          >
+                            <FlipHorizontal2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDressTransform(makeDefaultDressTransform(selectedDressItem))}
+                            className="p-1.5 rounded-lg border border-slate-200 text-slate-600 cursor-pointer"
+                            title="Reset dress"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <SliderControl label="Dress Size" value={Math.round(dressTransform.scale * 100)} min={60} max={200} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, scale: v / 100 }))} />
+                      <SliderControl label="Up / Down" value={Math.round(dressTransform.y * 100)} min={40} max={120} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, y: v / 100 }))} />
+                      <SliderControl label="Shoulder Angle" value={dressTransform.rotate} min={-35} max={35} unit="°" onChange={(v) => setDressTransform((p) => ({ ...p, rotate: v }))} />
+
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowDressAdvanced((s) => !s)}
+                          className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          <span>Fine-tune fit &amp; fabric color</span>
+                          {showDressAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
+                        {showDressAdvanced && (
+                          <div className="mt-3 space-y-3">
+                            <SliderControl label="Left / Right" value={Math.round(dressTransform.x * 100)} min={-50} max={50} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, x: v / 100 }))} />
+                            <SliderControl label="Tilt / Perspective" value={dressTransform.tiltX} min={-25} max={25} unit="°" onChange={(v) => setDressTransform((p) => ({ ...p, tiltX: v }))} />
+                            <SliderControl label="Collar Shadow" value={Math.round(dressTransform.shadow * 100)} min={0} max={100} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, shadow: v / 100 }))} />
+                            <SliderControl label="Opacity" value={Math.round(dressTransform.opacity * 100)} min={30} max={100} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, opacity: v / 100 }))} />
+                            <SliderControl label="Hue Color Shift" value={dressTransform.hue} min={-180} max={180} unit="°" onChange={(v) => setDressTransform((p) => ({ ...p, hue: v }))} />
+                            <SliderControl label="Brightness" value={dressTransform.brightness} min={50} max={150} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, brightness: v }))} />
+                            <SliderControl label="Contrast" value={dressTransform.contrast} min={50} max={150} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, contrast: v }))} />
+                            <SliderControl label="Saturation" value={dressTransform.saturation} min={0} max={200} unit="%" onChange={(v) => setDressTransform((p) => ({ ...p, saturation: v }))} />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Direct Handoff to Existing Passport Photo Sheet Tool */}
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <button
+                      type="button"
+                      disabled={isExporting}
+                      onClick={handleSendToExistingGrid}
+                      className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      <Grid className="w-4 h-4" />
+                      Send Directly to Print Grid Tool →
+                    </button>
+                    <p className="text-[11px] text-slate-400 text-center">
+                      Opens your edited photo directly inside the Passport Photo Sheet tool.
+                    </p>
                   </div>
                 </>
               )}
