@@ -163,8 +163,8 @@ export function RefundPolicy() {
                   WhatsApp Support
                 </a>{' '}
                 or email{' '}
-                <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 font-bold hover:underline">
-                  eazi.prints1@gmail.com
+                <a href="mailto:info@eaziprints.com" className="text-indigo-600 font-bold hover:underline">
+                  info@eaziprints.com
                 </a>{' '}
                 with your Store Order ID.
               </li>
@@ -185,8 +185,8 @@ export function RefundPolicy() {
                 <Mail className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>
                   <strong>Email:</strong>{' '}
-                  <a href="mailto:eazi.prints1@gmail.com" className="hover:underline text-white">
-                    eazi.prints1@gmail.com
+                  <a href="mailto:info@eaziprints.com" className="hover:underline text-white">
+                    info@eaziprints.com
                   </a>
                 </span>
               </div>

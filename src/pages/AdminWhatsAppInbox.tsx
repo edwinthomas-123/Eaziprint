@@ -1707,7 +1707,7 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
                   type="email"
                   value={bizProfile.email}
                   onChange={(e) => setBizProfile((p) => ({ ...p, email: e.target.value }))}
-                  placeholder="hello@eaziprints.com"
+                  placeholder="info@eaziprints.com"
                   className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs"
                 />
               </label>

@@ -5,7 +5,7 @@ import {
   Settings, RefreshCw, Search, CheckCircle2, XCircle, AlertTriangle, 
   ExternalLink, Eye, Edit, Trash2, Plus, ArrowRight, Printer, 
   CreditCard, Sparkles, Megaphone, Lock, ChevronRight, Check, Ban, ShoppingCart, MapPin, Clock,
-  Mail, Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning, MessageCircle
+  Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning, MessageCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
@@ -15,7 +15,6 @@ import { adminService, GlobalPlatformStats, PlatformAnnouncement } from '../serv
 import { Shop, PrintOrder, PaymentAuditLog, PARTNER_PLANS, SubscriptionPlanId, ShopSettlementRecord, SettlementRequest } from '../types';
 import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
-import { AdminMailCenter } from '../components/admin/AdminMailCenter';
 import { AdminWhatsAppCenter } from '../components/admin/AdminWhatsAppCenter';
 import { AdminAnalyticsPanel } from '../components/admin/AdminAnalyticsPanel';
 import {
@@ -36,7 +35,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [updatingPin, setUpdatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'mail' | 'whatsapp' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'whatsapp' | 'settings'>('overview');
 
   // Data states
   const [stats, setStats] = useState<GlobalPlatformStats | null>(null);
@@ -90,8 +89,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [broadcastActive, setBroadcastActive] = useState(false);
   const [broadcastType, setBroadcastType] = useState<'info' | 'warning' | 'success'>('info');
 
-  // Stalwart & EaziPrints Mail Integration State
-  const [mailStatus, setMailStatus] = useState<any>(null);
   const [demoNow, setDemoNow] = useState(() => Date.now());
   const [togglingDemoId, setTogglingDemoId] = useState<string | null>(null);
 
@@ -210,7 +207,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
     } finally {
       setLoading(false);
     }
-    loadMailStatus();
   };
 
   const handleLoadMoreShops = async () => {
@@ -274,19 +270,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
       'Content-Type': 'application/json',
       ...(token ? { 'Authorization': `Bearer ${token}` } : {})
     };
-  };
-
-  const loadMailStatus = async () => {
-    try {
-      const headers = await getAdminHeaders();
-      const res = await fetch('/api/admin/mail/status', { headers });
-      const data = await res.json();
-      if (data.success) {
-        setMailStatus(data);
-      }
-    } catch (e) {
-      console.warn('Could not load mail status:', e);
-    }
   };
 
   const triggerAdminMailEvent = async (payload: Record<string, any>) => {
@@ -1058,7 +1041,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
           { id: 'orders', label: `Customer Print Jobs (${printOrders.length})` },
           { id: 'store', label: 'B2B Store Controls' },
           { id: 'audit', label: `Payment Audit Trail (${auditLogs.length})` },
-          { id: 'mail', label: 'Mail & Updates' },
           { id: 'whatsapp', label: 'WhatsApp Campaigns' },
           { id: 'settings', label: 'System & Super Admins' },
         ].map((tab) => (
@@ -2389,18 +2371,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
         </div>
       )}
 
-      {/* TAB 6: ADMIN MAIL & SALES UPDATES CENTER */}
-      {activeTab === 'mail' && (
-        <AdminMailCenter
-          shops={shops}
-          userEmail={user?.email || ''}
-          getAdminHeaders={getAdminHeaders}
-          mailStatus={mailStatus}
-          onRefreshMailStatus={loadMailStatus}
-          onAnnouncementSynced={loadDashboard}
-        />
-      )}
-
       {/* TAB 6B: OFFICIAL META WHATSAPP CAMPAIGNS */}
       {activeTab === 'whatsapp' && (
         <AdminWhatsAppCenter
@@ -2584,46 +2554,6 @@ export function MasterAdmin({ user }: { user: User | null }) {
                 <span>Lock Vault Now</span>
               </button>
             </div>
-          </div>
-
-          {/* Stalwart Mail Engine Summary Shortcut */}
-          <div className="col-span-1 md:col-span-2 bg-white rounded-3xl border border-slate-200/90 shadow-xs p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3.5">
-              <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 shrink-0">
-                <Mail className="w-5 h-5" />
-              </div>
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-extrabold text-sm text-slate-900">Stalwart Mail Server & Automated Dispatch</h2>
-                  <span
-                    className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
-                      mailStatus?.isTransporterActive
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-amber-50 text-amber-700 border-amber-200'
-                    }`}
-                  >
-                    {mailStatus?.isTransporterActive
-                      ? `${mailStatus?.activeTransport === 'stalwart_jmap' ? 'Stalwart JMAP' : mailStatus?.activeTransport === 'stalwart_smtp' ? 'Stalwart SMTP' : 'Live Mailer'} Active`
-                      : 'Diagnostic Mode'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500">
-                  Manages <span className="font-semibold text-slate-700">sales@eaziprints.com</span>,{' '}
-                  <span className="font-semibold text-slate-700">info@eaziprints.com</span>, and{' '}
-                  <span className="font-semibold text-slate-700">edwin@eaziprints.com</span> for plan receipts, app updates, shop verifications, and weekly settlements.
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('mail')}
-              className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-2 shrink-0 cursor-pointer transition shadow-xs"
-            >
-              <Mail className="w-3.5 h-3.5" />
-              <span>Open Mail & Updates Center</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
           </div>
         </div>
       )}

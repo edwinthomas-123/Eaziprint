@@ -65,7 +65,7 @@ export function Disclaimer() {
           <div className="bg-slate-50 p-6 rounded-xl border border-slate-200 text-slate-700">
             <p className="mb-2"><strong>Business Name:</strong> EaziPrints</p>
             <p className="mb-2"><strong>Operator:</strong> Edwin Moothedan</p>
-            <p className="mb-2"><strong>Email:</strong> <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 hover:underline">eazi.prints1@gmail.com</a></p>
+            <p className="mb-2"><strong>Email:</strong> <a href="mailto:info@eaziprints.com" className="text-indigo-600 hover:underline">info@eaziprints.com</a></p>
             <p className="mb-2">
               <strong>WhatsApp Support:</strong>{' '}
               <a

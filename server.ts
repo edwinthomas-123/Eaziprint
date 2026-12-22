@@ -13,6 +13,7 @@ import {
   sendStoreOrderConfirmationEmail,
   sendPartnerSubscriptionConfirmationEmail,
   sendShopVerificationEmail,
+  sendShopRegisteredEmail,
   sendSettlementPayoutEmail,
   sendPrintOrderPaidEmail,
   sendSalesUpdateBroadcast,
@@ -21,10 +22,8 @@ import {
   sendTestEmail,
   getMailStatus,
   updateMailCredentials,
-  exchangeOAuthCode,
-  testStalwartConnection,
-  provisionStalwartMailboxes,
-  fetchStalwartInbox,
+  testOpenInboxConnection,
+  normalizeMailboxKey,
   MailboxKey,
 } from './serverMailService.js';
 import {
@@ -6264,9 +6263,49 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  // Authenticated one-time welcome email for freshly registered print shops (noreply@eaziprints.com)
+  const sentRegistrationEmails = new Map<string, number>();
+  app.post('/api/shops/notify-registered', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ success: false, error: 'Authentication required' });
+      }
+      const token = authHeader.split('Bearer ')[1].trim();
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified?.uid) {
+        return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+      }
+
+      const lastSentAt = sentRegistrationEmails.get(verified.uid);
+      if (lastSentAt && Date.now() - lastSentAt < 24 * 60 * 60 * 1000) {
+        return res.json({ success: true, skipped: true });
+      }
+
+      const shop = await getFirestoreDoc('shops', verified.uid, token);
+      if (!shop) {
+        return res.status(404).json({ success: false, error: 'Shop not found' });
+      }
+      const createdAt = Number(shop.createdAt || 0);
+      if (!createdAt || Date.now() - createdAt > 15 * 60 * 1000) {
+        return res.json({ success: true, skipped: true });
+      }
+
+      sentRegistrationEmails.set(verified.uid, Date.now());
+      const result = await sendShopRegisteredEmail({
+        shop,
+        fallbackEmail: verified.email,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Notification failed' });
+    }
+  });
+
   // ==========================================
-  // STALWART MAIL & AUTOMATED NOTIFICATIONS APIs
+  // OPENINBOX MAIL & AUTOMATED NOTIFICATIONS APIs
   // Strictly behind adminAuthMiddleware (/api/admin/*)
+  // Mailboxes: info@, noreply@, sales@, edwinthomas@eaziprints.com
   // ==========================================
   app.get('/api/admin/mail/status', (req, res) => {
     try {
@@ -6283,7 +6322,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!toEmail || !String(toEmail).includes('@')) {
         return res.status(400).json({ success: false, error: 'Valid recipient email required' });
       }
-      const mbKey: MailboxKey = mailbox === 'info' || mailbox === 'edwin' ? mailbox : 'sales';
+      const mbKey: MailboxKey = normalizeMailboxKey(mailbox);
       const result = await sendTestEmail(String(toEmail).trim(), mbKey);
       res.json(result);
     } catch (err: any) {
@@ -6294,7 +6333,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.post('/api/admin/mail/save-credentials', (req, res) => {
     try {
       const status = updateMailCredentials(req.body || {});
-      res.json({ success: true, message: 'Mail server configuration saved and reloaded', status });
+      res.json({ success: true, message: 'OpenInbox mail configuration saved and reloaded', status });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -6302,29 +6341,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/admin/mail/test-connection', async (req, res) => {
     try {
-      const result = await testStalwartConnection();
+      const result = await testOpenInboxConnection();
       res.json({ success: true, ...result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/admin/mail/provision-stalwart', async (req, res) => {
-    try {
-      const result = await provisionStalwartMailboxes();
-      res.json(result);
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.get('/api/admin/mail/inbox', async (req, res) => {
-    try {
-      const rawMailbox = String(req.query.mailbox || 'sales');
-      const mbKey: MailboxKey = rawMailbox === 'info' || rawMailbox === 'edwin' ? rawMailbox : 'sales';
-      const limitNum = Math.min(40, Math.max(1, Number(req.query.limit || 20)));
-      const inbox = await fetchStalwartInbox(mbKey, limitNum);
-      res.json({ success: true, ...inbox });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -6333,7 +6351,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   app.post('/api/admin/mail/send-direct', async (req, res) => {
     try {
       const { mailbox, to, subject, headline, message } = req.body || {};
-      const mbKey: MailboxKey = mailbox === 'sales' || mailbox === 'edwin' ? mailbox : 'info';
+      const mbKey: MailboxKey = normalizeMailboxKey(mailbox);
       if (!to || !String(to).includes('@') || !subject || !message) {
         return res.status(400).json({ success: false, error: 'Recipient email, subject, and message are required' });
       }
@@ -6416,22 +6434,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.json(result);
       }
       return res.status(400).json({ success: false, error: 'Unknown mail event type' });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/admin/mail/exchange-code', async (req, res) => {
-    try {
-      const { code, redirectUri } = req.body;
-      if (!code) {
-        return res.status(400).json({ success: false, error: 'Authorization code is required' });
-      }
-      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-      const reqProto = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
-      const fallbackOrigin = reqHost ? `${reqProto}://${reqHost}` : 'https://eaziprints.com';
-      const result = await exchangeOAuthCode(code, redirectUri || process.env.APP_URL || fallbackOrigin);
-      res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }

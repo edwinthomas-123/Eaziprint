@@ -36,7 +36,7 @@ export function ContactUs() {
     const bodyText = `Sender Name: ${formData.name}\nSender Email: ${formData.email}\nSubject: ${formData.subject}\n\nMessage:\n${formData.message}\n\n----------------------------------------\nSent via EaziPrints Contact Portal`;
 
     // Construct direct mailto link
-    const mailtoUrl = `mailto:eazi.prints1@gmail.com?subject=${encodeURIComponent(subjectText)}&body=${encodeURIComponent(bodyText)}`;
+    const mailtoUrl = `mailto:info@eaziprints.com?subject=${encodeURIComponent(subjectText)}&body=${encodeURIComponent(bodyText)}`;
     
     // Save snapshot of sent data
     setLastSentData({ ...formData });
@@ -86,8 +86,21 @@ export function ContactUs() {
                 </div>
                 <div>
                   <p className="text-sm font-bold text-slate-900">Email Us</p>
-                  <a href="mailto:eazi.prints1@gmail.com" className="text-slate-600 hover:text-indigo-600 transition-colors">eazi.prints1@gmail.com</a>
-                  <p className="text-xs text-slate-500 mt-1">Expected response time: &lt; 2 hours</p>
+                  <div className="space-y-1 mt-1 text-sm">
+                    <p className="text-slate-600">
+                      <span className="font-semibold text-slate-700">Support:</span>{' '}
+                      <a href="mailto:info@eaziprints.com" className="text-indigo-600 hover:underline font-medium">info@eaziprints.com</a>
+                    </p>
+                    <p className="text-slate-600">
+                      <span className="font-semibold text-slate-700">Sales &amp; Partners:</span>{' '}
+                      <a href="mailto:sales@eaziprints.com" className="text-indigo-600 hover:underline font-medium">sales@eaziprints.com</a>
+                    </p>
+                    <p className="text-slate-600">
+                      <span className="font-semibold text-slate-700">Founder Desk:</span>{' '}
+                      <a href="mailto:edwinthomas@eaziprints.com" className="text-indigo-600 hover:underline font-medium">edwinthomas@eaziprints.com</a>
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1.5">Expected response time: &lt; 2 hours</p>
                 </div>
               </div>
 
@@ -166,7 +179,7 @@ export function ContactUs() {
                   message us on WhatsApp
                 </a>{' '}
                 or email{' '}
-                <a href="mailto:eazi.prints1@gmail.com" className="font-bold underline text-amber-900 hover:text-amber-950">eazi.prints1@gmail.com</a>.
+                <a href="mailto:info@eaziprints.com" className="font-bold underline text-amber-900 hover:text-amber-950">info@eaziprints.com</a>.
               </p>
             </div>
           </div>
@@ -195,11 +208,11 @@ export function ContactUs() {
                 </div>
                 <h3 className="text-xl font-bold text-emerald-900">Opening Your Email App...</h3>
                 <p className="text-emerald-700 max-w-lg mx-auto">
-                  Your message has been addressed directly to <strong>eazi.prints1@gmail.com</strong>. If your email app did not open automatically, you can open it using the buttons below:
+                  Your message has been addressed directly to <strong>info@eaziprints.com</strong>. If your email app did not open automatically, you can open it using the button below:
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                   <a
-                    href={`https://mail.google.com/mail/?view=cm&fs=1&to=eazi.prints1@gmail.com&su=${encodeURIComponent(`[EaziPrints Support] ${lastSentData.subject} - ${lastSentData.name}`)}&body=${encodeURIComponent(`Sender: ${lastSentData.name} (${lastSentData.email})\n\n${lastSentData.message}`)}`}
+                    href={`https://mail.google.com/mail/?view=cm&fs=1&to=info@eaziprints.com&su=${encodeURIComponent(`[EaziPrints Support] ${lastSentData.subject} - ${lastSentData.name}`)}&body=${encodeURIComponent(`Sender: ${lastSentData.name} (${lastSentData.email})\n\n${lastSentData.message}`)}`}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-red-600 text-white font-semibold rounded-xl hover:bg-red-700 shadow-sm transition-colors text-sm"
@@ -207,7 +220,7 @@ export function ContactUs() {
                     Open in Gmail Web
                   </a>
                   <a
-                    href={`mailto:eazi.prints1@gmail.com?subject=${encodeURIComponent(`[EaziPrints Support] ${lastSentData.subject} - ${lastSentData.name}`)}&body=${encodeURIComponent(`Sender: ${lastSentData.name} (${lastSentData.email})\n\n${lastSentData.message}`)}`}
+                    href={`mailto:info@eaziprints.com?subject=${encodeURIComponent(`[EaziPrints Support] ${lastSentData.subject} - ${lastSentData.name}`)}&body=${encodeURIComponent(`Sender: ${lastSentData.name} (${lastSentData.email})\n\n${lastSentData.message}`)}`}
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white font-semibold rounded-xl hover:bg-indigo-700 shadow-sm transition-colors text-sm"
                   >
                     Open Default Email App

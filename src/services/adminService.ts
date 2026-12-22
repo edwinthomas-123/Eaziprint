@@ -554,7 +554,7 @@ export const adminService = {
 
   async saveMailCampaign(campaign: {
     id: string;
-    mailbox: 'sales' | 'info' | 'edwin';
+    mailbox: 'sales' | 'info' | 'noreply' | 'edwinthomas' | 'edwin';
     subject: string;
     versionTag?: string;
     headline: string;
@@ -589,7 +589,7 @@ export const adminService = {
 
   async getMailCampaigns(limitCount: number = 25): Promise<Array<{
     id: string;
-    mailbox: 'sales' | 'info' | 'edwin';
+    mailbox: 'sales' | 'info' | 'noreply' | 'edwinthomas' | 'edwin';
     subject: string;
     versionTag?: string;
     headline: string;

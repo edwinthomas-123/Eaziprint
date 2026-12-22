@@ -253,7 +253,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
-        "mailbox": { "type": "string", "enum": ["sales", "info", "edwin"] },
+        "mailbox": { "type": "string", "enum": ["sales", "info", "noreply", "edwinthomas", "edwin"] },
         "subject": { "type": "string", "maxLength": 240 },
         "versionTag": { "type": "string", "maxLength": 40 },
         "headline": { "type": "string", "maxLength": 240 },

@@ -819,7 +819,7 @@ export async function getEaziResponse(
   // Intent: Human Support / Contact
   if (query.includes('support') || query.includes('contact') || query.includes('help') || query.includes('call')) {
     return {
-      text: `Need extra assistance? I'm always right here! You can also reach our team via our official Contact page or email us at **eazi.prints1@gmail.com**.`,
+      text: `Need extra assistance? I'm always right here! You can also reach our team via our official Contact page or email us at **info@eaziprints.com**.`,
       pose: 'support',
       quickActions: [
         { id: 'act-contact', label: 'Contact Us Page', path: '/contact' },

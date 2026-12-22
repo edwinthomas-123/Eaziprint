@@ -80,7 +80,7 @@ export function PrintCoverPage({
           </div>
           <div className="flex items-center justify-center sm:justify-end gap-2">
             <Mail className="w-3.5 h-3.5 text-slate-400" />
-            <span>support@eaziprints.com</span>
+            <span>info@eaziprints.com</span>
           </div>
         </div>
       </div>

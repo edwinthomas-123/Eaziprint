@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 512 512">
+  <title>EaziPrints</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00c6ff"/>
+      <stop offset="50%" stop-color="#005eff"/>
+      <stop offset="100%" stop-color="#5b14ff"/>
+    </linearGradient>
+    <linearGradient id="tongue" x1="168" y1="242" x2="232" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dbeafe"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" fill="url(#bg)"/>
+  <path fill="#ffffff" d="M234 98 C176 98 140 132 124 192 L98 292 C82 356 120 408 192 408 L266 408 C316 408 350 384 364 344 L236 344 C194 344 176 324 184 288 L206 202 C214 172 232 162 272 162 L352 162 C382 162 398 144 406 112 L410 98 Z"/>
+  <path fill="#0048d4" d="M180 264 L242 264 L276 338 L228 338 C196 338 180 318 182 288 Z"/>
+  <path fill="url(#tongue)" d="M196 208 L250 208 L250 268 L186 268 C174 268 168 258 171 244 L176 226 C179 215 186 208 196 208 Z"/>
+  <path fill="#ffffff" d="M214 206 L360 206 C374 246 394 286 426 318 C392 332 342 336 286 332 C258 330 242 316 232 290 L214 246 Z"/>
+  <path fill="#00bfff" d="M230 222 L272 222 L310 316 L268 316 Z"/>
+  <path fill="#ff2e88" d="M272 222 L314 222 L354 316 L310 316 Z"/>
+  <path fill="#ffc600" d="M314 222 L350 222 C362 252 378 284 398 310 L354 316 Z"/>
+</svg>

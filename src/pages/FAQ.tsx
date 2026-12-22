@@ -107,7 +107,7 @@ const faqs = [
   {
     category: "Contact Support",
     items: [
-      { q: "How can I reach customer support?", a: "You can message us directly on WhatsApp using the support link on our Contact Us page or footer, or email us at eazi.prints1@gmail.com." },
+      { q: "How can I reach customer support?", a: "You can message us directly on WhatsApp using the support link on our Contact Us page or footer, or email us at info@eaziprints.com." },
       { q: "What are your support hours?", a: "Our automated systems run 24/7. WhatsApp and email support are available Monday to Saturday, 8:00 AM – 9:00 PM IST." }
     ]
   }

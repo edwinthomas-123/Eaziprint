@@ -1,0 +1,29 @@
+﻿type,name,content,ttl,proxied,priority,data,comment,tags,id
+A,a.eaziprints.com,64.29.17.1,1,true,,,,,6b5c6083352d04295e52f1f60315dc3b
+A,a.eaziprints.com,216.198.79.65,1,true,,,,,c4ef96ed8ce368f28625bfcf60cf17a7
+A,dashboard.eaziprints.com,64.29.17.65,1,true,,,,,38b3dec68589015babc60a4821967b3c
+A,dashboard.eaziprints.com,216.198.79.65,1,true,,,,,09f2e202fe4d048027deb98f4e958323
+A,*.eaziprints.com,216.198.79.65,1,true,,,,,6f7ed948d34a1bd5a7bd8cf4e3826d98
+A,*.eaziprints.com,64.29.17.65,1,true,,,,,228322a5ad159f20528bb7547b7c527a
+A,eaziprints.com,64.29.17.65,1,true,,,,,44670beef85537695348f7fd3cb90854
+A,eaziprints.com,216.198.79.1,1,true,,,,,7412f748697574b0bcdfb53989a383e0
+A,ns3.eaziprints.com,216.198.79.1,1,true,,,,,766c6188bddf15d8ce44f8febf99071c
+A,pay.eaziprints.com,216.198.79.65,1,true,,,,,9ff7f167d39abdf01582ade3e7c81e9c
+A,portainer.eaziprints.com,64.29.17.65,1,true,,,,,1b37304cb1bf794cea97b7e283902092
+A,s.eaziprints.com,64.29.17.65,1,true,,,,,cc9f0aa91fe45bbf604e331afeecb863
+A,secure.eaziprints.com,216.198.79.1,1,true,,,,,82096009e4e38f6a13300820c992fad8
+A,stats.eaziprints.com,64.29.17.1,1,true,,,,,722b83ba0143afa90785b960bd22ec49
+A,stats.eaziprints.com,216.198.79.1,1,true,,,,,23874cb65823e15523a4fa2d54c624c9
+A,status.eaziprints.com,216.198.79.65,1,true,,,,,5da16fddf70b4d47e5299cb77e1f28fc
+A,status.eaziprints.com,64.29.17.1,1,true,,,,,b21b956a4720cac841bb00c80814dfa9
+A,store.eaziprints.com,216.198.79.1,1,true,,,,,d735ad706b0c0bd05f3eff9dc984f310
+A,store.eaziprints.com,64.29.17.65,1,true,,,,,fac66d86166660f6a23a3766608e81e8
+A,test.eaziprints.com,64.29.17.65,1,true,,,,,0532819dc99fbea708a945408c13d5ee
+A,test.eaziprints.com,216.198.79.65,1,true,,,,,092be1a1a8c8a3eb979d55da34df073b
+A,ts.eaziprints.com,216.198.79.1,1,true,,,,,d31f2d08184786fb44ec151a0d09e7a6
+A,www.eaziprints.com,216.198.79.1,1,false,,,,,98f3ef4c787b3bd2ea863bf726293371
+A,www.eaziprints.com,64.29.17.65,1,false,,,,,8cb52a54dbdc1ad1f99e0d02c402289f
+CAA,eaziprints.com,"0 issue ""sectigo.com""",1,false,,"{""flags"":0,""tag"":""issue"",""value"":""sectigo.com""}",,,bc995059356f6faf8b0888bb4b2701fe
+CAA,eaziprints.com,"0 issue ""pki.goog""",1,false,,"{""flags"":0,""tag"":""issue"",""value"":""pki.goog""}",,,e077f4456b30771878f4baebf533218b
+CAA,eaziprints.com,"0 issue ""letsencrypt.org""",1,false,,"{""flags"":0,""tag"":""issue"",""value"":""letsencrypt.org""}",,,f7208de0e64676c2036ca465cdfe1b59
+CNAME,_domainconnect.eaziprints.com,_domainconnect.vercel-dns.com,1,true,,,,,7bb5fb6e31f4949f1a9aeb4a8facdf21

@@ -116,7 +116,7 @@ export function CookiePolicy() {
           <div className="bg-slate-50 p-6 rounded-2xl border border-slate-200 text-slate-700 text-xs sm:text-sm space-y-1.5">
             <p><strong>Legal Business:</strong> EaziPrints Technologies (Operated by Edwin Moothedan)</p>
             <p><strong>Registered Address:</strong> Near Municipal Bus Stand, Thrissur, Kerala - 680001, India</p>
-            <p><strong>Email:</strong> <a href="mailto:eazi.prints1@gmail.com" className="text-indigo-600 font-bold hover:underline">eazi.prints1@gmail.com</a></p>
+            <p><strong>Email:</strong> <a href="mailto:info@eaziprints.com" className="text-indigo-600 font-bold hover:underline">info@eaziprints.com</a></p>
             <p>
               <strong>WhatsApp Support:</strong>{' '}
               <a

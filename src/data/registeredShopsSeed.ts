@@ -8,7 +8,7 @@ export const REGISTERED_KERALA_SHOPS: Shop[] = [
     district: 'Ernakulam',
     pinCode: '682035',
     phone: '+91 85903 99020',
-    email: 'eazi.prints1@gmail.com',
+    email: 'info@eaziprints.com',
     location: { lat: 9.9816, lng: 76.2764 },
     rating: 4.9,
     status: 'approved',

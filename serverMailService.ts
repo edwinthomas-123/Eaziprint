@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { AGENT_VERSION } from './windowsAgentTemplate.js';
 
-export type MailboxKey = 'sales' | 'info' | 'edwin';
+export type MailboxKey = 'info' | 'noreply' | 'sales' | 'edwinthomas';
 
 export type MailTriggerKey =
   | 'planPurchased'
@@ -27,39 +27,39 @@ export type MailEventType =
   | 'ADMIN_ALERT'
   | 'TEST';
 
+export type OutboundTransport = 'resend' | 'brevo' | 'mailjet' | 'smtp' | 'simulated';
+
 export interface MailboxIdentity {
   key: MailboxKey;
   address: string;
   displayName: string;
   role: string;
   signature: string;
-  password?: string;
+  replyTo?: string;
 }
 
 export interface MailConfig {
-  provider: 'stalwart' | 'gmail' | 'auto';
   domain: string;
-  // Stalwart Mail Server (https://github.com/stalwartlabs/stalwart)
-  stalwartHost: string;
-  stalwartPort: number;
-  stalwartSecure: boolean;
-  stalwartJmapUrl: string;
-  stalwartAdminUser: string;
-  stalwartAdminPass: string;
-  stalwartMasterUser: string;
-  stalwartMasterPass: string;
-  stalwartTransportMode: 'smtp' | 'jmap' | 'auto';
-  // Individual mailbox configs (sales@, info@, edwin@)
+  // OpenInbox instance (https://github.com/sums001/OpenInbox) on Cloudflare Workers + D1
+  openInboxUrl: string;
+  openInboxApiKey: string;
+  // Preferred outbound sending order (with automatic failover across all configured providers)
+  preferredProvider: 'auto' | 'resend' | 'brevo' | 'mailjet' | 'smtp';
+  // Free-tier HTTPS transactional APIs (recommended for Cloud Run / Vercel where SMTP ports are blocked)
+  resendApiKey: string;
+  brevoApiKey: string;
+  mailjetApiKey: string;
+  mailjetSecretKey: string;
+  // Optional generic SMTP fallback
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPass: string;
+  // 4 pre-configured eaziprints.com mailboxes
   mailboxes: Record<MailboxKey, MailboxIdentity>;
   // Auto-send triggers
   triggers: Record<MailTriggerKey, boolean>;
-  // Gmail fallback (legacy / optional backup)
-  user: string;
-  clientId: string;
-  clientSecret: string;
-  projectId: string;
-  refreshToken?: string;
-  appPassword?: string;
 }
 
 export interface MailLogEntry {
@@ -70,40 +70,47 @@ export interface MailLogEntry {
   to: string;
   subject: string;
   type: MailEventType;
-  transport: 'stalwart_smtp' | 'stalwart_jmap' | 'gmail' | 'simulated';
+  transport: OutboundTransport;
   status: 'SENT' | 'SIMULATED' | 'FAILED';
   messageId?: string;
   error?: string;
 }
 
+export const MAILBOX_KEYS: MailboxKey[] = ['info', 'noreply', 'sales', 'edwinthomas'];
+
 const DATA_DIR = process.env.VERCEL ? os.tmpdir() : process.cwd();
-const CREDENTIALS_FILE = path.resolve(DATA_DIR, 'mail-credentials.json');
+const CREDENTIALS_FILE = path.resolve(DATA_DIR, 'openinbox-mail-config.json');
 const LOGS_FILE = path.resolve(DATA_DIR, 'mail-logs.json');
 
 const DEFAULT_MAILBOXES: Record<MailboxKey, MailboxIdentity> = {
+  info: {
+    key: 'info',
+    address: 'info@eaziprints.com',
+    displayName: 'EaziPrints Support',
+    role: 'Shop Verification, Onboarding & Customer Support',
+    signature: 'EaziPrints Partner & Customer Care · info@eaziprints.com',
+  },
+  noreply: {
+    key: 'noreply',
+    address: 'noreply@eaziprints.com',
+    displayName: 'EaziPrints Notifications',
+    role: 'Automated Print Order Receipts & System Alerts',
+    signature: 'Automated message from EaziPrints (replies go to info@eaziprints.com)',
+    replyTo: 'info@eaziprints.com',
+  },
   sales: {
     key: 'sales',
     address: 'sales@eaziprints.com',
     displayName: 'EaziPrints Sales',
     role: 'Plans, Upgrades, App Updates & Partner Store',
     signature: 'EaziPrints Partner Growth & Sales Team · sales@eaziprints.com',
-    password: process.env.STALWART_SALES_PASS || '',
   },
-  info: {
-    key: 'info',
-    address: 'info@eaziprints.com',
-    displayName: 'EaziPrints Support',
-    role: 'Shop Verification, Onboarding & Order Notices',
-    signature: 'EaziPrints Partner & Customer Care · info@eaziprints.com',
-    password: process.env.STALWART_INFO_PASS || '',
-  },
-  edwin: {
-    key: 'edwin',
-    address: 'edwin@eaziprints.com',
-    displayName: 'Edwin · EaziPrints',
+  edwinthomas: {
+    key: 'edwinthomas',
+    address: 'edwinthomas@eaziprints.com',
+    displayName: 'Edwin Thomas · EaziPrints',
     role: 'Weekly Payouts, Executive Desk & Admin Alerts',
-    signature: 'Edwin Moothedan · Founder, EaziPrints · edwin@eaziprints.com',
-    password: process.env.STALWART_EDWIN_PASS || '',
+    signature: 'Edwin Thomas · Founder, EaziPrints · edwinthomas@eaziprints.com',
   },
 };
 
@@ -118,41 +125,51 @@ const DEFAULT_TRIGGERS: Record<MailTriggerKey, boolean> = {
 };
 
 const DEFAULT_CONFIG: MailConfig = {
-  provider: 'auto',
   domain: 'eaziprints.com',
-  stalwartHost: (process.env.STALWART_SMTP_HOST || '').trim(),
-  stalwartPort: Number(process.env.STALWART_SMTP_PORT || 465) || 465,
-  stalwartSecure: Number(process.env.STALWART_SMTP_PORT || 465) !== 587,
-  stalwartJmapUrl: (process.env.STALWART_JMAP_URL || '').trim().replace(/\/+$/, ''),
-  stalwartAdminUser: (process.env.STALWART_ADMIN_USER || 'admin').trim(),
-  stalwartAdminPass: process.env.STALWART_ADMIN_PASS || '',
-  stalwartMasterUser: (process.env.STALWART_SMTP_USER || '').trim(),
-  stalwartMasterPass: process.env.STALWART_SMTP_PASS || '',
-  stalwartTransportMode: 'auto',
+  openInboxUrl: (process.env.OPENINBOX_URL || 'https://mail.eaziprints.com').trim().replace(/\/+$/, ''),
+  openInboxApiKey: (process.env.OPENINBOX_API_KEY || '').trim(),
+  preferredProvider: 'auto',
+  resendApiKey: (process.env.RESEND_API_KEY || '').trim(),
+  brevoApiKey: (process.env.BREVO_API_KEY || '').trim(),
+  mailjetApiKey: (process.env.MAILJET_API_KEY || '').trim(),
+  mailjetSecretKey: (process.env.MAILJET_SECRET_KEY || '').trim(),
+  smtpHost: (process.env.SMTP_HOST || '').trim(),
+  smtpPort: Number(process.env.SMTP_PORT || 465) || 465,
+  smtpSecure: String(process.env.SMTP_SECURE || 'true').toLowerCase() !== 'false',
+  smtpUser: (process.env.SMTP_USER || '').trim(),
+  smtpPass: (process.env.SMTP_PASS || '').trim(),
   mailboxes: DEFAULT_MAILBOXES,
   triggers: DEFAULT_TRIGGERS,
-  user: process.env.GOOGLE_MAIL_USER || 'eazi.prints1@gmail.com',
-  clientId: process.env.GOOGLE_MAIL_CLIENT_ID || '',
-  clientSecret: process.env.GOOGLE_MAIL_CLIENT_SECRET || '',
-  projectId: process.env.GOOGLE_MAIL_PROJECT_ID || '',
-  refreshToken: process.env.GOOGLE_MAIL_REFRESH_TOKEN || '',
-  appPassword: process.env.GOOGLE_MAIL_APP_PASSWORD || '',
 };
 
-let currentConfig: MailConfig = loadConfig();
-let gmailTransporter: Transporter | null = null;
-const stalwartTransporterPool = new Map<string, Transporter>();
-let recentLogs: MailLogEntry[] = loadLogs();
+export function normalizeMailboxKey(raw?: string | null): MailboxKey {
+  const key = String(raw || '').trim().toLowerCase();
+  if (key === 'info') return 'info';
+  if (key === 'noreply' || key === 'no-reply' || key === 'no_reply') return 'noreply';
+  if (key === 'sales') return 'sales';
+  if (key === 'edwinthomas' || key === 'edwin') return 'edwinthomas';
+  return 'info';
+}
+
+function cloneDefaultMailboxes(): Record<MailboxKey, MailboxIdentity> {
+  return {
+    info: { ...DEFAULT_MAILBOXES.info },
+    noreply: { ...DEFAULT_MAILBOXES.noreply },
+    sales: { ...DEFAULT_MAILBOXES.sales },
+    edwinthomas: { ...DEFAULT_MAILBOXES.edwinthomas },
+  };
+}
 
 function loadConfig(): MailConfig {
   try {
     if (fs.existsSync(CREDENTIALS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, 'utf-8'));
-      const mergedMailboxes: Record<MailboxKey, MailboxIdentity> = {
-        sales: { ...DEFAULT_MAILBOXES.sales, ...(parsed?.mailboxes?.sales || {}) },
-        info: { ...DEFAULT_MAILBOXES.info, ...(parsed?.mailboxes?.info || {}) },
-        edwin: { ...DEFAULT_MAILBOXES.edwin, ...(parsed?.mailboxes?.edwin || {}) },
-      };
+      const mergedMailboxes = cloneDefaultMailboxes();
+      for (const key of MAILBOX_KEYS) {
+        if (parsed?.mailboxes?.[key]) {
+          mergedMailboxes[key] = { ...mergedMailboxes[key], ...parsed.mailboxes[key] };
+        }
+      }
       return {
         ...DEFAULT_CONFIG,
         ...parsed,
@@ -161,15 +178,11 @@ function loadConfig(): MailConfig {
       };
     }
   } catch (err) {
-    console.warn('[MailService] Failed to read credentials file, using defaults:', err);
+    console.warn('[OpenInbox Mail] Failed to read config file, using defaults:', err);
   }
   return {
     ...DEFAULT_CONFIG,
-    mailboxes: {
-      sales: { ...DEFAULT_MAILBOXES.sales },
-      info: { ...DEFAULT_MAILBOXES.info },
-      edwin: { ...DEFAULT_MAILBOXES.edwin },
-    },
+    mailboxes: cloneDefaultMailboxes(),
     triggers: { ...DEFAULT_TRIGGERS },
   };
 }
@@ -184,6 +197,10 @@ function loadLogs(): MailLogEntry[] {
   return [];
 }
 
+let currentConfig: MailConfig = loadConfig();
+let smtpTransporter: Transporter | null = null;
+let recentLogs: MailLogEntry[] = loadLogs();
+
 function persistLogs() {
   try {
     fs.writeFileSync(LOGS_FILE, JSON.stringify(recentLogs.slice(0, 150), null, 2), 'utf-8');
@@ -197,11 +214,13 @@ function appendMailLog(entry: MailLogEntry) {
 }
 
 function saveConfig(updated: Partial<MailConfig>) {
-  const nextMailboxes: Record<MailboxKey, MailboxIdentity> = {
-    sales: { ...currentConfig.mailboxes.sales, ...(updated.mailboxes?.sales || {}) },
-    info: { ...currentConfig.mailboxes.info, ...(updated.mailboxes?.info || {}) },
-    edwin: { ...currentConfig.mailboxes.edwin, ...(updated.mailboxes?.edwin || {}) },
-  };
+  const nextMailboxes = cloneDefaultMailboxes();
+  for (const key of MAILBOX_KEYS) {
+    nextMailboxes[key] = {
+      ...currentConfig.mailboxes[key],
+      ...(updated.mailboxes?.[key] || {}),
+    };
+  }
   currentConfig = {
     ...currentConfig,
     ...updated,
@@ -211,154 +230,120 @@ function saveConfig(updated: Partial<MailConfig>) {
   try {
     fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(currentConfig, null, 2), { encoding: 'utf-8', mode: 0o600 });
   } catch (err) {
-    console.error('[MailService] Failed to write mail credentials file:', err);
+    console.error('[OpenInbox Mail] Failed to write config file:', err);
   }
   initTransporter();
 }
 
-function isStalwartSmtpConfiguredFor(key: MailboxKey): boolean {
-  if (!currentConfig.stalwartHost) return false;
-  const mb = currentConfig.mailboxes[key];
-  return Boolean((mb?.password && mb.password.trim()) || (currentConfig.stalwartMasterUser && currentConfig.stalwartMasterPass));
+function isSafeExternalHttpUrl(rawUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const h = parsed.hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '0.0.0.0' ||
+      h === '::1' ||
+      h.startsWith('169.254.') ||
+      h.startsWith('10.') ||
+      h.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      h === 'metadata.google.internal'
+    ) {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
 }
 
-function isStalwartJmapConfiguredFor(key: MailboxKey): boolean {
-  if (!currentConfig.stalwartJmapUrl) return false;
-  const mb = currentConfig.mailboxes[key];
-  return Boolean((mb?.password && mb.password.trim()) || (currentConfig.stalwartMasterUser && currentConfig.stalwartMasterPass));
+function isResendReady(): boolean {
+  return Boolean(currentConfig.resendApiKey && currentConfig.resendApiKey.trim());
 }
 
-function isGmailConfigured(): boolean {
+function isBrevoReady(): boolean {
+  return Boolean(currentConfig.brevoApiKey && currentConfig.brevoApiKey.trim());
+}
+
+function isMailjetReady(): boolean {
   return Boolean(
-    (currentConfig.refreshToken && currentConfig.refreshToken.trim()) ||
-    (currentConfig.appPassword && currentConfig.appPassword.trim())
+    currentConfig.mailjetApiKey &&
+      currentConfig.mailjetApiKey.trim() &&
+      currentConfig.mailjetSecretKey &&
+      currentConfig.mailjetSecretKey.trim()
   );
 }
 
-function getStalwartAuthFor(key: MailboxKey): { user: string; pass: string } | null {
-  const mb = currentConfig.mailboxes[key] || currentConfig.mailboxes.sales;
-  if (mb?.password && mb.password.trim()) {
-    return { user: mb.address, pass: mb.password.trim() };
-  }
-  if (currentConfig.stalwartMasterUser && currentConfig.stalwartMasterPass) {
-    return {
-      user: currentConfig.stalwartMasterUser.trim(),
-      pass: currentConfig.stalwartMasterPass.trim(),
-    };
-  }
-  return null;
-}
-
-function getOrCreateStalwartTransporter(key: MailboxKey): Transporter | null {
-  if (!currentConfig.stalwartHost) return null;
-  const auth = getStalwartAuthFor(key);
-  if (!auth) return null;
-
-  const port = Number(currentConfig.stalwartPort || 465);
-  const secure = currentConfig.stalwartSecure ?? (port === 465);
-  const cacheKey = `${currentConfig.stalwartHost}:${port}:${secure}:${auth.user}:${auth.pass.length}`;
-  const existing = stalwartTransporterPool.get(cacheKey);
-  if (existing) return existing;
-
-  const t = nodemailer.createTransport({
-    host: currentConfig.stalwartHost.trim(),
-    port,
-    secure,
-    auth: {
-      user: auth.user,
-      pass: auth.pass,
-    },
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
-  });
-  stalwartTransporterPool.set(cacheKey, t);
-  return t;
+function isSmtpReady(): boolean {
+  return Boolean(
+    currentConfig.smtpHost &&
+      currentConfig.smtpHost.trim() &&
+      currentConfig.smtpUser &&
+      currentConfig.smtpUser.trim() &&
+      currentConfig.smtpPass &&
+      currentConfig.smtpPass.trim()
+  );
 }
 
 export function initTransporter(): Transporter | null {
-  stalwartTransporterPool.clear();
   try {
-    if (currentConfig.refreshToken && currentConfig.refreshToken.trim()) {
-      gmailTransporter = nodemailer.createTransport({
-        service: 'gmail',
+    if (isSmtpReady()) {
+      const port = Number(currentConfig.smtpPort || 465);
+      smtpTransporter = nodemailer.createTransport({
+        host: currentConfig.smtpHost.trim(),
+        port,
+        secure: currentConfig.smtpSecure ?? port === 465,
         auth: {
-          type: 'OAuth2',
-          user: currentConfig.user,
-          clientId: currentConfig.clientId,
-          clientSecret: currentConfig.clientSecret,
-          refreshToken: currentConfig.refreshToken.trim(),
+          user: currentConfig.smtpUser.trim(),
+          pass: currentConfig.smtpPass.trim(),
         },
-      });
-    } else if (currentConfig.appPassword && currentConfig.appPassword.trim()) {
-      gmailTransporter = nodemailer.createTransport({
-        service: 'gmail',
-        auth: {
-          user: currentConfig.user,
-          pass: currentConfig.appPassword.trim(),
-        },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
       });
     } else {
-      gmailTransporter = null;
+      smtpTransporter = null;
     }
 
-    if (currentConfig.stalwartHost) {
-      getOrCreateStalwartTransporter('sales');
-      getOrCreateStalwartTransporter('info');
-      getOrCreateStalwartTransporter('edwin');
-      console.log(`[MailService] Stalwart Mail Server configured (${currentConfig.stalwartHost}:${currentConfig.stalwartPort})`);
-    } else if (gmailTransporter) {
-      console.log(`[MailService] Gmail fallback active for ${currentConfig.user}`);
+    const readyList = [
+      isResendReady() ? 'Resend' : null,
+      isBrevoReady() ? 'Brevo' : null,
+      isMailjetReady() ? 'Mailjet' : null,
+      isSmtpReady() ? 'SMTP' : null,
+    ].filter(Boolean);
+
+    if (readyList.length > 0) {
+      console.log(`[OpenInbox Mail] Active outbound providers (auto-failover): ${readyList.join(' -> ')}`);
     } else {
-      console.log('[MailService] Diagnostic queue mode active. Configure Stalwart Mail Server inside Admin Panel.');
+      console.log('[OpenInbox Mail] Ready in queue mode. Add a Resend/Brevo/Mailjet API key or SMTP inside Admin -> Mail & Updates -> OpenInbox Setup.');
     }
 
-    return getOrCreateStalwartTransporter('sales') || gmailTransporter;
+    return smtpTransporter;
   } catch (err: any) {
-    console.error('[MailService] Transporter init warning:', err?.message || err);
-    gmailTransporter = null;
+    console.error('[OpenInbox Mail] SMTP init warning:', err?.message || err);
+    smtpTransporter = null;
     return null;
   }
 }
 
 initTransporter();
 
-/**
- * Resolve JMAP base URL cleanly (supports both https://mail.eaziprints.com and https://mail.eaziprints.com/jmap)
- */
-function resolveJmapBase(): { sessionUrl: string; jmapUrl: string; apiBase: string } | null {
-  const raw = (currentConfig.stalwartJmapUrl || '').trim().replace(/\/+$/, '');
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    const h = parsed.hostname.toLowerCase();
-    if (
-      h === '169.254.169.254' ||
-      h === 'metadata.google.internal' ||
-      h.startsWith('169.254.') ||
-      h === '0.0.0.0'
-    ) {
-      return null;
-    }
-    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/jmap$/, '');
-    const apiBase = `${parsed.origin}${cleanPath}`;
-    return {
-      apiBase,
-      sessionUrl: `${apiBase}/.well-known/jmap`,
-      jmapUrl: `${apiBase}/jmap`,
-    };
-  } catch {
-    return null;
-  }
+// ==========================================
+// OUTBOUND PROVIDERS (OpenInbox-compatible failover)
+// ==========================================
+function splitEmailList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.includes('@'));
 }
 
-/**
- * Send email directly over HTTPS via Stalwart JMAP API (Email/set + EmailSubmission/set)
- * Works seamlessly even on cloud hosts that restrict outbound port 25/465/587.
- */
-async function sendViaStalwartJmap(params: {
-  mailboxKey: MailboxKey;
+async function sendViaResend(params: {
   fromAddress: string;
   fromName: string;
   to: string;
@@ -368,151 +353,171 @@ async function sendViaStalwartJmap(params: {
   html: string;
   text: string;
 }): Promise<{ ok: boolean; messageId?: string; error?: string }> {
-  const endpoints = resolveJmapBase();
-  const auth = getStalwartAuthFor(params.mailboxKey);
-  if (!endpoints || !auth) {
-    return { ok: false, error: 'Stalwart JMAP URL or credentials not configured' };
-  }
-
-  const basicAuth = 'Basic ' + Buffer.from(`${auth.user}:${auth.pass}`).toString('base64');
-
+  if (!isResendReady()) return { ok: false, error: 'Resend API key not configured' };
+  const toList = splitEmailList(params.to);
+  const bccList = splitEmailList(params.bcc);
   try {
-    const sessRes = await fetch(endpoints.sessionUrl, {
-      headers: { Authorization: basicAuth },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!sessRes.ok) {
-      return { ok: false, error: `Stalwart JMAP session failed (HTTP ${sessRes.status})` };
-    }
-    const session: any = await sessRes.json();
-    const apiUrl = session.apiUrl || endpoints.jmapUrl;
-    const accountId =
-      session.primaryAccounts?.['urn:ietf:params:jmap:mail'] ||
-      Object.keys(session.accounts || {})[0];
-    if (!accountId) {
-      return { ok: false, error: 'Stalwart JMAP returned no primary account' };
-    }
-
-    // Fetch mailboxes + identities
-    const prepRes = await fetch(apiUrl, {
+    const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
-        Authorization: basicAuth,
+        Authorization: `Bearer ${currentConfig.resendApiKey.trim()}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
-        methodCalls: [
-          ['Mailbox/get', { accountId, ids: null }, 'mb0'],
-          ['Identity/get', { accountId, ids: null }, 'id0'],
-        ],
+        from: `${params.fromName} <${params.fromAddress}>`,
+        to: toList,
+        ...(bccList.length > 0 ? { bcc: bccList } : {}),
+        ...(params.replyTo ? { reply_to: params.replyTo } : {}),
+        subject: params.subject,
+        html: params.html,
+        text: params.text,
       }),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     });
-    if (!prepRes.ok) {
-      return { ok: false, error: `Stalwart JMAP prep failed (HTTP ${prepRes.status})` };
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.message || data?.error || `Resend HTTP ${res.status}` };
     }
-    const prepJson: any = await prepRes.json();
-    const mailboxes: any[] = prepJson.methodResponses?.[0]?.[1]?.list || [];
-    const identities: any[] = prepJson.methodResponses?.[1]?.[1]?.list || [];
-
-    const draftsBox = mailboxes.find((m) => m.role === 'drafts') || mailboxes[0];
-    const sentBox = mailboxes.find((m) => m.role === 'sent') || draftsBox;
-    const identity =
-      identities.find((id) => String(id.email || '').toLowerCase() === params.fromAddress.toLowerCase()) ||
-      identities[0];
-
-    if (!draftsBox?.id || !identity?.id) {
-      return { ok: false, error: 'Stalwart mailbox or identity missing on server' };
-    }
-
-    const toList = params.to
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((email) => ({ email }));
-    const bccList = (params.bcc || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((email) => ({ email }));
-
-    const draftObj: any = {
-      mailboxIds: { [draftsBox.id]: true },
-      from: [{ name: params.fromName, email: params.fromAddress }],
-      to: toList,
-      ...(bccList.length > 0 ? { bcc: bccList } : {}),
-      ...(params.replyTo ? { replyTo: [{ email: params.replyTo }] } : {}),
-      subject: params.subject,
-      keywords: { $seen: true },
-      bodyStructure: {
-        type: 'multipart/alternative',
-        subParts: [
-          { partId: 'txt', type: 'text/plain' },
-          { partId: 'htm', type: 'text/html' },
-        ],
-      },
-      bodyValues: {
-        txt: { value: params.text },
-        htm: { value: params.html },
-      },
-    };
-
-    const sendRes = await fetch(apiUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: basicAuth,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
-        methodCalls: [
-          ['Email/set', { accountId, create: { draft1: draftObj } }, 'e0'],
-          [
-            'EmailSubmission/set',
-            {
-              accountId,
-              create: {
-                sub1: {
-                  identityId: identity.id,
-                  emailId: '#draft1',
-                },
-              },
-              onSuccessUpdateEmail: {
-                '#sub1': {
-                  [`mailboxIds/${draftsBox.id}`]: null,
-                  [`mailboxIds/${sentBox.id}`]: true,
-                },
-              },
-            },
-            's0',
-          ],
-        ],
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-
-    if (!sendRes.ok) {
-      return { ok: false, error: `Stalwart JMAP send failed (HTTP ${sendRes.status})` };
-    }
-    const sendJson: any = await sendRes.json();
-    const emailErr = sendJson.methodResponses?.[0]?.[1]?.notCreated?.draft1;
-    const subErr = sendJson.methodResponses?.[1]?.[1]?.notCreated?.sub1;
-    if (emailErr || subErr) {
-      return { ok: false, error: (emailErr || subErr)?.description || 'Stalwart rejected email submission' };
-    }
-
-    const messageId =
-      sendJson.methodResponses?.[0]?.[1]?.created?.draft1?.id ||
-      `jmap_${Date.now()}`;
-    return { ok: true, messageId };
+    return { ok: true, messageId: data?.id || `resend_${Date.now()}` };
   } catch (err: any) {
-    return { ok: false, error: err?.message || 'Stalwart JMAP request failed' };
+    return { ok: false, error: err?.message || 'Resend request failed' };
   }
 }
 
+async function sendViaBrevo(params: {
+  fromAddress: string;
+  fromName: string;
+  to: string;
+  bcc?: string;
+  replyTo?: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  if (!isBrevoReady()) return { ok: false, error: 'Brevo API key not configured' };
+  const toList = splitEmailList(params.to).map((email) => ({ email }));
+  const bccList = splitEmailList(params.bcc).map((email) => ({ email }));
+  try {
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': currentConfig.brevoApiKey.trim(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: params.fromName, email: params.fromAddress },
+        to: toList,
+        ...(bccList.length > 0 ? { bcc: bccList } : {}),
+        ...(params.replyTo ? { replyTo: { email: params.replyTo } } : {}),
+        subject: params.subject,
+        htmlContent: params.html,
+        textContent: params.text,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.message || `Brevo HTTP ${res.status}` };
+    }
+    return { ok: true, messageId: data?.messageId || `brevo_${Date.now()}` };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Brevo request failed' };
+  }
+}
+
+async function sendViaMailjet(params: {
+  fromAddress: string;
+  fromName: string;
+  to: string;
+  bcc?: string;
+  replyTo?: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  if (!isMailjetReady()) return { ok: false, error: 'Mailjet API credentials not configured' };
+  const auth = Buffer.from(
+    `${currentConfig.mailjetApiKey.trim()}:${currentConfig.mailjetSecretKey.trim()}`
+  ).toString('base64');
+  const toList = splitEmailList(params.to).map((Email) => ({ Email }));
+  const bccList = splitEmailList(params.bcc).map((Email) => ({ Email }));
+  try {
+    const res = await fetch('https://api.mailjet.com/v3.1/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        Messages: [
+          {
+            From: { Email: params.fromAddress, Name: params.fromName },
+            To: toList,
+            ...(bccList.length > 0 ? { Bcc: bccList } : {}),
+            ...(params.replyTo ? { ReplyTo: { Email: params.replyTo } } : {}),
+            Subject: params.subject,
+            HTMLPart: params.html,
+            TextPart: params.text,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.ErrorMessage || `Mailjet HTTP ${res.status}` };
+    }
+    const msgId = data?.Messages?.[0]?.To?.[0]?.MessageID;
+    return { ok: true, messageId: msgId ? String(msgId) : `mailjet_${Date.now()}` };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Mailjet request failed' };
+  }
+}
+
+async function sendViaSmtp(params: {
+  fromAddress: string;
+  fromName: string;
+  to: string;
+  bcc?: string;
+  replyTo?: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  if (!smtpTransporter) return { ok: false, error: 'SMTP server not configured' };
+  try {
+    const info = await smtpTransporter.sendMail({
+      from: `"${params.fromName}" <${params.fromAddress}>`,
+      to: params.to,
+      bcc: params.bcc,
+      replyTo: params.replyTo,
+      subject: params.subject,
+      html: params.html,
+      text: params.text,
+    });
+    return { ok: true, messageId: info.messageId };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'SMTP delivery failed' };
+  }
+}
+
+function getProviderOrder(): Array<'resend' | 'brevo' | 'mailjet' | 'smtp'> {
+  const configured: Array<'resend' | 'brevo' | 'mailjet' | 'smtp'> = [];
+  if (isResendReady()) configured.push('resend');
+  if (isBrevoReady()) configured.push('brevo');
+  if (isMailjetReady()) configured.push('mailjet');
+  if (isSmtpReady()) configured.push('smtp');
+
+  const pref = currentConfig.preferredProvider;
+  if (pref !== 'auto' && configured.includes(pref)) {
+    return [pref, ...configured.filter((p) => p !== pref)];
+  }
+  return configured;
+}
+
 /**
- * Core branded email sender supporting Stalwart SMTP, Stalwart JMAP, Gmail fallback, and diagnostic queue.
+ * Core branded email sender with automatic multi-provider failover
+ * matching OpenInbox's sending architecture (Resend -> Brevo -> Mailjet -> SMTP).
  */
 export async function sendEmail(options: {
   to: string;
@@ -527,24 +532,23 @@ export async function sendEmail(options: {
   success: boolean;
   simulated?: boolean;
   messageId?: string;
-  transport?: MailLogEntry['transport'];
+  transport?: OutboundTransport;
   error?: string;
 }> {
-  const mailboxKey: MailboxKey = options.mailbox || 'info';
+  const mailboxKey = normalizeMailboxKey(options.mailbox);
   const identity = currentConfig.mailboxes[mailboxKey] || currentConfig.mailboxes.info;
   const logId = `mail_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const textBody = options.text || options.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   const fromAddress = identity.address;
-  const fromFormatted = `"${identity.displayName}" <${fromAddress}>`;
-  const replyToAddress = options.replyTo || fromAddress;
+  const replyToAddress = options.replyTo || identity.replyTo || fromAddress;
 
-  const preferStalwart = currentConfig.provider !== 'gmail';
-  const wantJmapFirst = currentConfig.stalwartTransportMode === 'jmap';
+  const providers = getProviderOrder();
+  let lastTransport: OutboundTransport = 'simulated';
+  const errors: string[] = [];
 
-  // 1. Stalwart JMAP if preferred
-  if (preferStalwart && wantJmapFirst && isStalwartJmapConfiguredFor(mailboxKey)) {
-    const jmapRes = await sendViaStalwartJmap({
-      mailboxKey,
+  for (const provider of providers) {
+    lastTransport = provider;
+    const payload = {
       fromAddress,
       fromName: identity.displayName,
       to: options.to,
@@ -553,8 +557,18 @@ export async function sendEmail(options: {
       subject: options.subject,
       html: options.html,
       text: textBody,
-    });
-    if (jmapRes.ok) {
+    };
+
+    const res =
+      provider === 'resend'
+        ? await sendViaResend(payload)
+        : provider === 'brevo'
+          ? await sendViaBrevo(payload)
+          : provider === 'mailjet'
+            ? await sendViaMailjet(payload)
+            : await sendViaSmtp(payload);
+
+    if (res.ok) {
       appendMailLog({
         id: logId,
         timestamp: Date.now(),
@@ -563,103 +577,19 @@ export async function sendEmail(options: {
         to: options.to,
         subject: options.subject,
         type: options.type,
-        transport: 'stalwart_jmap',
+        transport: provider,
         status: 'SENT',
-        messageId: jmapRes.messageId,
+        messageId: res.messageId,
       });
-      return { success: true, messageId: jmapRes.messageId, transport: 'stalwart_jmap' };
+      console.log(`[OpenInbox Mail:${provider}] Sent ${fromAddress} -> ${options.to} (${options.subject})`);
+      return { success: true, messageId: res.messageId, transport: provider };
     }
+    errors.push(`${provider}: ${res.error}`);
+    console.warn(`[OpenInbox Mail:${provider}] Failover triggered:`, res.error);
   }
 
-  // 2. Stalwart SMTP (465/587)
-  if (preferStalwart && isStalwartSmtpConfiguredFor(mailboxKey)) {
-    const smtpTransporter = getOrCreateStalwartTransporter(mailboxKey);
-    if (smtpTransporter) {
-      try {
-        const info = await smtpTransporter.sendMail({
-          from: fromFormatted,
-          to: options.to,
-          bcc: options.bcc,
-          replyTo: replyToAddress,
-          subject: options.subject,
-          html: options.html,
-          text: textBody,
-        });
-        appendMailLog({
-          id: logId,
-          timestamp: Date.now(),
-          from: fromAddress,
-          mailboxKey,
-          to: options.to,
-          subject: options.subject,
-          type: options.type,
-          transport: 'stalwart_smtp',
-          status: 'SENT',
-          messageId: info.messageId,
-        });
-        console.log(`[Stalwart SMTP] Sent from ${fromAddress} -> ${options.to} (${options.subject})`);
-        return { success: true, messageId: info.messageId, transport: 'stalwart_smtp' };
-      } catch (smtpErr: any) {
-        console.warn(`[Stalwart SMTP] Delivery error for ${fromAddress}:`, smtpErr?.message || smtpErr);
-        // Auto fallback to JMAP HTTPS if configured
-        if (isStalwartJmapConfiguredFor(mailboxKey)) {
-          const jmapRes = await sendViaStalwartJmap({
-            mailboxKey,
-            fromAddress,
-            fromName: identity.displayName,
-            to: options.to,
-            bcc: options.bcc,
-            replyTo: replyToAddress,
-            subject: options.subject,
-            html: options.html,
-            text: textBody,
-          });
-          if (jmapRes.ok) {
-            appendMailLog({
-              id: logId,
-              timestamp: Date.now(),
-              from: fromAddress,
-              mailboxKey,
-              to: options.to,
-              subject: options.subject,
-              type: options.type,
-              transport: 'stalwart_jmap',
-              status: 'SENT',
-              messageId: jmapRes.messageId,
-            });
-            return { success: true, messageId: jmapRes.messageId, transport: 'stalwart_jmap' };
-          }
-        }
-        appendMailLog({
-          id: logId,
-          timestamp: Date.now(),
-          from: fromAddress,
-          mailboxKey,
-          to: options.to,
-          subject: options.subject,
-          type: options.type,
-          transport: 'stalwart_smtp',
-          status: 'FAILED',
-          error: smtpErr?.message || 'SMTP delivery failed',
-        });
-        return { success: false, transport: 'stalwart_smtp', error: smtpErr?.message || 'SMTP delivery failed' };
-      }
-    }
-  }
-
-  // 3. Stalwart JMAP fallback when SMTP host is empty
-  if (preferStalwart && isStalwartJmapConfiguredFor(mailboxKey)) {
-    const jmapRes = await sendViaStalwartJmap({
-      mailboxKey,
-      fromAddress,
-      fromName: identity.displayName,
-      to: options.to,
-      bcc: options.bcc,
-      replyTo: replyToAddress,
-      subject: options.subject,
-      html: options.html,
-      text: textBody,
-    });
+  if (providers.length > 0) {
+    const combinedError = errors.join(' | ');
     appendMailLog({
       id: logId,
       timestamp: Date.now(),
@@ -668,62 +598,14 @@ export async function sendEmail(options: {
       to: options.to,
       subject: options.subject,
       type: options.type,
-      transport: 'stalwart_jmap',
-      status: jmapRes.ok ? 'SENT' : 'FAILED',
-      messageId: jmapRes.messageId,
-      error: jmapRes.error,
+      transport: lastTransport,
+      status: 'FAILED',
+      error: combinedError,
     });
-    return {
-      success: jmapRes.ok,
-      messageId: jmapRes.messageId,
-      transport: 'stalwart_jmap',
-      error: jmapRes.error,
-    };
+    return { success: false, transport: lastTransport, error: combinedError };
   }
 
-  // 4. Gmail fallback if configured
-  if (gmailTransporter) {
-    try {
-      const info = await gmailTransporter.sendMail({
-        from: `"${identity.displayName}" <${currentConfig.user}>`,
-        replyTo: fromAddress,
-        to: options.to,
-        bcc: options.bcc,
-        subject: options.subject,
-        html: options.html,
-        text: textBody,
-      });
-      appendMailLog({
-        id: logId,
-        timestamp: Date.now(),
-        from: `${fromAddress} (via ${currentConfig.user})`,
-        mailboxKey,
-        to: options.to,
-        subject: options.subject,
-        type: options.type,
-        transport: 'gmail',
-        status: 'SENT',
-        messageId: info.messageId,
-      });
-      return { success: true, messageId: info.messageId, transport: 'gmail' };
-    } catch (sendErr: any) {
-      appendMailLog({
-        id: logId,
-        timestamp: Date.now(),
-        from: currentConfig.user,
-        mailboxKey,
-        to: options.to,
-        subject: options.subject,
-        type: options.type,
-        transport: 'gmail',
-        status: 'FAILED',
-        error: sendErr?.message || 'Gmail delivery failed',
-      });
-      return { success: false, transport: 'gmail', error: sendErr?.message };
-    }
-  }
-
-  // 5. Diagnostic / Queued simulation mode when no live transport is configured yet
+  // Diagnostic queue mode when no sending provider API key is linked yet
   appendMailLog({
     id: logId,
     timestamp: Date.now(),
@@ -735,12 +617,12 @@ export async function sendEmail(options: {
     transport: 'simulated',
     status: 'SIMULATED',
   });
-  console.log(`[MailService QUEUED] ${fromAddress} -> ${options.to} | "${options.subject}"`);
+  console.log(`[OpenInbox Mail QUEUED] ${fromAddress} -> ${options.to} | "${options.subject}"`);
   return { success: true, simulated: true, transport: 'simulated' };
 }
 
 function getExecutiveAlertRecipient(): string {
-  return currentConfig.mailboxes.edwin.address || 'edwin@eaziprints.com';
+  return currentConfig.mailboxes.edwinthomas.address || 'edwinthomas@eaziprints.com';
 }
 
 function isTriggerEnabled(key: MailTriggerKey): boolean {
@@ -760,6 +642,7 @@ function wrapBrandEmailShell(params: {
 }): string {
   const accent = params.accentHex || '#1e1b4b';
   const year = new Date().getFullYear();
+  const displayReply = params.fromIdentity.replyTo || params.fromIdentity.address;
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -794,11 +677,11 @@ function wrapBrandEmailShell(params: {
           <tr>
             <td style="background-color:#0f172a;padding:20px 32px;color:#94a3b8;font-size:11px;line-height:1.6;">
               <div style="color:#e2e8f0;font-weight:700;margin-bottom:4px;">EaziPrints Cloud Printing Platform</div>
-              <div>${escapeHtml(params.footerNote || 'Official communication sent via EaziPrints Stalwart Mail Infrastructure.')}</div>
+              <div>${escapeHtml(params.footerNote || 'Official communication powered by EaziPrints & OpenInbox on eaziprints.com.')}</div>
               <div style="margin-top:8px;color:#64748b;">
                 &copy; ${year} EaziPrints &bull;
                 <a href="https://eaziprints.com" style="color:#93c5fd;text-decoration:none;">eaziprints.com</a> &bull;
-                <a href="mailto:${escapeHtml(params.fromIdentity.address)}" style="color:#93c5fd;text-decoration:none;">${escapeHtml(params.fromIdentity.address)}</a>
+                <a href="mailto:${escapeHtml(displayReply)}" style="color:#93c5fd;text-decoration:none;">${escapeHtml(displayReply)}</a>
               </div>
             </td>
           </tr>
@@ -829,7 +712,7 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
   const { shop, planId, amount, isAutopay, transactionId, isRenewal, adminGranted, periodEnd } = params;
   const partnerEmail = String(shop?.email || shop?.ownerEmail || '').trim();
   const executiveEmail = getExecutiveAlertRecipient();
-  const salesIdentity = currentConfig.mailboxes.sales;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
 
   const planTitles: Record<string, string> = {
     free: 'Free Starter',
@@ -860,40 +743,13 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
       }
     </p>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:20px;font-size:13px;">
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Shop Name</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Active Plan</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:700;color:#3730a3;">${escapeHtml(planName)}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Amount</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">₹${Number(amount || 0).toLocaleString('en-IN')}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Billing Mode</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:600;color:#059669;">${isAutopay ? 'UPI Autopay Active' : adminGranted ? 'Admin Provisioned' : 'One-Time / Manual'}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Valid Until</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:600;color:#0f172a;">${escapeHtml(validUntilStr)}</td>
-      </tr>
-      ${transactionId ? `
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Reference ID</td>
-        <td style="padding:6px 12px;text-align:right;font-family:monospace;font-size:12px;color:#475569;">${escapeHtml(transactionId)}</td>
-      </tr>` : ''}
+      <tr><td style="padding:6px 12px;color:#64748b;">Shop Name</td><td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Active Plan</td><td style="padding:6px 12px;text-align:right;font-weight:700;color:#3730a3;">${escapeHtml(planName)}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Amount</td><td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">₹${Number(amount || 0).toLocaleString('en-IN')}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Billing Mode</td><td style="padding:6px 12px;text-align:right;font-weight:600;color:#059669;">${isAutopay ? 'UPI Autopay Active' : adminGranted ? 'Admin Provisioned' : 'One-Time / Manual'}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Valid Until</td><td style="padding:6px 12px;text-align:right;font-weight:600;color:#0f172a;">${escapeHtml(validUntilStr)}</td></tr>
+      ${transactionId ? `<tr><td style="padding:6px 12px;color:#64748b;">Reference ID</td><td style="padding:6px 12px;text-align:right;font-family:monospace;font-size:12px;color:#475569;">${escapeHtml(transactionId)}</td></tr>` : ''}
     </table>
-    <div style="margin-bottom:20px;">
-      <div style="font-weight:700;color:#0f172a;margin-bottom:8px;">What is active on your shop account:</div>
-      <ul style="margin:0;padding-left:18px;color:#334155;">
-        <li style="margin-bottom:4px;">Instant A4 Plain Paper (Color &amp; B&amp;W) cloud order routing &amp; Counter QR printing</li>
-        <li style="margin-bottom:4px;">Direct background Auto-Print bridge for Windows, macOS &amp; Linux</li>
-        <li style="margin-bottom:4px;">Automated Sunday UPI payouts &amp; live GST-ready order dashboard</li>
-      </ul>
-    </div>
     <div style="margin:22px 0;">
       <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#4338ca;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
         Open Partner Dashboard
@@ -906,13 +762,15 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
     title: heading,
     accentHex: '#1e1b4b',
     bodyHtml,
-    fromIdentity: salesIdentity,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated no-reply notice. For billing help, reply directly or write to info@eaziprints.com.',
   });
 
   const subject = `${heading} · ${shopName}`;
   if (partnerEmail && partnerEmail.includes('@')) {
     await sendEmail({
-      mailbox: 'sales',
+      mailbox: 'noreply',
+      replyTo: 'info@eaziprints.com',
       to: partnerEmail,
       bcc: isTriggerEnabled('adminAlerts') ? executiveEmail : undefined,
       subject,
@@ -921,7 +779,8 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
     });
   } else if (isTriggerEnabled('adminAlerts')) {
     await sendEmail({
-      mailbox: 'sales',
+      mailbox: 'noreply',
+      replyTo: 'info@eaziprints.com',
       to: executiveEmail,
       subject: `[Partner Plan Alert] ${shopName} activated ${planName}`,
       html,
@@ -929,6 +788,65 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
     });
   }
   return true;
+}
+
+/**
+ * 1B. Automated New Shop Registered Welcome Email (noreply@eaziprints.com, replyTo info@eaziprints.com)
+ */
+export async function sendShopRegisteredEmail(params: {
+  shop: any;
+  fallbackEmail?: string;
+}): Promise<{ success: boolean; simulated?: boolean; error?: string }> {
+  const { shop, fallbackEmail } = params;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
+  const executiveEmail = getExecutiveAlertRecipient();
+  const recipient = String(shop?.email || shop?.ownerEmail || fallbackEmail || '').trim();
+  if (!recipient || !recipient.includes('@')) {
+    return { success: false, error: 'No valid shop email' };
+  }
+
+  const shopName = shop?.name || 'Your Print Shop';
+  const ownerName = shop?.ownerName || shop?.upiName || 'Partner';
+  const location = [shop?.city, shop?.district].filter(Boolean).join(', ') || 'Kerala';
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px 0;">Hello <strong>${escapeHtml(ownerName)}</strong>,</p>
+    <p style="margin:0 0 16px 0;">
+      Welcome to EaziPrints! Your print shop <strong>${escapeHtml(shopName)}</strong> has been registered successfully. You can open your Partner Dashboard right away while we complete quick verification.
+    </p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:20px;font-size:13px;">
+      <tr><td style="padding:5px 10px;color:#64748b;">Shop Name</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#0f172a;">${escapeHtml(shopName)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Location</td><td style="padding:5px 10px;text-align:right;color:#334155;">${escapeHtml(location)}</td></tr>
+      <tr><td style="padding:5px 10px;color:#64748b;">Status</td><td style="padding:5px 10px;text-align:right;font-weight:700;color:#d97706;">${shop?.status === 'approved' ? 'Verified &amp; Live' : 'Pending Quick Verification'}</td></tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#4338ca;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
+        Open Partner Dashboard
+      </a>
+    </div>
+  `;
+
+  const html = wrapBrandEmailShell({
+    eyebrow: 'Welcome to EaziPrints',
+    title: `Shop Registered: ${shopName}`,
+    accentHex: '#1e1b4b',
+    bodyHtml,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated no-reply notice. Questions? Reply directly or email info@eaziprints.com.',
+  });
+
+  const res = await sendEmail({
+    mailbox: 'noreply',
+    replyTo: 'info@eaziprints.com',
+    to: recipient,
+    bcc: recipient.toLowerCase() !== executiveEmail.toLowerCase() && isTriggerEnabled('adminAlerts')
+      ? executiveEmail
+      : undefined,
+    subject: `Welcome to EaziPrints — ${shopName} is registered!`,
+    html,
+    type: 'SHOP_VERIFICATION',
+  });
+  return { success: res.success, simulated: res.simulated, error: res.error };
 }
 
 /**
@@ -943,7 +861,7 @@ export async function sendShopVerificationEmail(params: {
     return { success: true, simulated: true };
   }
   const { shop, approved, reason } = params;
-  const infoIdentity = currentConfig.mailboxes.info;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
   const executiveEmail = getExecutiveAlertRecipient();
   const recipient = String(shop?.email || shop?.ownerEmail || '').trim() || executiveEmail;
   const shopName = shop?.name || 'Print Shop';
@@ -953,20 +871,14 @@ export async function sendShopVerificationEmail(params: {
     ? `
       <p style="margin:0 0 14px 0;">Congratulations <strong>${escapeHtml(shopName)}</strong>,</p>
       <p style="margin:0 0 16px 0;">
-        Your print shop has been verified by the EaziPrints team and is now <strong>live</strong> on the network. Customers can scan your counter QR code or discover your shop online, and partner subscription plans are now unlocked in your dashboard.
+        Your print shop has been verified by the EaziPrints team and is now <strong>live</strong> on the network. Customers can scan your counter QR code or discover your shop online.
       </p>
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:14px;margin-bottom:20px;font-size:13px;">
-        <tr>
-          <td style="padding:4px 10px;color:#166534;font-weight:700;">Verification Status</td>
-          <td style="padding:4px 10px;text-align:right;color:#15803d;font-weight:800;">Verified &amp; Live</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 10px;color:#166534;">Public Shop Link</td>
-          <td style="padding:4px 10px;text-align:right;"><a href="${shopUrl}" style="color:#15803d;font-weight:600;">${escapeHtml(shopUrl)}</a></td>
-        </tr>
+        <tr><td style="padding:4px 10px;color:#166534;font-weight:700;">Verification Status</td><td style="padding:4px 10px;text-align:right;color:#15803d;font-weight:800;">Verified &amp; Live</td></tr>
+        <tr><td style="padding:4px 10px;color:#166534;">Public Shop Link</td><td style="padding:4px 10px;text-align:right;"><a href="${shopUrl}" style="color:#15803d;font-weight:600;">${escapeHtml(shopUrl)}</a></td></tr>
       </table>
       <p style="margin:0 0 18px 0;">
-        Next step: open your Partner Dashboard to download the one-click Printer Connector (<strong>v${escapeHtml(AGENT_VERSION)}</strong>) so paid orders print automatically on your A4 Color &amp; B&amp;W printers.
+        Next step: open your Partner Dashboard to download the one-click Printer Connector (<strong>v${escapeHtml(AGENT_VERSION)}</strong>) so paid orders print automatically.
       </p>
       <a href="https://eaziprints.com/dashboard" style="display:inline-block;background-color:#059669;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:11px 22px;border-radius:8px;">
         Go to Shop Dashboard
@@ -981,7 +893,7 @@ export async function sendShopVerificationEmail(params: {
         <strong>Review Note:</strong> ${escapeHtml(reason || 'Incomplete store details, Google Maps link, or UPI configuration.')}
       </div>
       <p style="margin:0 0 18px 0;">
-        Please update your shop details in the dashboard or reply directly to <a href="mailto:info@eaziprints.com" style="color:#4338ca;font-weight:600;">info@eaziprints.com</a> so we can re-verify your listing quickly.
+        Reply directly to <a href="mailto:info@eaziprints.com" style="color:#4338ca;font-weight:600;">info@eaziprints.com</a> once updated so we can re-verify your listing.
       </p>
     `;
 
@@ -990,11 +902,13 @@ export async function sendShopVerificationEmail(params: {
     title: approved ? `Shop Verified: ${shopName}` : `Action Needed: ${shopName} Verification`,
     accentHex: approved ? '#065f46' : '#9f1239',
     bodyHtml,
-    fromIdentity: infoIdentity,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated no-reply notice. Replies go directly to info@eaziprints.com.',
   });
 
   const res = await sendEmail({
-    mailbox: 'info',
+    mailbox: 'noreply',
+    replyTo: 'info@eaziprints.com',
     to: recipient,
     bcc: recipient !== executiveEmail && isTriggerEnabled('adminAlerts') ? executiveEmail : undefined,
     subject: approved
@@ -1007,7 +921,7 @@ export async function sendShopVerificationEmail(params: {
 }
 
 /**
- * 3. Automated Weekly Sunday UPI Settlement Payout Receipt (edwin@eaziprints.com)
+ * 3. Automated Weekly Sunday UPI Settlement Payout Receipt (edwinthomas@eaziprints.com)
  */
 export async function sendSettlementPayoutEmail(params: {
   shop: any;
@@ -1026,8 +940,9 @@ export async function sendSettlementPayoutEmail(params: {
     return { success: true, simulated: true };
   }
   const { shop, record } = params;
-  const edwinIdentity = currentConfig.mailboxes.edwin;
-  const recipient = String(shop?.email || shop?.ownerEmail || '').trim() || edwinIdentity.address;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
+  const executiveEmail = getExecutiveAlertRecipient();
+  const recipient = String(shop?.email || shop?.ownerEmail || '').trim() || executiveEmail;
   const shopName = shop?.name || 'Partner Print Shop';
 
   const bodyHtml = `
@@ -1036,34 +951,15 @@ export async function sendSettlementPayoutEmail(params: {
       Your weekly EaziPrints payout batch <strong>${escapeHtml(record.id)}</strong> has been settled to your registered UPI ID.
     </p>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:20px;font-size:13px;">
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Orders Settled</td>
-        <td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">${record.orderCount} order(s)</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Customer Collected</td>
-        <td style="padding:6px 12px;text-align:right;color:#334155;">₹${Number(record.customerCollected || 0).toFixed(2)}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Platform Adjustment / Fee</td>
-        <td style="padding:6px 12px;text-align:right;color:#334155;">₹${Number(record.platformFee || 0).toFixed(2)}</td>
-      </tr>
-      <tr>
-        <td style="padding:10px 12px;border-top:1px solid #cbd5e1;font-weight:800;color:#0f172a;">Net Payout Transferred</td>
-        <td style="padding:10px 12px;border-top:1px solid #cbd5e1;text-align:right;font-weight:800;font-size:16px;color:#059669;">₹${Number(record.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">Destination UPI</td>
-        <td style="padding:6px 12px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(record.upiId)}</td>
-      </tr>
-      ${record.reference ? `
-      <tr>
-        <td style="padding:6px 12px;color:#64748b;">UTR / Bank Reference</td>
-        <td style="padding:6px 12px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(record.reference)}</td>
-      </tr>` : ''}
+      <tr><td style="padding:6px 12px;color:#64748b;">Orders Settled</td><td style="padding:6px 12px;text-align:right;font-weight:700;color:#0f172a;">${record.orderCount} order(s)</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Customer Collected</td><td style="padding:6px 12px;text-align:right;color:#334155;">₹${Number(record.customerCollected || 0).toFixed(2)}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Platform Adjustment / Fee</td><td style="padding:6px 12px;text-align:right;color:#334155;">₹${Number(record.platformFee || 0).toFixed(2)}</td></tr>
+      <tr><td style="padding:10px 12px;border-top:1px solid #cbd5e1;font-weight:800;color:#0f172a;">Net Payout Transferred</td><td style="padding:10px 12px;border-top:1px solid #cbd5e1;text-align:right;font-weight:800;font-size:16px;color:#059669;">₹${Number(record.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td></tr>
+      <tr><td style="padding:6px 12px;color:#64748b;">Destination UPI</td><td style="padding:6px 12px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(record.upiId)}</td></tr>
+      ${record.reference ? `<tr><td style="padding:6px 12px;color:#64748b;">UTR / Bank Reference</td><td style="padding:6px 12px;text-align:right;font-family:monospace;color:#0f172a;">${escapeHtml(record.reference)}</td></tr>` : ''}
     </table>
     <p style="margin:0;color:#475569;font-size:13px;">
-      If you have any questions about this settlement, simply reply to this email.
+      Questions about this payout? Reply directly to reach <a href="mailto:edwinthomas@eaziprints.com" style="color:#4338ca;font-weight:600;">edwinthomas@eaziprints.com</a>.
     </p>
   `;
 
@@ -1072,13 +968,15 @@ export async function sendSettlementPayoutEmail(params: {
     title: `₹${Number(record.amount || 0).toFixed(2)} Settled · ${shopName}`,
     accentHex: '#0f172a',
     bodyHtml,
-    fromIdentity: edwinIdentity,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated no-reply receipt. Replies go to edwinthomas@eaziprints.com.',
   });
 
   const res = await sendEmail({
-    mailbox: 'edwin',
+    mailbox: 'noreply',
+    replyTo: 'edwinthomas@eaziprints.com',
     to: recipient,
-    bcc: recipient !== edwinIdentity.address && isTriggerEnabled('adminAlerts') ? edwinIdentity.address : undefined,
+    bcc: recipient !== executiveEmail && isTriggerEnabled('adminAlerts') ? executiveEmail : undefined,
     subject: `Payout Settled: ₹${Number(record.amount || 0).toFixed(2)} (${record.id}) · ${shopName}`,
     html,
     type: 'SETTLEMENT_PAYOUT',
@@ -1087,7 +985,7 @@ export async function sendSettlementPayoutEmail(params: {
 }
 
 /**
- * 4. Automated Print Order Paid Notification (info@eaziprints.com)
+ * 4. Automated Print Order Paid Notification (noreply@eaziprints.com, replyTo info@eaziprints.com)
  */
 export async function sendPrintOrderPaidEmail(params: {
   order: any;
@@ -1095,7 +993,7 @@ export async function sendPrintOrderPaidEmail(params: {
 }): Promise<boolean> {
   if (!isTriggerEnabled('printOrders')) return false;
   const { order, shop } = params;
-  const infoIdentity = currentConfig.mailboxes.info;
+  const noReplyIdentity = currentConfig.mailboxes.noreply;
   const recipient = String(order?.customerEmail || shop?.email || '').trim();
   if (!recipient || !recipient.includes('@')) return false;
 
@@ -1120,15 +1018,17 @@ export async function sendPrintOrderPaidEmail(params: {
   `;
 
   const html = wrapBrandEmailShell({
-    eyebrow: 'EaziPrints Order Confirmation',
+    eyebrow: 'EaziPrints Automated Receipt',
     title: `Print Order Confirmed #${token}`,
     accentHex: '#312e81',
     bodyHtml,
-    fromIdentity: infoIdentity,
+    fromIdentity: noReplyIdentity,
+    footerNote: 'Automated no-reply notice. For help, reply directly or write to info@eaziprints.com.',
   });
 
   await sendEmail({
-    mailbox: 'info',
+    mailbox: 'noreply',
+    replyTo: 'info@eaziprints.com',
     to: recipient,
     subject: `Print Token #${token} Confirmed · ${shopName}`,
     html,
@@ -1138,14 +1038,14 @@ export async function sendPrintOrderPaidEmail(params: {
 }
 
 /**
- * 5. Automated Store Order Confirmation Email (sales@ for partner wholesale, info@ for public store)
+ * 5. Automated Store Order Confirmation Email (sales@ for partner wholesale, noreply@ for public store)
  */
 export async function sendStoreOrderConfirmationEmail(order: any): Promise<boolean> {
   if (!isTriggerEnabled('storeOrders')) return false;
   const customerEmail = String(order.customerEmail || order.deliveryAddress?.email || '').trim();
   const executiveEmail = getExecutiveAlertRecipient();
   const isPartnerOrder = order.orderType === 'PARTNER_STORE';
-  const mailboxKey: MailboxKey = isPartnerOrder ? 'sales' : 'info';
+  const mailboxKey: MailboxKey = 'noreply';
 
   const html = generateStoreOrderEmailHtml(order);
   const subject = `Order Confirmed #${order.orderNumber} · EaziPrints`;
@@ -1154,6 +1054,7 @@ export async function sendStoreOrderConfirmationEmail(order: any): Promise<boole
     if (customerEmail && customerEmail.includes('@')) {
       await sendEmail({
         mailbox: mailboxKey,
+        replyTo: isPartnerOrder ? 'sales@eaziprints.com' : 'info@eaziprints.com',
         to: customerEmail,
         bcc: isTriggerEnabled('adminAlerts') ? executiveEmail : undefined,
         subject,
@@ -1171,7 +1072,7 @@ export async function sendStoreOrderConfirmationEmail(order: any): Promise<boole
     }
     return true;
   } catch (err: any) {
-    console.error('[MailService] Error sending store order email:', err.message);
+    console.error('[OpenInbox Mail] Error sending store order email:', err.message);
     return false;
   }
 }
@@ -1192,10 +1093,7 @@ export function generateSalesUpdateEmailHtml(params: {
   const itemsHtml = params.highlights
     .map((h) => h.trim())
     .filter(Boolean)
-    .map(
-      (h) =>
-        `<li style="margin-bottom:8px;color:#1e293b;">${escapeHtml(h)}</li>`
-    )
+    .map((h) => `<li style="margin-bottom:8px;color:#1e293b;">${escapeHtml(h)}</li>`)
     .join('');
 
   const safeCtaUrl =
@@ -1296,7 +1194,7 @@ export async function sendSalesUpdateBroadcast(params: {
 }
 
 /**
- * 7. Direct Branded Email Composer (sales@ / info@ / edwin@)
+ * 7. Direct Branded Email Composer (info@ / noreply@ / sales@ / edwinthomas@)
  */
 export async function sendDirectBrandedEmail(params: {
   mailbox: MailboxKey;
@@ -1305,18 +1203,26 @@ export async function sendDirectBrandedEmail(params: {
   message: string;
   headline?: string;
 }): Promise<{ success: boolean; simulated?: boolean; transport?: string; error?: string }> {
-  const identity = currentConfig.mailboxes[params.mailbox] || currentConfig.mailboxes.info;
+  const mbKey = normalizeMailboxKey(params.mailbox);
+  const identity = currentConfig.mailboxes[mbKey] || currentConfig.mailboxes.info;
   const bodyHtml = `<div style="white-space:pre-line;color:#1e293b;">${escapeHtml(params.message)}</div>`;
   const html = wrapBrandEmailShell({
     eyebrow: identity.displayName,
     title: params.headline?.trim() || params.subject,
-    accentHex: params.mailbox === 'edwin' ? '#0f172a' : params.mailbox === 'sales' ? '#312e81' : '#065f46',
+    accentHex:
+      mbKey === 'edwinthomas'
+        ? '#0f172a'
+        : mbKey === 'sales'
+          ? '#312e81'
+          : mbKey === 'noreply'
+            ? '#334155'
+            : '#065f46',
     bodyHtml,
     fromIdentity: identity,
   });
 
   return sendEmail({
-    mailbox: params.mailbox,
+    mailbox: mbKey,
     to: params.to,
     subject: params.subject,
     html,
@@ -1325,7 +1231,7 @@ export async function sendDirectBrandedEmail(params: {
 }
 
 /**
- * Generate responsive HTML email for Store Orders (kept clean & backward-compatible)
+ * Generate responsive HTML email for Store Orders
  */
 export function generateStoreOrderEmailHtml(order: any): string {
   const customerName = order.customerName || order.deliveryAddress?.contactName || 'Valued Customer';
@@ -1340,8 +1246,7 @@ export function generateStoreOrderEmailHtml(order: any): string {
 
   const items = Array.isArray(order.items) ? order.items : [];
   const addr = order.deliveryAddress || {};
-  const mailboxKey: MailboxKey = order.orderType === 'PARTNER_STORE' ? 'sales' : 'info';
-  const identity = currentConfig.mailboxes[mailboxKey];
+  const identity = currentConfig.mailboxes.noreply;
 
   const itemsHtml = items
     .map((item: any) => {
@@ -1394,354 +1299,139 @@ export function generateStoreOrderEmailHtml(order: any): string {
 }
 
 /**
- * Diagnostic test email sender for any mailbox (sales@, info@, edwin@)
+ * Test email sender for any of the 4 mailboxes (info@, noreply@, sales@, edwinthomas@)
  */
 export async function sendTestEmail(
   toEmail: string,
-  mailbox: MailboxKey = 'sales'
+  mailbox: MailboxKey = 'info'
 ): Promise<{ success: boolean; simulated?: boolean; transport?: string; error?: string }> {
-  const identity = currentConfig.mailboxes[mailbox] || currentConfig.mailboxes.sales;
+  const mbKey = normalizeMailboxKey(mailbox);
+  const identity = currentConfig.mailboxes[mbKey];
+  const bodyHtml = `
+    <p style="margin:0 0 14px 0;">This is a live test message from <strong>${escapeHtml(identity.address)}</strong> via your EaziPrints OpenInbox mail configuration.</p>
+    <div style="background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:14px;color:#166534;font-size:13px;">
+      <strong>Mailbox:</strong> ${escapeHtml(identity.address)}<br>
+      <strong>Active Providers:</strong> ${escapeHtml(getProviderOrder().join(' → ') || 'Queue Mode (Add API key)')}<br>
+      <strong>Timestamp:</strong> ${new Date().toLocaleString('en-IN')}
+    </div>
+  `;
   const html = wrapBrandEmailShell({
-    eyebrow: 'EaziPrints Mail Diagnostics',
-    title: `Diagnostic Test from ${identity.address}`,
-    accentHex: '#1e1b4b',
-    bodyHtml: `
-      <p style="margin:0 0 14px 0;">This diagnostic message confirms delivery from <strong>${escapeHtml(identity.address)}</strong>.</p>
-      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;font-size:13px;">
-        <div><strong>Timestamp:</strong> ${new Date().toISOString()}</div>
-        <div style="margin-top:4px;"><strong>Mailbox Identity:</strong> ${escapeHtml(identity.displayName)} &lt;${escapeHtml(identity.address)}&gt;</div>
-        <div style="margin-top:4px;"><strong>Stalwart SMTP Host:</strong> ${escapeHtml(currentConfig.stalwartHost || 'Not configured (using fallback/queue)')}</div>
-      </div>
-    `,
+    eyebrow: 'OpenInbox Delivery Test',
+    title: `Test Successful: ${identity.address}`,
+    accentHex: '#059669',
+    bodyHtml,
     fromIdentity: identity,
   });
-
   return sendEmail({
-    mailbox,
+    mailbox: mbKey,
     to: toEmail,
-    subject: `EaziPrints Mail Test · ${identity.address}`,
+    subject: `[Test] ${identity.address} is ready on EaziPrints`,
     html,
     type: 'TEST',
   });
 }
 
 /**
- * Verify live Stalwart SMTP + JMAP reachability
+ * Test OpenInbox URL reachability + configured SMTP/provider status
  */
-export async function testStalwartConnection(): Promise<{
-  smtpOk: boolean;
-  smtpMessage: string;
-  jmapOk: boolean;
-  jmapMessage: string;
+export async function testOpenInboxConnection(): Promise<{
+  openInbox: { reachable: boolean; url: string; status?: number; error?: string };
+  providers: { resend: boolean; brevo: boolean; mailjet: boolean; smtp: boolean; smtpVerified?: boolean; smtpError?: string };
 }> {
-  let smtpOk = false;
-  let smtpMessage = 'Stalwart SMTP host not configured';
-  if (currentConfig.stalwartHost) {
-    const t = getOrCreateStalwartTransporter('sales') || getOrCreateStalwartTransporter('info') || getOrCreateStalwartTransporter('edwin');
-    if (!t) {
-      smtpMessage = 'Set a Stalwart submission password or master relay password first';
-    } else {
-      try {
-        await t.verify();
-        smtpOk = true;
-        smtpMessage = `SMTP TLS handshake verified at ${currentConfig.stalwartHost}:${currentConfig.stalwartPort}`;
-      } catch (err: any) {
-        smtpMessage = err?.message || 'SMTP connection failed';
+  const safeUrl = isSafeExternalHttpUrl(currentConfig.openInboxUrl);
+  let openInboxResult: { reachable: boolean; url: string; status?: number; error?: string } = {
+    reachable: false,
+    url: currentConfig.openInboxUrl,
+  };
+
+  if (safeUrl) {
+    try {
+      const headers: Record<string, string> = {};
+      if (currentConfig.openInboxApiKey) {
+        headers.Authorization = `Bearer ${currentConfig.openInboxApiKey}`;
       }
-    }
-  }
-
-  let jmapOk = false;
-  let jmapMessage = 'Stalwart JMAP URL not configured';
-  const endpoints = resolveJmapBase();
-  if (endpoints) {
-    const auth = getStalwartAuthFor('sales') || getStalwartAuthFor('info') || getStalwartAuthFor('edwin');
-    if (!auth) {
-      jmapMessage = 'Set a mailbox or master password to verify JMAP';
-    } else {
-      try {
-        const res = await fetch(endpoints.sessionUrl, {
-          headers: { Authorization: 'Basic ' + Buffer.from(`${auth.user}:${auth.pass}`).toString('base64') },
-          signal: AbortSignal.timeout(7000),
-        });
-        if (res.ok) {
-          jmapOk = true;
-          jmapMessage = `JMAP authenticated at ${endpoints.sessionUrl}`;
-        } else {
-          jmapMessage = `JMAP returned HTTP ${res.status}`;
-        }
-      } catch (err: any) {
-        jmapMessage = err?.message || 'JMAP connection failed';
-      }
-    }
-  }
-
-  return { smtpOk, smtpMessage, jmapOk, jmapMessage };
-}
-
-/**
- * Provision sales@, info@, edwin@ accounts & eaziprints.com domain on Stalwart Management API (/api/principal)
- */
-export async function provisionStalwartMailboxes(): Promise<{
-  success: boolean;
-  details: Array<{ address: string; status: string }>;
-  error?: string;
-}> {
-  const endpoints = resolveJmapBase();
-  if (!endpoints) {
-    return {
-      success: false,
-      details: [],
-      error: 'Enter your Stalwart Server URL (e.g. https://mail.eaziprints.com) first.',
-    };
-  }
-  if (!currentConfig.stalwartAdminUser || !currentConfig.stalwartAdminPass) {
-    return {
-      success: false,
-      details: [],
-      error: 'Enter Stalwart Admin username & password first.',
-    };
-  }
-
-  const adminAuth =
-    'Basic ' +
-    Buffer.from(`${currentConfig.stalwartAdminUser}:${currentConfig.stalwartAdminPass}`).toString('base64');
-
-  const details: Array<{ address: string; status: string }> = [];
-
-  try {
-    // 1. Ensure domain eaziprints.com exists
-    await fetch(`${endpoints.apiBase}/api/principal`, {
-      method: 'POST',
-      headers: {
-        Authorization: adminAuth,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        type: 'domain',
-        name: currentConfig.domain || 'eaziprints.com',
-        description: 'EaziPrints Official Domain',
-      }),
-      signal: AbortSignal.timeout(8000),
-    }).catch(() => {});
-
-    // 2. Ensure each mailbox (sales@, info@, edwin@) exists
-    for (const key of ['sales', 'info', 'edwin'] as MailboxKey[]) {
-      const mb = currentConfig.mailboxes[key];
-      const pass = (mb.password || currentConfig.stalwartMasterPass || '').trim();
-      if (!pass) {
-        details.push({ address: mb.address, status: 'Skipped (no password set)' });
-        continue;
-      }
-
-      const checkRes = await fetch(`${endpoints.apiBase}/api/principal/${encodeURIComponent(mb.address)}`, {
-        headers: { Authorization: adminAuth },
-        signal: AbortSignal.timeout(8000),
+      const res = await fetch(safeUrl, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(6000),
       });
-
-      if (checkRes.ok) {
-        details.push({ address: mb.address, status: 'Verified active on Stalwart' });
-        continue;
-      }
-
-      const createRes = await fetch(`${endpoints.apiBase}/api/principal`, {
-        method: 'POST',
-        headers: {
-          Authorization: adminAuth,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          type: 'individual',
-          name: mb.address,
-          description: mb.displayName,
-          secrets: [pass],
-          emails: [mb.address],
-          roles: ['user'],
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (createRes.ok) {
-        details.push({ address: mb.address, status: 'Created on Stalwart' });
-      } else {
-        const txt = await createRes.text().catch(() => '');
-        details.push({
-          address: mb.address,
-          status: `Error HTTP ${createRes.status}${txt ? `: ${txt.slice(0, 80)}` : ''}`,
-        });
-      }
-    }
-
-    return { success: true, details };
-  } catch (err: any) {
-    return { success: false, details, error: err?.message || 'Stalwart Principal API failed' };
-  }
-}
-
-/**
- * Fetch real inbound messages from Stalwart JMAP for sales@, info@, or edwin@
- */
-export async function fetchStalwartInbox(
-  mailboxKey: MailboxKey,
-  limitCount = 20
-): Promise<{
-  connected: boolean;
-  address: string;
-  messages: Array<{
-    id: string;
-    from: string;
-    subject: string;
-    preview: string;
-    receivedAt: string;
-    unread: boolean;
-  }>;
-  note?: string;
-}> {
-  const identity = currentConfig.mailboxes[mailboxKey] || currentConfig.mailboxes.sales;
-  const endpoints = resolveJmapBase();
-  const auth = getStalwartAuthFor(mailboxKey);
-
-  if (!endpoints || !auth) {
-    return {
-      connected: false,
-      address: identity.address,
-      messages: [],
-      note: 'Connect your Stalwart JMAP URL and mailbox password in Stalwart Setup to inspect real inbound emails.',
-    };
-  }
-
-  const basicAuth = 'Basic ' + Buffer.from(`${auth.user}:${auth.pass}`).toString('base64');
-
-  try {
-    const sessRes = await fetch(endpoints.sessionUrl, {
-      headers: { Authorization: basicAuth },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!sessRes.ok) {
-      return {
-        connected: false,
-        address: identity.address,
-        messages: [],
-        note: `Stalwart JMAP auth failed (HTTP ${sessRes.status})`,
+      openInboxResult = {
+        reachable: res.status < 500,
+        url: safeUrl,
+        status: res.status,
+      };
+    } catch (err: any) {
+      openInboxResult = {
+        reachable: false,
+        url: safeUrl,
+        error: err?.message || 'Could not reach OpenInbox URL yet (deploy it on Cloudflare first).',
       };
     }
-    const session: any = await sessRes.json();
-    const apiUrl = session.apiUrl || endpoints.jmapUrl;
-    const accountId =
-      session.primaryAccounts?.['urn:ietf:params:jmap:mail'] ||
-      Object.keys(session.accounts || {})[0];
-    if (!accountId) {
-      return { connected: false, address: identity.address, messages: [], note: 'No JMAP mail account found' };
-    }
-
-    const mbRes = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { Authorization: basicAuth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-        methodCalls: [['Mailbox/get', { accountId, ids: null }, 'mb0']],
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const mbJson: any = await mbRes.json();
-    const mboxes: any[] = mbJson.methodResponses?.[0]?.[1]?.list || [];
-    const inbox = mboxes.find((m) => m.role === 'inbox') || mboxes[0];
-    if (!inbox?.id) {
-      return { connected: true, address: identity.address, messages: [] };
-    }
-
-    const msgRes = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { Authorization: basicAuth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-        methodCalls: [
-          [
-            'Email/query',
-            {
-              accountId,
-              filter: { inMailbox: inbox.id },
-              sort: [{ property: 'receivedAt', isAscending: false }],
-              limit: limitCount,
-            },
-            'q0',
-          ],
-          [
-            'Email/get',
-            {
-              accountId,
-              '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' },
-              properties: ['id', 'from', 'subject', 'preview', 'receivedAt', 'keywords'],
-            },
-            'g0',
-          ],
-        ],
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-
-    const msgJson: any = await msgRes.json();
-    const list: any[] = msgJson.methodResponses?.[1]?.[1]?.list || [];
-
-    return {
-      connected: true,
-      address: identity.address,
-      messages: list.map((m) => ({
-        id: String(m.id),
-        from: m.from?.[0]?.name
-          ? `${m.from[0].name} <${m.from[0].email}>`
-          : m.from?.[0]?.email || 'Unknown sender',
-        subject: m.subject || '(No subject)',
-        preview: m.preview || '',
-        receivedAt: m.receivedAt || '',
-        unread: !m.keywords?.$seen,
-      })),
-    };
-  } catch (err: any) {
-    return {
-      connected: false,
-      address: identity.address,
-      messages: [],
-      note: err?.message || 'Could not reach Stalwart JMAP endpoint',
-    };
+  } else {
+    openInboxResult.error = 'Please enter a valid public https:// OpenInbox URL.';
   }
+
+  let smtpVerified = false;
+  let smtpError: string | undefined;
+  if (smtpTransporter) {
+    try {
+      await smtpTransporter.verify();
+      smtpVerified = true;
+    } catch (err: any) {
+      smtpError = err?.message || 'SMTP verify failed';
+    }
+  }
+
+  return {
+    openInbox: openInboxResult,
+    providers: {
+      resend: isResendReady(),
+      brevo: isBrevoReady(),
+      mailjet: isMailjetReady(),
+      smtp: isSmtpReady(),
+      ...(smtpTransporter ? { smtpVerified, smtpError } : {}),
+    },
+  };
 }
 
 /**
- * Sanitized diagnostic status returned strictly to authenticated Super Admins (ZERO raw secrets returned!)
+ * Sanitized diagnostic status returned strictly to authenticated Super Admins (zero raw secrets).
  */
 export function getMailStatus() {
-  const anyStalwartSmtp =
-    isStalwartSmtpConfiguredFor('sales') ||
-    isStalwartSmtpConfiguredFor('info') ||
-    isStalwartSmtpConfiguredFor('edwin');
-  const anyStalwartJmap =
-    isStalwartJmapConfiguredFor('sales') ||
-    isStalwartJmapConfiguredFor('info') ||
-    isStalwartJmapConfiguredFor('edwin');
-
-  const activeEngine = anyStalwartSmtp
-    ? 'stalwart_smtp'
-    : anyStalwartJmap
-      ? 'stalwart_jmap'
-      : gmailTransporter
-        ? 'gmail'
-        : 'diagnostic_queue';
+  const providerOrder = getProviderOrder();
+  const activeEngine: OutboundTransport = providerOrder[0] || 'simulated';
+  const activeTransportLabel =
+    activeEngine === 'resend'
+      ? 'Resend API Live'
+      : activeEngine === 'brevo'
+        ? 'Brevo API Live'
+        : activeEngine === 'mailjet'
+          ? 'Mailjet API Live'
+          : activeEngine === 'smtp'
+            ? 'SMTP Live'
+            : 'Queue Mode (Add Provider Key)';
 
   return {
-    activeEngine,
-    provider: currentConfig.provider,
+    platform: 'openinbox',
+    openInboxRepo: 'https://github.com/sums001/OpenInbox',
+    openInboxUrl: currentConfig.openInboxUrl,
+    hasOpenInboxApiKey: Boolean(currentConfig.openInboxApiKey),
     domain: currentConfig.domain,
-    stalwartHost: currentConfig.stalwartHost,
-    stalwartPort: currentConfig.stalwartPort,
-    stalwartSecure: currentConfig.stalwartSecure,
-    stalwartJmapUrl: currentConfig.stalwartJmapUrl,
-    stalwartAdminUser: currentConfig.stalwartAdminUser,
-    hasStalwartAdminPass: Boolean(currentConfig.stalwartAdminPass),
-    stalwartMasterUser: currentConfig.stalwartMasterUser,
-    hasStalwartMasterPass: Boolean(currentConfig.stalwartMasterPass),
-    stalwartTransportMode: currentConfig.stalwartTransportMode,
-    mailboxes: (['sales', 'info', 'edwin'] as MailboxKey[]).map((key) => {
+    preferredProvider: currentConfig.preferredProvider,
+    activeEngine,
+    activeTransport: activeEngine,
+    activeTransportLabel,
+    configuredProviders: providerOrder,
+    isTransporterActive: providerOrder.length > 0,
+    hasResendApiKey: isResendReady(),
+    hasBrevoApiKey: isBrevoReady(),
+    hasMailjetKeys: isMailjetReady(),
+    smtpHost: currentConfig.smtpHost,
+    smtpPort: currentConfig.smtpPort,
+    smtpSecure: currentConfig.smtpSecure,
+    smtpUser: currentConfig.smtpUser,
+    hasSmtpPass: Boolean(currentConfig.smtpPass),
+    mailboxes: MAILBOX_KEYS.map((key) => {
       const mb = currentConfig.mailboxes[key];
       return {
         key: mb.key,
@@ -1749,80 +1439,78 @@ export function getMailStatus() {
         displayName: mb.displayName,
         role: mb.role,
         signature: mb.signature,
-        hasPassword: Boolean(mb.password && mb.password.trim()),
-        smtpReady: isStalwartSmtpConfiguredFor(key),
-        jmapReady: isStalwartJmapConfiguredFor(key),
+        replyTo: mb.replyTo || '',
+        ready: providerOrder.length > 0,
       };
     }),
     triggers: currentConfig.triggers,
-    // Legacy Gmail diagnostic fields
-    user: currentConfig.user,
-    clientId: currentConfig.clientId,
-    projectId: currentConfig.projectId,
-    hasRefreshToken: Boolean(currentConfig.refreshToken && currentConfig.refreshToken.trim()),
-    hasAppPassword: Boolean(currentConfig.appPassword && currentConfig.appPassword.trim()),
-    isTransporterActive: anyStalwartSmtp || anyStalwartJmap || gmailTransporter !== null,
     recentLogs: recentLogs.slice(0, 60),
   };
 }
 
 /**
- * Non-destructive update of Stalwart / Mailbox / Trigger / Gmail credentials
+ * Non-destructive update of OpenInbox URL, outbound provider keys, mailbox metadata, and auto triggers.
  */
 export function updateMailCredentials(updates: any) {
   const next: Partial<MailConfig> = {};
 
-  if (updates.provider === 'stalwart' || updates.provider === 'gmail' || updates.provider === 'auto') {
-    next.provider = updates.provider;
-  }
   if (typeof updates.domain === 'string' && updates.domain.trim()) {
-    next.domain = updates.domain.trim().toLowerCase();
+    next.domain = updates.domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   }
-  if (typeof updates.stalwartHost === 'string') {
-    next.stalwartHost = updates.stalwartHost.trim();
+  if (typeof updates.openInboxUrl === 'string') {
+    next.openInboxUrl = updates.openInboxUrl.trim().replace(/\/+$/, '');
   }
-  if (updates.stalwartPort !== undefined && !isNaN(Number(updates.stalwartPort))) {
-    const p = Number(updates.stalwartPort);
-    next.stalwartPort = p;
-    next.stalwartSecure = updates.stalwartSecure !== undefined ? Boolean(updates.stalwartSecure) : p === 465;
+  if (typeof updates.openInboxApiKey === 'string' && updates.openInboxApiKey.trim()) {
+    next.openInboxApiKey = updates.openInboxApiKey.trim();
   }
-  if (typeof updates.stalwartSecure === 'boolean') {
-    next.stalwartSecure = updates.stalwartSecure;
+  if (['auto', 'resend', 'brevo', 'mailjet', 'smtp'].includes(updates.preferredProvider)) {
+    next.preferredProvider = updates.preferredProvider;
   }
-  if (typeof updates.stalwartJmapUrl === 'string') {
-    next.stalwartJmapUrl = updates.stalwartJmapUrl.trim().replace(/\/+$/, '');
+  if (typeof updates.resendApiKey === 'string' && updates.resendApiKey.trim()) {
+    next.resendApiKey = updates.resendApiKey.trim();
   }
-  if (typeof updates.stalwartAdminUser === 'string') {
-    next.stalwartAdminUser = updates.stalwartAdminUser.trim();
+  if (typeof updates.brevoApiKey === 'string' && updates.brevoApiKey.trim()) {
+    next.brevoApiKey = updates.brevoApiKey.trim();
   }
-  if (typeof updates.stalwartAdminPass === 'string' && updates.stalwartAdminPass.trim()) {
-    next.stalwartAdminPass = updates.stalwartAdminPass.trim();
+  if (typeof updates.mailjetApiKey === 'string' && updates.mailjetApiKey.trim()) {
+    next.mailjetApiKey = updates.mailjetApiKey.trim();
   }
-  if (typeof updates.stalwartMasterUser === 'string') {
-    next.stalwartMasterUser = updates.stalwartMasterUser.trim();
+  if (typeof updates.mailjetSecretKey === 'string' && updates.mailjetSecretKey.trim()) {
+    next.mailjetSecretKey = updates.mailjetSecretKey.trim();
   }
-  if (typeof updates.stalwartMasterPass === 'string' && updates.stalwartMasterPass.trim()) {
-    next.stalwartMasterPass = updates.stalwartMasterPass.trim();
+  if (typeof updates.smtpHost === 'string') {
+    next.smtpHost = updates.smtpHost.trim();
   }
-  if (
-    updates.stalwartTransportMode === 'smtp' ||
-    updates.stalwartTransportMode === 'jmap' ||
-    updates.stalwartTransportMode === 'auto'
-  ) {
-    next.stalwartTransportMode = updates.stalwartTransportMode;
+  if (updates.smtpPort !== undefined && !isNaN(Number(updates.smtpPort))) {
+    const p = Number(updates.smtpPort);
+    next.smtpPort = p;
+    next.smtpSecure = updates.smtpSecure !== undefined ? Boolean(updates.smtpSecure) : p === 465;
+  }
+  if (typeof updates.smtpSecure === 'boolean') {
+    next.smtpSecure = updates.smtpSecure;
+  }
+  if (typeof updates.smtpUser === 'string') {
+    next.smtpUser = updates.smtpUser.trim();
+  }
+  if (typeof updates.smtpPass === 'string' && updates.smtpPass.trim()) {
+    next.smtpPass = updates.smtpPass.trim();
   }
 
   if (updates.mailboxes && typeof updates.mailboxes === 'object') {
     const mbUpdates: any = {};
-    for (const key of ['sales', 'info', 'edwin'] as MailboxKey[]) {
+    for (const key of MAILBOX_KEYS) {
       const src = updates.mailboxes[key];
       if (!src || typeof src !== 'object') continue;
       mbUpdates[key] = {
         ...currentConfig.mailboxes[key],
-        ...(typeof src.address === 'string' && src.address.includes('@') ? { address: src.address.trim().toLowerCase() } : {}),
-        ...(typeof src.displayName === 'string' && src.displayName.trim() ? { displayName: src.displayName.trim() } : {}),
+        ...(typeof src.address === 'string' && src.address.includes('@')
+          ? { address: src.address.trim().toLowerCase() }
+          : {}),
+        ...(typeof src.displayName === 'string' && src.displayName.trim()
+          ? { displayName: src.displayName.trim() }
+          : {}),
         ...(typeof src.signature === 'string' ? { signature: src.signature.trim() } : {}),
-        ...(typeof src.password === 'string' && src.password.trim() ? { password: src.password.trim() } : {}),
+        ...(typeof src.replyTo === 'string' ? { replyTo: src.replyTo.trim() } : {}),
       };
     }
     if (Object.keys(mbUpdates).length > 0) {
@@ -1840,39 +1528,8 @@ export function updateMailCredentials(updates: any) {
     next.triggers = trig;
   }
 
-  if (typeof updates.user === 'string' && updates.user.trim()) next.user = updates.user.trim();
-  if (typeof updates.refreshToken === 'string' && updates.refreshToken.trim()) next.refreshToken = updates.refreshToken.trim();
-  if (typeof updates.appPassword === 'string' && updates.appPassword.trim()) next.appPassword = updates.appPassword.trim();
-
   saveConfig(next);
   return getMailStatus();
-}
-
-export async function exchangeOAuthCode(code: string, redirectUri: string) {
-  try {
-    const res = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        code,
-        client_id: currentConfig.clientId,
-        client_secret: currentConfig.clientSecret,
-        redirect_uri: redirectUri,
-        grant_type: 'authorization_code',
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok || data.error) {
-      throw new Error(data.error_description || data.error || 'Failed to exchange authorization code');
-    }
-    if (data.refresh_token) {
-      saveConfig({ refreshToken: data.refresh_token });
-      return { success: true, message: 'Google OAuth refresh token acquired and saved successfully!' };
-    }
-    return { success: true, message: 'Tokens acquired (existing refresh token preserved)' };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
 }
 
 function escapeHtml(str: string): string {

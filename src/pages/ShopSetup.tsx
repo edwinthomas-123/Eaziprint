@@ -698,6 +698,17 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
         localStorage.removeItem(getDraftKey(user.uid));
       } catch (_) {}
 
+      if (!isExistingShop) {
+        user.getIdToken()
+          .then((token) =>
+            fetch('/api/shops/notify-registered', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+            })
+          )
+          .catch(() => {});
+      }
+
       if (!isExistingShop && !isSuperAdmin) {
         toast.success('Shop account created! You can start using your dashboard while we verify your store.', { duration: 5000 });
       } else {
