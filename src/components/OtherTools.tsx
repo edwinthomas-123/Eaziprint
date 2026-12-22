@@ -952,8 +952,54 @@ export function PassportPhotoTool({
     if (!previewUrl) return;
     const link = document.createElement('a');
     link.href = previewUrl;
-    link.download = `${outputName}.jpg`;
+    link.download = `${outputName || 'passport-sheet'}.jpg`;
+    document.body.appendChild(link);
     link.click();
+    document.body.removeChild(link);
+  };
+
+  const downloadSinglePhoto = () => {
+    if (!imageElement) return;
+    const { w: photoW, h: photoH } = getPhotoDimensions();
+    const DPI = 600;
+    const mmToPx = (mm: number) => Math.round((mm / 25.4) * DPI);
+    const outW = Math.max(100, mmToPx(photoW));
+    const outH = Math.max(100, mmToPx(photoH));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+
+    // Center crop matching the selected passport aspect ratio
+    const targetAspectRatio = photoW / photoH;
+    const imageAspectRatio = imageElement.width / imageElement.height;
+    let sx = 0, sy = 0, sWidth = imageElement.width, sHeight = imageElement.height;
+
+    if (imageAspectRatio > targetAspectRatio) {
+      sWidth = imageElement.height * targetAspectRatio;
+      sx = (imageElement.width - sWidth) / 2;
+    } else if (imageAspectRatio < targetAspectRatio) {
+      sHeight = imageElement.width / targetAspectRatio;
+      sy = (imageElement.height - sHeight) / 2;
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(imageElement, sx, sy, sWidth, sHeight, 0, 0, outW, outH);
+
+    const url = canvas.toDataURL('image/jpeg', 0.96);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${outputName || 'passport-photo'}-single.jpg`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success('Single passport photo downloaded!');
   };
 
   const downloadAsPDF = () => {
@@ -1171,18 +1217,26 @@ export function PassportPhotoTool({
             <button 
               onClick={downloadAsPDF}
               disabled={loading || !previewUrl}
-              className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-sm transition-all flex justify-center items-center gap-2 disabled:opacity-50"
+              className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-sm transition-all flex justify-center items-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-              Download PDF
+              Download Grid PDF
             </button>
             <button 
               onClick={downloadAsImage}
               disabled={loading || !previewUrl}
-              className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-sm transition-all flex justify-center items-center gap-2 disabled:opacity-50"
+              className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-sm transition-all flex justify-center items-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              Download Image (JPEG)
+              Download Grid Image (JPG)
+            </button>
+            <button 
+              onClick={downloadSinglePhoto}
+              disabled={loading || !imageElement}
+              className="w-full py-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-lg font-bold text-sm transition-all flex justify-center items-center gap-2 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              Download Single Photo (JPG)
             </button>
           </div>
         </>

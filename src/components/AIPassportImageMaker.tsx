@@ -1165,7 +1165,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              PNG
+              Single PNG
             </button>
             <button
               type="button"
@@ -1174,7 +1174,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              JPG
+              Single JPG
             </button>
             <button
               type="button"
@@ -2034,8 +2034,28 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                     </div>
                   )}
 
-                  {/* Direct Handoff to Existing Passport Photo Sheet Tool */}
+                  {/* Single Photo Download & Direct Handoff to Existing Passport Photo Sheet Tool */}
                   <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() => handleDownloadSingle('jpeg')}
+                        className="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download Single JPG
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() => handleDownloadSingle('png')}
+                        className="py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download Single PNG
+                      </button>
+                    </div>
                     <button
                       type="button"
                       disabled={isExporting}
@@ -2046,7 +2066,7 @@ export function AIPassportImageMaker({ onBack, onUseInGrid }: AIPassportImageMak
                       Send Directly to Print Grid Tool →
                     </button>
                     <p className="text-[11px] text-slate-400 text-center">
-                      Opens your edited photo directly inside the Passport Photo Sheet tool.
+                      Download just this single photo or open it inside the Passport Photo Sheet tool.
                     </p>
                   </div>
                 </>
