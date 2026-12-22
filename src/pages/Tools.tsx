@@ -19,7 +19,7 @@ import { CVBuilderTool } from '../components/CVBuilderTool';
 import { RemovePDFPasswordTool } from '../components/RemovePDFPasswordTool';
 import { DocumentScannerTool } from '../components/DocumentScannerTool';
 import { AIPassportImageMaker } from '../components/AIPassportImageMaker';
-import { BusinessPlusGate } from '../components/BusinessPlusGate';
+import { ATTIRE_CATALOG } from '../data/passportAttireCatalog';
 import {
   PdfToImageTool,
   OrganizePdfTool,
@@ -143,10 +143,6 @@ import {
   ArrowRight,
   Star,
 } from 'lucide-react';
-import { auth, db } from '../firebase';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-import { Shop } from '../types';
 
 type ToolSectionId = 'pdf' | 'image' | 'calc' | 'printables' | 'dtp';
 
@@ -200,13 +196,13 @@ const ALL_TOOLS: ToolItem[] = [
   { id: 'Ruled / Graph Paper PDF', slug: 'blank-ruled-pdf', title: 'Ruled, Grid & Dot PDF', desc: 'Generate lined, graph, dot-grid, or music sheet A4 PDFs.', category: 'pdf', icon: FileSpreadsheet, keywords: 'notebook lined graph grid dot blank paper pdf', engine: { kind: 'pdf-extra', toolId: 'blank-ruled-pdf' } },
 
   // ======================== IMAGE & PHOTO (25 TOOLS) ========================
+  { id: 'AI Passport Maker', slug: 'ai-passport', title: 'AI Passport Studio', desc: 'Free background removal, any color, 36+ dresses, angles & 600 DPI export.', category: 'image', icon: Camera, keywords: 'ai passport studio suit coat dress background remove color angle free', engine: { kind: 'legacy' } },
   { id: 'Image to PDF', slug: 'image-to-pdf', title: 'Image to PDF', desc: 'Combine JPG or PNG photos into one PDF.', category: 'image', icon: ImageIcon, keywords: 'jpg png convert pdf', engine: { kind: 'legacy' } },
   { id: 'Image Editor', slug: 'image-editor', title: 'Photo Editor', desc: 'Crop, rotate, brighten, or convert to B&W.', category: 'image', icon: SlidersHorizontal, keywords: 'crop filter brightness contrast edit photo', engine: { kind: 'legacy' } },
   { id: 'Image Converter', slug: 'image-converter', title: 'Image Converter & Resizer', desc: 'Convert JPG/PNG/WebP & resize to print sizes.', category: 'image', icon: RefreshCw, keywords: 'resize dimensions dpi format', engine: { kind: 'legacy' } },
   { id: 'Image Compressor', slug: 'image-compressor', title: 'Image Compressor', desc: 'Reduce photo file size for forms & uploads.', category: 'image', icon: Minimize2, keywords: 'kb shrink photo', engine: { kind: 'legacy' } },
   { id: 'Scan Document', slug: 'scan-document', title: 'Scan Document', desc: 'Perspective crop & whiten paper photos.', category: 'image', icon: ScanLine, keywords: 'camera scan whiteboard receipt', engine: { kind: 'legacy' } },
   { id: 'Passport Photo', slug: 'passport-photo', title: 'Passport Photo Sheet', desc: 'Arrange passport photos on a 4×6 print sheet.', category: 'image', icon: UserSquare2, keywords: 'visa id photo grid', engine: { kind: 'legacy' } },
-  { id: 'AI Passport Maker', slug: 'ai-passport', title: 'Passport & Attire Studio', desc: 'Clean background & formal attire for passport photos.', category: 'image', icon: Camera, keywords: 'suit coat background remove', planNote: 'Business Plus', engine: { kind: 'legacy' } },
   { id: 'Flip & Mirror Image', slug: 'img-flip-mirror', title: 'Flip & Mirror (Sublimation)', desc: 'Mirror images horizontally or vertically for heat-press & mugs.', category: 'image', icon: FlipHorizontal, keywords: 'mirror flip t-shirt mug sublimation transfer', engine: { kind: 'image-extra', toolId: 'img-flip-mirror' } },
   { id: 'Aspect Ratio Crop', slug: 'img-aspect-crop', title: 'Print Aspect Ratio Crop', desc: 'Center-crop photos cleanly to 4×6, 5×7, 8×10, A4, or 1:1.', category: 'image', icon: Crop, keywords: 'crop 4x6 5x7 8x10 ratio photo frame', engine: { kind: 'image-extra', toolId: 'img-aspect-crop' } },
   { id: 'Photo Border & Frame', slug: 'img-polaroid-border', title: 'Photo Border & Polaroid', desc: 'Add clean white margins or Polaroid frames before printing.', category: 'image', icon: Frame, keywords: 'border polaroid white frame margin photo', engine: { kind: 'image-extra', toolId: 'img-polaroid-border' } },
@@ -327,33 +323,10 @@ export function Tools() {
   const [onlyHighlighted, setOnlyHighlighted] = useState(false);
   const [sharedImage, setSharedImage] = useState<string | null>(null);
 
-  const [user, setUser] = useState<User | null>(null);
-  const [shop, setShop] = useState<Shop | null>(null);
-
   useEffect(() => {
     const t = resolveInitialTool(searchParams.get('tool'));
     if (t) setActiveTool(t);
   }, [searchParams]);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      setUser(currentUser);
-      if (currentUser) {
-        try {
-          const shopDoc = await getDoc(doc(db, 'shops', currentUser.uid));
-          setShop(shopDoc.exists() ? ({ id: shopDoc.id, ...shopDoc.data() } as Shop) : null);
-        } catch {
-          setShop(null);
-        }
-      } else {
-        setShop(null);
-      }
-    });
-    return () => unsubscribe();
-  }, []);
-
-  const isBusinessPlus =
-    (shop?.plan || shop?.subscription?.plan || '').toLowerCase() === 'business_plus';
 
   const openTool = (id: string) => {
     setActiveTool(id);
@@ -513,26 +486,17 @@ export function Tools() {
                 <PassportPhotoTool onBack={closeTool} initialImage={sharedImage} />
               </div>
             )}
-            {activeTool === 'AI Passport Maker' &&
-              (isBusinessPlus ? (
-                <div className="max-w-4xl mx-auto">
-                  <AIPassportImageMaker
-                    shopId={shop?.id || user?.uid || null}
-                    onBack={closeTool}
-                    onUseInGrid={(imgUrl) => {
-                      setSharedImage(imgUrl);
-                      openTool('Passport Photo');
-                    }}
-                  />
-                </div>
-              ) : (
-                <BusinessPlusGate
+            {activeTool === 'AI Passport Maker' && (
+              <div className="max-w-7xl w-full mx-auto">
+                <AIPassportImageMaker
                   onBack={closeTool}
-                  user={user}
-                  shop={shop}
-                  onOpenFreePassport={() => openTool('Passport Photo')}
+                  onUseInGrid={(imgUrl) => {
+                    setSharedImage(imgUrl);
+                    openTool('Passport Photo');
+                  }}
                 />
-              ))}
+              </div>
+            )}
 
             {activeTool === 'Smart ID Print' && <div className="max-w-3xl mx-auto"><SmartIDPrintTool onBack={closeTool} /></div>}
             {activeTool === 'Print Calculator' && <div className="max-w-4xl mx-auto"><PrintSizeCalculatorTool onBack={closeTool} /></div>}
@@ -621,6 +585,75 @@ export function Tools() {
           </div>
         </div>
 
+        {/* Highlighted Featured Spotlight: AI Passport Studio (100% Free) */}
+        {(activeCategory === 'all' || activeCategory === 'image') && !searchQuery.trim() && (
+          <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-indigo-950 to-indigo-900 text-white border border-indigo-800/60 shadow-lg">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center p-6 sm:p-8">
+              <div className="lg:col-span-7 space-y-3.5">
+                <div className="inline-flex items-center gap-2 text-xs font-semibold text-amber-300">
+                  <Star className="w-3.5 h-3.5 fill-amber-300" />
+                  <span>Featured Tool · Now 100% Free for Everyone</span>
+                </div>
+                <h2 className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight">
+                  AI Passport Studio
+                </h2>
+                <p className="text-sm text-indigo-100/90 max-w-xl leading-relaxed">
+                  Remove backgrounds with edge-refined precision, switch to any background color or transparent PNG, try 36+ formal &amp; traditional dresses with auto-fit, adjust head angles &amp; lighting, and export 600 DPI passport sheets — free forever in your browser.
+                </p>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => openTool('AI Passport Maker')}
+                    className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-white text-slate-900 hover:bg-indigo-50 text-sm font-bold transition cursor-pointer shadow-sm"
+                  >
+                    <Camera className="w-4 h-4 text-indigo-600" />
+                    Open AI Passport Studio
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openTool('Passport Photo')}
+                    className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white text-xs font-semibold transition cursor-pointer"
+                  >
+                    <UserSquare2 className="w-4 h-4" />
+                    Passport Photo Sheet
+                  </button>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 grid grid-cols-3 gap-2.5">
+                {[
+                  'photo-navy-suit',
+                  'photo-women-navy-blazer',
+                  'photo-nehru-slate',
+                ].map((id) => {
+                  const attire = ATTIRE_CATALOG.find((a) => a.id === id);
+                  if (!attire?.photoSrc) return null;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => openTool('AI Passport Maker')}
+                      className="group rounded-2xl bg-white p-2 aspect-[4/5] flex flex-col items-center justify-between shadow-md hover:-translate-y-0.5 transition cursor-pointer overflow-hidden"
+                    >
+                      <div className="flex-1 w-full flex items-center justify-center overflow-hidden">
+                        <img
+                          src={attire.photoSrc}
+                          alt={attire.name}
+                          className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-200"
+                        />
+                      </div>
+                      <span className="text-[10px] font-semibold text-slate-700 truncate w-full text-center pt-1">
+                        {attire.name.split('·')[0].trim()}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Tool Sections */}
         {filteredTools.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2">
@@ -642,9 +675,10 @@ export function Tools() {
             {sections.map((sec) => {
               const rawItems = filteredTools.filter((t) => t.category === sec.id);
               if (rawItems.length === 0) return null;
-              // Put highlighted tools first within each section so users immediately see them
+              // Put AI Passport Studio first, then highlighted core & helpful tools
               const items = [...rawItems].sort((a, b) => {
                 const rank = (item: ToolItem) => {
+                  if (item.slug === 'ai-passport') return -1;
                   const h = getToolHighlight(item);
                   return h === 'core' ? 0 : h === 'helpful' ? 1 : 2;
                 };
@@ -685,7 +719,12 @@ export function Tools() {
                                   <Icon className="w-4 h-4" />
                                 </div>
                                 <div className="flex items-center gap-1.5">
-                                  {tool.planNote ? (
+                                  {tool.slug === 'ai-passport' ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700">
+                                      <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
+                                      Featured · Free
+                                    </span>
+                                  ) : tool.planNote ? (
                                     <span className="text-[11px] font-semibold text-amber-700">
                                       {tool.planNote}
                                     </span>

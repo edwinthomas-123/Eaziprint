@@ -869,7 +869,7 @@ export function Pricing({ user }: { user: User | null }) {
               <div className="bg-white/5 border border-white/10 rounded-xl p-3.5 mb-5">
                 <span className="block text-[11px] font-semibold text-amber-300 uppercase tracking-wide">Special Support</span>
                 <span className="text-sm font-semibold text-white">Unlimited + Dedicated VIP Help</span>
-                <p className="text-xs text-slate-300 mt-1">Same Unlimited orders plus 1-on-1 special app support &amp; Passport Studio.</p>
+                <p className="text-xs text-slate-300 mt-1">Same Unlimited orders plus 1-on-1 dedicated VIP app support.</p>
               </div>
 
               <div className="space-y-2.5 mb-6">
@@ -885,7 +885,7 @@ export function Pricing({ user }: { user: User | null }) {
                   </li>
                   <li className="flex items-start gap-2">
                     <Check className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <span>Passport Photo &amp; Attire Studio included</span>
+                    <span>AI Passport Studio &amp; 100+ tools included</span>
                   </li>
                   <li className="flex items-start gap-2">
                     <Check className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -1033,7 +1033,7 @@ export function Pricing({ user }: { user: User | null }) {
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
               </tr>
               <tr className="hover:bg-slate-50/50">
-                <td className="py-3.5 px-4 font-medium text-slate-800">100+ Free PDF, ID Card &amp; Document Tools</td>
+                <td className="py-3.5 px-4 font-medium text-slate-800">100+ Free PDF, ID Card &amp; AI Passport Studio Tools</td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center bg-indigo-50/30"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
@@ -1041,7 +1041,7 @@ export function Pricing({ user }: { user: User | null }) {
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
               </tr>
               <tr className="hover:bg-slate-50/50">
-                <td className="py-3.5 px-4 font-medium text-slate-800">Dedicated Special VIP App Support &amp; Passport Studio</td>
+                <td className="py-3.5 px-4 font-medium text-slate-800">Dedicated Special VIP App Support</td>
                 <td className="py-3.5 px-3 text-center text-slate-300 font-bold">—</td>
                 <td className="py-3.5 px-3 text-center text-slate-300 font-bold">—</td>
                 <td className="py-3.5 px-3 text-center bg-indigo-50/30 text-slate-300 font-bold">—</td>
