@@ -719,8 +719,8 @@ export async function sendPartnerSubscriptionConfirmationEmail(params: {
   const planTitles: Record<string, string> = {
     free: 'Free Starter',
     starter: 'Starter Partner (₹99/mo)',
-    business: 'Business Unlimited (₹599/mo)',
-    business_annual: 'Business Yearly Unlimited (₹5,999/yr)',
+    business: 'Business Unlimited (₹499/mo)',
+    business_annual: 'Business Yearly Unlimited (₹4,999/yr)',
     business_plus: 'Business Plus VIP (₹1,499+/mo)',
   };
   const planName = planTitles[planId] || planId.toUpperCase();

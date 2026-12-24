@@ -133,6 +133,8 @@ export type Shop = {
   rating: number;
   coverImage?: string;
   logo?: string;
+  nameboardImage?: string | null;
+  referralCode?: string;
   isOpen: boolean;
   testDemoUntil?: number;
   services?: string[];
@@ -398,7 +400,7 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
       'Windows 1-Click Auto-Print Connector',
       '100+ free PDF tools & live pickup queue'
     ],
-    upgradeMessage: 'After 15 days, continue with 10 free orders/month or claim Business Unlimited (₹599/mo) for just ₹199 first month with code WELCOME199.'
+    upgradeMessage: 'After 15 days, continue with 10 free orders/month or claim Business Unlimited (₹499/mo) for just ₹199 first month with code WELCOME199.'
   },
   starter: {
     id: 'starter',
@@ -406,31 +408,34 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
     price: 99,
     priceLabel: '₹99/month',
     billingCycle: 'monthly',
+    autoRenew: true,
+    badge: 'Auto-Pay Required',
     orderLimit: 200,
     orderLimitLabel: '200 orders/month',
     description: 'For small neighborhood stationery & photocopy counters.',
     features: [
       'Up to 200 orders/month',
+      'Auto-Renew required via UPI or Card Autopay',
       'All Free features included',
       'Windows 1-Click Auto-Print Connector',
       'Custom per-page rates & volume discounts',
       'Automatic printing for paid orders',
       'Shop profile & Google Maps directions'
     ],
-    upgradeMessage: 'Upgrade to Business Unlimited (₹599/mo) for unlimited orders with zero caps.'
+    upgradeMessage: 'Upgrade to Business Unlimited (₹499/mo) for unlimited orders with zero caps.'
   },
   business: {
     id: 'business',
     name: 'Business Unlimited',
-    price: 599,
-    priceLabel: '₹599/month',
+    price: 499,
+    priceLabel: '₹499/month',
     billingCycle: 'monthly',
     autoRenew: true,
     badge: 'Auto-Renew • Unlimited',
     orderLimit: null,
     orderLimitLabel: 'Unlimited orders/month',
     popular: true,
-    description: 'Replace a ₹20,000/mo counter operator with full QR auto-printing — just ₹599/mo.',
+    description: 'Replace a ₹20,000/mo counter operator with full QR auto-printing — just ₹499/mo.',
     features: [
       'UNLIMITED print orders every month (no cap)',
       'Auto-Renew enabled via UPI & Card Autopay',
@@ -441,24 +446,26 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
       'Multi-printer routing (B&W / Color) & weekly Sunday UPI payouts',
       '100+ free built-in PDF, ID card & print shop tools'
     ],
-    upgradeMessage: 'Save ₹1,189/year with the ₹5,999 Yearly Plan (2 months free)!'
+    upgradeMessage: 'Save ₹989/year with the ₹4,999 Yearly Plan (2 months free)!'
   },
   business_annual: {
     id: 'business_annual',
     name: 'Business Yearly (1 Year)',
-    price: 5999,
-    priceLabel: '₹5,999/year',
+    price: 4999,
+    priceLabel: '₹4,999/year',
     billingCycle: 'yearly',
-    badge: 'BEST VALUE • 2 MONTHS FREE',
-    savingsLabel: 'Save ₹1,189/yr (Only ₹499/mo)',
+    autoRenew: true,
+    badge: 'BEST VALUE • 2 MONTHS FREE • AUTO-PAY',
+    savingsLabel: 'Save ₹989/yr (Only ₹417/mo)',
     orderLimit: null,
     orderLimitLabel: 'Unlimited orders (Full Year)',
     popular: true,
-    description: 'Every single Unlimited feature of the ₹599 plan locked in for 1 full year — save ₹1,189!',
+    description: 'Every single Unlimited feature of the ₹499 plan locked in for 1 full year — save ₹989!',
     features: [
-      'Everything in ₹599 Business Unlimited for 12 full months',
+      'Everything in ₹499 Business Unlimited for 12 full months',
       'UNLIMITED print orders all year (zero monthly limits)',
-      'Effectively ₹499/month — 2 full months completely FREE',
+      'Auto-Renew yearly via UPI or Card Autopay (cancel anytime)',
+      'Effectively ₹417/month — 2 full months completely FREE',
       'Zero staff needed — replaces ₹2,40,000/yr operator salary',
       'No manual calculations, no WhatsApp files, no queues',
       'Multi-printer auto-routing & automatic nightly file cleanup',
@@ -472,12 +479,14 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
     price: 1499,
     priceLabel: '₹1,499/month',
     billingCycle: 'monthly',
-    badge: 'Dedicated Special Support',
+    autoRenew: true,
+    badge: 'VIP Support • Auto-Pay',
     orderLimit: null,
     orderLimitLabel: 'Unlimited + VIP Special Support',
     description: 'For multi-branch chains wanting dedicated 1-on-1 phone support, custom setup & Passport Studio.',
     features: [
       'All Unlimited Business features included',
+      'Auto-Renew required via UPI or Card Autopay',
       'Dedicated Special App Support & priority phone/WhatsApp desk',
       '1-on-1 remote printer installation & staff training',
       'Passport Photo & Attire Studio (Included)',

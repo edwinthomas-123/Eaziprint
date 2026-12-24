@@ -33,6 +33,7 @@ import {
   ExternalLink,
   FileText,
   Check,
+  Tag,
 } from 'lucide-react';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import {
@@ -40,7 +41,12 @@ import {
   loadDeletedPrinterNames,
   saveDeletedPrinterNames,
 } from '../components/WindowsPrinterManager';
-import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
+import {
+  prepareShopLogoDataUrl,
+  prepareShopBannerDataUrl,
+  prepareShopNameboardDataUrl,
+  SAFE_SHOP_IMAGE_ACCEPT,
+} from '../utils/shopMediaUpload';
 import { LOCAL_AGENT_URL, getRelayDocId, RELAY_ONLINE_TIMEOUT_MS } from '../utils/printerConnectorScripts';
 import { parseRelayPrinters } from '../utils/printDispatch';
 
@@ -75,7 +81,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [services, setServices] = useState<string[]>(['Black & White Printing', 'Color Printing']);
   const [logo, setLogo] = useState<string | null>(null);
   const [cover, setCover] = useState<string | null>(null);
-  const [uploadingMedia, setUploadingMedia] = useState<'logo' | 'cover' | null>(null);
+  const [nameboard, setNameboard] = useState<string | null>(null);
+  const [referralCode, setReferralCode] = useState('');
+  const [uploadingMedia, setUploadingMedia] = useState<'logo' | 'cover' | 'nameboard' | null>(null);
 
   const [printers, setPrinters] = useState<
     { id: string; name: string; mappedServices: string[]; colorMode?: PrinterColorMode; testPrinted: boolean }[]
@@ -103,6 +111,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
   const logoInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
+  const nameboardInputRef = useRef<HTMLInputElement>(null);
   const setupHydratedRef = useRef<boolean>(false);
 
   const getDraftKey = (uid: string) => `eaziprints_shop_setup_draft_${uid}`;
@@ -185,6 +194,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           setServices(data.services || ['Black & White Printing', 'Color Printing']);
           if (data.coverImage) setCover(data.coverImage);
           if (data.logo) setLogo(data.logo);
+          if (data.nameboardImage) setNameboard(data.nameboardImage);
+          if (data.referralCode) setReferralCode(String(data.referralCode).toUpperCase());
           if (data.printers && data.printers.length > 0) {
             const loadedPrinters = data.printers
               .filter((p) => !isFakeMockPrinter(p.name))
@@ -246,6 +257,9 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               if (draft.pricing) setPricing({ ...DEFAULT_PRICING, ...draft.pricing });
               if (draft.upiId) setUpiId(String(draft.upiId).toLowerCase().replace(/[^a-z0-9@._-]/g, ''));
               if (draft.upiName) setUpiName(String(draft.upiName));
+              if (draft.referralCode) {
+                setReferralCode(String(draft.referralCode).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32));
+              }
               if (typeof draft.termsAccepted === 'boolean') setTermsAccepted(draft.termsAccepted);
               if (Array.isArray(draft.printers) && draft.printers.length > 0) {
                 restoredPrinters = draft.printers.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
@@ -337,6 +351,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           pricing,
           upiId,
           upiName,
+          referralCode,
           termsAccepted,
         })
       );
@@ -360,6 +375,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     pricing,
     upiId,
     upiName,
+    referralCode,
     termsAccepted,
   ]);
 
@@ -396,6 +412,22 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       toast.success('Shop logo added');
     } catch (error: any) {
       toast.error(error?.message || 'Failed to add shop logo.');
+    } finally {
+      setUploadingMedia(null);
+    }
+  };
+
+  const handleNameboardUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !user) return;
+    try {
+      setUploadingMedia('nameboard');
+      const dataUrl = await prepareShopNameboardDataUrl(file);
+      setNameboard(dataUrl);
+      toast.success('Shop nameboard photo added');
+    } catch (error: any) {
+      toast.error(error?.message || 'Failed to add nameboard photo.');
     } finally {
       setUploadingMedia(null);
     }
@@ -634,6 +666,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       services: services.length > 0 ? services : ['Black & White Printing', 'Color Printing'],
       coverImage: cover,
       logo,
+      nameboardImage: nameboard,
+      referralCode: referralCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32),
       paperSizes: ['A4'],
       printers: finalPrinters,
       openingHours,
@@ -750,8 +784,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           </p>
         </div>
         <p className="text-xs text-slate-600 max-w-md mx-auto border-y border-slate-100 py-3 tabular-nums">
-          <span className="font-semibold text-slate-900">500+ shop owners from Kerala</span>{' '}
-          already use EaziPrints and saved{' '}
+          <span className="font-semibold text-slate-900">1000+ shops already registered all over India</span>{' '}
+          with EaziPrints, saving{' '}
           <span className="font-semibold text-emerald-700">50,000+ hours</span>.{' '}
           <span className="font-semibold text-slate-900">You&apos;re next.</span>
         </p>
@@ -802,8 +836,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               <p className="text-xs text-slate-500 mt-0.5">All fields start blank — fill in your real shop details</p>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-6 items-start">
-              <div className="flex-1 w-full space-y-4">
+            <div className="space-y-6">
+              <div className="w-full space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
@@ -1006,83 +1040,139 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 </div>
               </div>
 
-              {/* Store Logo & Banner */}
-              <div className="shrink-0 w-full sm:w-36 space-y-4">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-bold text-slate-700">Shop Logo</label>
-                    {logo && (
-                      <button
-                        type="button"
-                        onClick={() => setLogo(null)}
-                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
-                      >
-                        Remove
-                      </button>
-                    )}
+              {/* Clean 3-Card Media Upload Grid: Logo, Banner & Shop Nameboard */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-black text-slate-900">Shop Photos &amp; Verification</h3>
+                    <p className="text-[11px] text-slate-500">
+                      Only verified JPG, PNG, or WebP photos (max 10 MB) are accepted for security.
+                    </p>
                   </div>
-                  <div
-                    onClick={() => logoInputRef.current?.click()}
-                    className="w-32 h-32 rounded-2xl border-2 border-dashed border-slate-300 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/50 transition overflow-hidden bg-slate-50 shadow-2xs group relative"
-                  >
-                    {uploadingMedia === 'logo' ? (
-                      <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
-                    ) : logo ? (
-                      <img src={logo} alt="Logo preview" className="w-full h-full object-cover" />
-                    ) : (
-                      <>
-                        <ImageIcon className="w-7 h-7 text-slate-400 group-hover:text-indigo-500 transition-colors mb-1.5" />
-                        <span className="text-xs font-bold text-slate-500 group-hover:text-indigo-600 transition-colors">
-                          Upload Logo
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <input
-                    type="file"
-                    ref={logoInputRef}
-                    onChange={handleLogoUpload}
-                    accept="image/*"
-                    className="hidden"
-                  />
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-bold text-slate-700">Shop Banner</label>
-                    {cover && (
-                      <button
-                        type="button"
-                        onClick={() => setCover(null)}
-                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                  <div
-                    onClick={() => coverInputRef.current?.click()}
-                    className="w-32 h-20 rounded-2xl border-2 border-dashed border-slate-300 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/50 transition overflow-hidden bg-slate-50 relative shadow-2xs group"
-                  >
-                    {uploadingMedia === 'cover' ? (
-                      <Loader2 className="w-5 h-5 text-indigo-600 animate-spin" />
-                    ) : cover ? (
-                      <img src={cover} className="w-full h-full object-cover absolute inset-0" alt="Banner preview" />
-                    ) : (
-                      <>
-                        <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-indigo-500 transition-colors mb-1" />
-                        <span className="text-[10px] font-bold text-slate-500 group-hover:text-indigo-600 transition-colors">
-                          Upload Banner
-                        </span>
-                      </>
-                    )}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  {/* Shop Logo */}
+                  <div className="bg-slate-50/70 border border-slate-200/80 rounded-2xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-800">Shop Logo</label>
+                      {logo && (
+                        <button
+                          type="button"
+                          onClick={() => setLogo(null)}
+                          className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      onClick={() => logoInputRef.current?.click()}
+                      className="w-full h-28 rounded-xl border-2 border-dashed border-slate-300 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/50 transition overflow-hidden bg-white group relative"
+                    >
+                      {uploadingMedia === 'logo' ? (
+                        <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                      ) : logo ? (
+                        <img src={logo} alt="Logo preview" className="w-full h-full object-contain p-2" />
+                      ) : (
+                        <>
+                          <ImageIcon className="w-6 h-6 text-slate-400 group-hover:text-indigo-500 transition-colors mb-1" />
+                          <span className="text-[11px] font-bold text-slate-600 group-hover:text-indigo-600">
+                            Upload Logo
+                          </span>
+                          <span className="text-[10px] text-slate-400">JPG, PNG, WebP</span>
+                        </>
+                      )}
+                    </div>
                     <input
-                      ref={coverInputRef}
                       type="file"
-                      accept="image/*"
+                      ref={logoInputRef}
+                      onChange={handleLogoUpload}
+                      accept={SAFE_SHOP_IMAGE_ACCEPT}
                       className="hidden"
-                      onChange={handleCoverUpload}
                     />
+                  </div>
+
+                  {/* Shop Banner */}
+                  <div className="bg-slate-50/70 border border-slate-200/80 rounded-2xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-800">Shop Banner</label>
+                      {cover && (
+                        <button
+                          type="button"
+                          onClick={() => setCover(null)}
+                          className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      onClick={() => coverInputRef.current?.click()}
+                      className="w-full h-28 rounded-xl border-2 border-dashed border-slate-300 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/50 transition overflow-hidden bg-white group relative"
+                    >
+                      {uploadingMedia === 'cover' ? (
+                        <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                      ) : cover ? (
+                        <img src={cover} className="w-full h-full object-cover absolute inset-0" alt="Banner preview" />
+                      ) : (
+                        <>
+                          <ImageIcon className="w-6 h-6 text-slate-400 group-hover:text-indigo-500 transition-colors mb-1" />
+                          <span className="text-[11px] font-bold text-slate-600 group-hover:text-indigo-600">
+                            Upload Banner
+                          </span>
+                          <span className="text-[10px] text-slate-400">Store header image</span>
+                        </>
+                      )}
+                      <input
+                        ref={coverInputRef}
+                        type="file"
+                        accept={SAFE_SHOP_IMAGE_ACCEPT}
+                        className="hidden"
+                        onChange={handleCoverUpload}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Shop Nameboard / Storefront */}
+                  <div className="bg-slate-50/70 border border-slate-200/80 rounded-2xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-800">Shop Nameboard</label>
+                      {nameboard && (
+                        <button
+                          type="button"
+                          onClick={() => setNameboard(null)}
+                          className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      onClick={() => nameboardInputRef.current?.click()}
+                      className="w-full h-28 rounded-xl border-2 border-dashed border-indigo-200 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/50 transition overflow-hidden bg-white group relative"
+                    >
+                      {uploadingMedia === 'nameboard' ? (
+                        <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                      ) : nameboard ? (
+                        <img src={nameboard} className="w-full h-full object-cover absolute inset-0" alt="Shop nameboard preview" />
+                      ) : (
+                        <>
+                          <Store className="w-6 h-6 text-indigo-400 group-hover:text-indigo-600 transition-colors mb-1" />
+                          <span className="text-[11px] font-bold text-slate-700 group-hover:text-indigo-700">
+                            Upload Nameboard
+                          </span>
+                          <span className="text-[10px] text-slate-400">Front board photo</span>
+                        </>
+                      )}
+                      <input
+                        ref={nameboardInputRef}
+                        type="file"
+                        accept={SAFE_SHOP_IMAGE_ACCEPT}
+                        className="hidden"
+                        onChange={handleNameboardUpload}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1451,6 +1541,29 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 </p>
               </div>
             </div>
+          </div>
+
+          {/* OPTIONAL REFERRAL CODE */}
+          <div className="bg-slate-50/70 border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-0.5 max-w-md">
+              <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5 text-slate-500" />
+                Referral Code <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
+              </label>
+              <p className="text-xs text-slate-500">
+                Enter your referral code if you were invited to EaziPrints.
+              </p>
+            </div>
+            <input
+              type="text"
+              maxLength={32}
+              value={referralCode}
+              onChange={(e) =>
+                setReferralCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32))
+              }
+              placeholder="e.g. EP1024"
+              className="w-full sm:w-52 px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl font-mono text-xs font-semibold text-slate-900 uppercase tracking-wider focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 outline-none"
+            />
           </div>
 
           {/* SECTION 5: TERMS & CONDITIONS CONSENT */}

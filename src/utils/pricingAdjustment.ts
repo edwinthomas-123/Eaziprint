@@ -163,7 +163,7 @@ export function getNextSundayLabel(now = new Date()): string {
 export const FREE_TRIAL_DAYS = 15;
 export const FREE_TRIAL_DURATION_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
 export const FREE_MONTHLY_ORDER_LIMIT = 10;
-export const BUSINESS_REGULAR_MONTHLY_PRICE = 599;
+export const BUSINESS_REGULAR_MONTHLY_PRICE = 499;
 export const BUSINESS_INTRO_COUPON_CODE = 'WELCOME199';
 export const BUSINESS_INTRO_FIRST_MONTH_PRICE = 199;
 export const EXPRESS_SETTLEMENT_FEE_INR = 5;
@@ -217,7 +217,7 @@ export interface WelcomeOfferStatus {
 
 /**
  * Checks whether a shop qualifies for the post-trial ₹199 first-month Business Unlimited
- * offer (coupon WELCOME199 auto-applied), renewing automatically at ₹599/month.
+ * offer (coupon WELCOME199 auto-applied), renewing automatically at ₹499/month.
  */
 export function getWelcomeOfferStatus(
   shop?: {

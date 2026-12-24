@@ -18,6 +18,8 @@
         "upiId": { "type": "string", "maxLength": 120 },
         "upiName": { "type": "string", "maxLength": 160 },
         "upiEnabled": { "type": "boolean" },
+        "nameboardImage": { "type": "string", "maxLength": 250000 },
+        "referralCode": { "type": "string", "maxLength": 32, "pattern": "^[A-Za-z0-9_\\-]*$" },
         "plan": { "type": "string", "enum": ["free", "starter", "business", "business_annual", "business_plus"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "isOpen": { "type": "boolean" },

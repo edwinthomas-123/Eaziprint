@@ -898,6 +898,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
         (s.city || '').toLowerCase().includes(q) ||
         (s.district || '').toLowerCase().includes(q) ||
         (s.phone || '').toLowerCase().includes(q) ||
+        (s.referralCode || '').toLowerCase().includes(q) ||
         (s.id || '').toLowerCase().includes(q)
       );
     }
@@ -1161,12 +1162,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   <span className="text-[10px] text-blue-600 block mt-0.5">200 orders/mo</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-indigo-50 border border-indigo-200 text-center">
-                  <span className="text-xs text-indigo-800 font-semibold block">Business (₹599)</span>
+                  <span className="text-xs text-indigo-800 font-semibold block">Business (₹499)</span>
                   <span className="text-2xl font-black text-indigo-900">{stats.planBreakdown.business}</span>
                   <span className="text-[10px] text-indigo-600 block mt-0.5">Unlimited • Auto-Renew</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-center">
-                  <span className="text-xs text-emerald-800 font-semibold block">Yearly (₹5,999/yr)</span>
+                  <span className="text-xs text-emerald-800 font-semibold block">Yearly (₹4,999/yr)</span>
                   <span className="text-2xl font-black text-emerald-900">{stats.planBreakdown.business_annual || 0}</span>
                   <span className="text-[10px] text-emerald-700 block mt-0.5">Unlimited • 1 Year</span>
                 </div>
@@ -1343,7 +1344,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   type="text"
                   value={shopSearch}
                   onChange={(e) => setShopSearch(e.target.value)}
-                  placeholder="Search shops by name, address, or ID..."
+                  placeholder="Search shops by name, city, referral code, or ID..."
                   className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -1358,8 +1359,8 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   <option value="all">All Plans</option>
                   <option value="free">Free</option>
                   <option value="starter">Starter (₹99)</option>
-                  <option value="business">Business Unlimited (₹599)</option>
-                  <option value="business_annual">Business Yearly (₹5,999/yr)</option>
+                  <option value="business">Business Unlimited (₹499)</option>
+                  <option value="business_annual">Business Yearly (₹4,999/yr)</option>
                   <option value="business_plus">Business Plus VIP (₹1,499)</option>
                 </select>
               </div>
@@ -1423,6 +1424,16 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             {shop.district && (
                               <span className="text-[10px] font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.2 rounded">
                                 {shop.district}
+                              </span>
+                            )}
+                            {shop.referralCode && (
+                              <span className="font-mono text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                                Ref: {shop.referralCode}
+                              </span>
+                            )}
+                            {shop.nameboardImage && (
+                              <span className="text-[10px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.2 rounded">
+                                Board Photo
                               </span>
                             )}
                           </div>

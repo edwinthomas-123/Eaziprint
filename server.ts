@@ -437,7 +437,7 @@ function computeAuthoritativeOrderPrice(
 
 // Dynamic Razorpay Subscription Plans (provisioned & cached per active Razorpay account)
 const RAZORPAY_SUBSCRIPTION_PLANS: Record<string, string> = {};
-// Runtime cache for dynamically provisioned Razorpay Autopay plans (₹99/mo, ₹599/mo, ₹5,999/yr, ₹1,499/mo)
+// Runtime cache for dynamically provisioned Razorpay Autopay plans (₹99/mo, ₹499/mo, ₹4,999/yr, ₹1,499/mo)
 const DYNAMIC_RAZORPAY_PLAN_CACHE: Record<string, string> = {};
 
 // Runtime Firebase config is loaded at module top via loadFirebaseRuntimeConfig().
@@ -1763,17 +1763,49 @@ Keep responses within 2-4 sentences with friendly bullet points if needed. Recom
         return res.status(400).json({ error: 'No file uploaded' });
       }
       
-      // Security: Strictly whitelist permitted file extensions to prevent malicious executable execution
+      // Security: Strictly whitelist permitted file extensions & verify magic bytes to block disguised malware / XSS (SVG/HTML/JS/PHP)
       const ALLOWED_EXTS = new Set([
         '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-        '.jpg', '.jpeg', '.png', '.webp', '.tiff', '.bmp', '.svg',
+        '.jpg', '.jpeg', '.png', '.webp', '.tiff', '.bmp',
         '.txt', '.csv', '.rtf'
       ]);
-      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      const rawOriginal = String(req.file.originalname || '').trim();
+      const ext = path.extname(rawOriginal).toLowerCase();
       if (!ALLOWED_EXTS.has(ext)) {
         return res.status(400).json({ 
-          error: `File type '${ext}' is not permitted for print security. Only documents and images are supported.`,
+          error: `File type '${ext || 'unknown'}' is not permitted for security. Only PDF, Office documents, and JPG/PNG/WebP/BMP/TIFF images are allowed.`,
           code: 'INVALID_FILE_EXTENSION'
+        });
+      }
+      if (/\.(php|phtml|js|mjs|cjs|ts|html|htm|svg|xml|exe|bat|cmd|sh|ps1|py|jar|zip|rar)\./i.test(rawOriginal.toLowerCase())) {
+        return res.status(400).json({
+          error: 'Suspicious filename blocked for security. Please rename the file and try again.',
+          code: 'SUSPICIOUS_FILENAME'
+        });
+      }
+      const verifyMagic = (buf: Buffer, extension: string): boolean => {
+        if (!buf || buf.length < 4) return false;
+        if (extension === '.jpg' || extension === '.jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+        if (extension === '.png') return buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+        if (extension === '.webp') return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+        if (extension === '.bmp') return buf[0] === 0x42 && buf[1] === 0x4d;
+        if (extension === '.tiff') return (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) || (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a);
+        if (extension === '.pdf') return buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+        if (extension === '.docx' || extension === '.xlsx' || extension === '.pptx') return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+        if (extension === '.doc' || extension === '.xls' || extension === '.ppt') return buf.length >= 8 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+        if (extension === '.rtf') return buf.subarray(0, 5).toString('ascii') === '{\\rtf';
+        if (extension === '.txt' || extension === '.csv') {
+          if (buf.includes(0x00)) return false;
+          const head = buf.subarray(0, 512).toString('utf8').toLowerCase();
+          if (/<script|<svg|<!doctype\s+html|<html|<\?php/.test(head)) return false;
+          return true;
+        }
+        return false;
+      };
+      if (!verifyMagic(req.file.buffer, ext)) {
+        return res.status(400).json({
+          error: `File content does not match '${ext}'. Disguised or corrupted files are blocked for security.`,
+          code: 'INVALID_FILE_SIGNATURE'
         });
       }
 
@@ -2116,7 +2148,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     const FREE_MONTHLY_ORDER_LIMIT = 10;
     const INTRO_COUPON_CODE = 'WELCOME199';
     const INTRO_OFFER_PRICE = 199;
-    const BUSINESS_REGULAR_PRICE = 599;
+    const BUSINESS_REGULAR_PRICE = 499;
 
     const nowDate = new Date(now);
     const calendarStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
@@ -2246,7 +2278,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       business_plus: 'Business Plus (VIP Support)'
     };
 
-    const businessPlusPrice = Math.max(599, Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 1499));
+    const businessPlusPrice = Math.max(499, Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 1499));
 
     return {
       shopId,
@@ -2502,7 +2534,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(403).json({
           allowed: false,
           error: usage.plan === 'free'
-            ? `Monthly free limit reached (${usage.ordersUsed} / ${usage.orderLimit} orders used this month). Claim your WELCOME199 offer to get Business Unlimited (₹599/mo) for ₹199 first month!`
+            ? `Monthly free limit reached (${usage.ordersUsed} / ${usage.orderLimit} orders used this month). Claim your WELCOME199 offer to get Business Unlimited (₹499/mo) for ₹199 first month!`
             : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
           usage
         });
@@ -2777,7 +2809,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }
       };
 
-      if (businessPlusPrice !== undefined && !isNaN(Number(businessPlusPrice)) && Number(businessPlusPrice) >= 599) {
+      if (businessPlusPrice !== undefined && !isNaN(Number(businessPlusPrice)) && Number(businessPlusPrice) >= 499) {
         updateData.businessPlusPrice = Number(businessPlusPrice);
         updateData.subscription.customBusinessPlusPrice = Number(businessPlusPrice);
       }
@@ -2811,8 +2843,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const { shopId } = req.params;
       const { price } = req.body;
       const numPrice = Number(price);
-      if (isNaN(numPrice) || numPrice < 599) {
-        return res.status(400).json({ error: 'Valid price (minimum ₹599) is required' });
+      if (isNaN(numPrice) || numPrice < 499) {
+        return res.status(400).json({ error: 'Valid price (minimum ₹499) is required' });
       }
 
       const saved = await updateFirestoreDoc('shops', shopId, {
@@ -2910,7 +2942,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                     introOfferUsed: true,
                     couponCode: 'WELCOME199',
                     introOfferPrice: 199,
-                    regularRenewalPrice: 599,
+                    regularRenewalPrice: 499,
                   }
                 : {}),
               serverProof: signSubscriptionProof(shopId, planId, periodEnd, payRef),
@@ -3162,14 +3194,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return { price: 99, planName: 'Starter Plan', billingCycle: 'monthly', wantAutopay: true };
     }
     if (planId === 'business') {
-      return { price: 599, planName: 'Business Unlimited Plan', billingCycle: 'monthly', wantAutopay: true };
+      return { price: 499, planName: 'Business Unlimited Plan', billingCycle: 'monthly', wantAutopay: true };
     }
     if (planId === 'business_annual') {
-      return { price: 5999, planName: 'Business Yearly Unlimited (1 Year)', billingCycle: 'yearly', wantAutopay: false };
+      return { price: 4999, planName: 'Business Yearly Unlimited (1 Year)', billingCycle: 'yearly', wantAutopay: true };
     }
     if (planId === 'business_plus') {
       const dbPrice = Number(shop?.businessPlusPrice || shop?.subscription?.customBusinessPlusPrice || 1499);
-      const safePrice = !isNaN(dbPrice) && dbPrice >= 599 ? dbPrice : 1499;
+      const safePrice = !isNaN(dbPrice) && dbPrice >= 499 ? dbPrice : 1499;
       return { price: safePrice, planName: 'Business Plus (VIP Support)', billingCycle: 'monthly', wantAutopay: true };
     }
     return null;
@@ -3177,7 +3209,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   const WELCOME_COUPON_CODE = 'WELCOME199';
   const WELCOME_FIRST_MONTH_PRICE = 199;
-  const WELCOME_REGULAR_PRICE = 599;
+  const WELCOME_REGULAR_PRICE = 499;
   const FREE_TRIAL_MS_CONST = 15 * 24 * 60 * 60 * 1000;
 
   const isShopEligibleForWelcomeOffer = (shop: any, nowMs: number = Date.now()): {
@@ -3309,11 +3341,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const chargePrice = introOfferApplied ? WELCOME_FIRST_MONTH_PRICE : regularPrice;
       const { planName, billingCycle, wantAutopay } = planSpec;
 
-      // Resolve or dynamically provision the Razorpay Autopay Plan ID for the REGULAR recurring price (₹599/mo for business)
+      // Mandatory Autopay for ALL paid plans: resolve or dynamically provision a Razorpay Subscription Plan ID
       let razorpayPlanId = RAZORPAY_SUBSCRIPTION_PLANS[planId];
       const cacheKey = `${platformKeyId}_${planId}_${billingCycle}_${regularPrice}`;
+      let planCreateErrMsg = '';
 
-      if (wantAutopay && !razorpayPlanId) {
+      if (!razorpayPlanId) {
         if (DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey]) {
           razorpayPlanId = DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey];
         } else {
@@ -3325,7 +3358,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                 name: `EaziPrints ${planName} (₹${regularPrice}/${billingCycle === 'yearly' ? 'yr' : 'mo'})`,
                 amount: Math.round(regularPrice * 100),
                 currency: 'INR',
-                description: `${planName} with Auto-Renew`
+                description: `${planName} with Mandatory Auto-Renew`
               }
             });
             if (createdPlan && createdPlan.id) {
@@ -3333,90 +3366,80 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               DYNAMIC_RAZORPAY_PLAN_CACHE[cacheKey] = createdPlan.id;
             }
           } catch (planErr: any) {
-            console.warn(`Could not create Razorpay plan for ${cacheKey}:`, planErr.message);
+            planCreateErrMsg = planErr?.error?.description || planErr?.message || 'Unable to provision Razorpay Autopay plan';
+            console.error(`Could not create Razorpay plan for ${cacheKey}:`, planCreateErrMsg);
           }
         }
       }
 
-      // First renewal timestamp when intro offer applies (30 days from today so Month 1 = ₹199 addon, Month 2+ = ₹599/mo auto-pay)
+      if (!razorpayPlanId) {
+        return res.status(502).json({
+          error: planCreateErrMsg
+            ? `Autopay setup failed for ${planName}: ${planCreateErrMsg}`
+            : `Autopay mandate plan could not be created for ${planName}. Please ensure Razorpay Subscriptions are enabled on your account.`
+        });
+      }
+
+      // First renewal timestamp when intro offer applies (30 days from today so Month 1 = ₹199 addon, Month 2+ = ₹499/mo auto-pay)
       const firstRenewalSec = Math.floor(now / 1000) + 30 * 24 * 60 * 60;
 
-      // Attempt creating a recurring subscription with Autopay (total_count: 60 = 5 years recurring monthly)
+      // Mandatory recurring subscription with Autopay (monthly: 60 cycles = 5 yrs, yearly: 5 cycles = 5 yrs)
       let rzpSubscription: any = null;
-      if (wantAutopay && razorpayPlanId) {
-        try {
-          const subPayload: any = {
-            plan_id: razorpayPlanId,
-            total_count: billingCycle === 'yearly' ? 5 : 60,
-            quantity: 1,
-            customer_notify: 1,
-            notes: {
-              shopId,
-              planId,
-              billingCycle,
-              price: chargePrice.toString(),
-              regularPrice: regularPrice.toString(),
-              ...(introOfferApplied
-                ? {
-                    couponCode: WELCOME_COUPON_CODE,
-                    introOffer: 'true',
-                    firstRenewalAt: String(firstRenewalSec * 1000),
-                  }
-                : {}),
-              purpose: introOfferApplied
-                ? `EaziPrints ${planName} (WELCOME199 ₹${chargePrice} 1st Month, Auto-Pay ₹${regularPrice}/mo)`
-                : `EaziPrints ${planName} with Auto-Renew`
-            }
-          };
-
-          if (introOfferApplied) {
-            subPayload.start_at = firstRenewalSec;
-            subPayload.addons = [
-              {
-                item: {
-                  name: `Business Unlimited — 1st Month Offer (${WELCOME_COUPON_CODE})`,
-                  amount: Math.round(WELCOME_FIRST_MONTH_PRICE * 100),
-                  currency: 'INR'
-                }
-              }
-            ];
-          }
-
-          rzpSubscription = await rzpClient.subscriptions.create(subPayload);
-        } catch (subErr: any) {
-          console.warn('Subscription creation notice:', subErr.message);
-        }
-      }
-
-      // Standard Razorpay Order for Annual 1-Year Pass or fallback if subscription creation didn't return
-      let rzpOrder: any = null;
-      if (!rzpSubscription) {
-        const amountInPaise = Math.round(chargePrice * 100);
-        const receipt = `sub_${shopId.slice(0, 8)}_${Date.now().toString().slice(-6)}`;
-        rzpOrder = await rzpClient.orders.create({
-          amount: amountInPaise,
-          currency: 'INR',
-          receipt,
+      let subCreateErrMsg = '';
+      try {
+        const subPayload: any = {
+          plan_id: razorpayPlanId,
+          total_count: billingCycle === 'yearly' ? 5 : 60,
+          quantity: 1,
+          customer_notify: 1,
           notes: {
             shopId,
             planId,
             billingCycle,
             price: chargePrice.toString(),
             regularPrice: regularPrice.toString(),
+            autopayRequired: 'true',
             ...(introOfferApplied
               ? {
                   couponCode: WELCOME_COUPON_CODE,
                   introOffer: 'true',
+                  firstRenewalAt: String(firstRenewalSec * 1000),
                 }
               : {}),
             purpose: introOfferApplied
-              ? `EaziPrints ${planName} (${WELCOME_COUPON_CODE} First Month Offer)`
-              : `EaziPrints ${planName}`
+              ? `EaziPrints ${planName} (WELCOME199 ₹${chargePrice} 1st Month, Auto-Pay ₹${regularPrice}/mo)`
+              : `EaziPrints ${planName} (Mandatory Auto-Pay)`
           }
+        };
+
+        if (introOfferApplied) {
+          subPayload.start_at = firstRenewalSec;
+          subPayload.addons = [
+            {
+              item: {
+                name: `Business Unlimited — 1st Month Offer (${WELCOME_COUPON_CODE})`,
+                amount: Math.round(WELCOME_FIRST_MONTH_PRICE * 100),
+                currency: 'INR'
+              }
+            }
+          ];
+        }
+
+        rzpSubscription = await rzpClient.subscriptions.create(subPayload);
+      } catch (subErr: any) {
+        subCreateErrMsg = subErr?.error?.description || subErr?.message || 'Razorpay subscription creation failed';
+        console.error('Mandatory Autopay subscription creation error:', subCreateErrMsg);
+      }
+
+      if (!rzpSubscription || !rzpSubscription.id) {
+        return res.status(502).json({
+          error: subCreateErrMsg
+            ? `Autopay mandate is required for all paid plans, but creation failed: ${subCreateErrMsg}`
+            : 'Autopay mandate is required for all paid plans, but Razorpay did not return a subscription ID. Please try again.'
         });
       }
 
-      const activeIdentifier = rzpSubscription ? rzpSubscription.id : rzpOrder.id;
+      const activeIdentifier = rzpSubscription.id;
 
       // Audit pending subscription creation
       await logPaymentAudit({
@@ -3432,8 +3455,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       res.json({
         success: true,
-        subscriptionId: rzpSubscription ? rzpSubscription.id : undefined,
-        orderId: rzpOrder ? rzpOrder.id : undefined,
+        subscriptionId: rzpSubscription.id,
         amount: Math.round(chargePrice * 100),
         currency: 'INR',
         keyId: platformKeyId,
@@ -3446,7 +3468,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         couponCode: introOfferApplied ? WELCOME_COUPON_CODE : undefined,
         introOfferApplied,
         firstRenewalAt: introOfferApplied ? firstRenewalSec * 1000 : undefined,
-        autopay: !!rzpSubscription
+        autopay: true
       });
     } catch (err: any) {
       console.error('Create Razorpay subscription order error:', err);
@@ -3490,35 +3512,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(409).json({ error: 'This payment has already been redeemed for a subscription.' });
       }
 
-      // 1. Constant-time Cryptographic HMAC Verification
-      let isValidSignature = false;
-
-      if (razorpay_subscription_id) {
-        const subBody = `${razorpay_payment_id}|${razorpay_subscription_id}`;
-        const expectedSubSig = crypto
-          .createHmac('sha256', platformKeySecret)
-          .update(subBody)
-          .digest('hex');
-
-        if (timingSafeEqualStr(expectedSubSig, razorpay_signature)) {
-          isValidSignature = true;
-        }
+      if (!razorpay_subscription_id) {
+        return res.status(400).json({
+          error: 'An active Razorpay Autopay subscription mandate is required for all paid plans.'
+        });
       }
 
-      if (!isValidSignature && razorpay_order_id) {
-        const orderBody = `${razorpay_order_id}|${razorpay_payment_id}`;
-        const expectedOrderSig = crypto
-          .createHmac('sha256', platformKeySecret)
-          .update(orderBody)
-          .digest('hex');
+      // 1. Constant-time Cryptographic HMAC Verification strictly against subscription_id
+      const subBody = `${razorpay_payment_id}|${razorpay_subscription_id}`;
+      const expectedSubSig = crypto
+        .createHmac('sha256', platformKeySecret)
+        .update(subBody)
+        .digest('hex');
 
-        if (timingSafeEqualStr(expectedOrderSig, razorpay_signature)) {
-          isValidSignature = true;
-        }
-      }
-
+      const isValidSignature = timingSafeEqualStr(expectedSubSig, razorpay_signature);
       if (!isValidSignature) {
-        return res.status(400).json({ error: 'Payment signature verification failed' });
+        return res.status(400).json({ error: 'Autopay subscription signature verification failed' });
       }
 
       // 2. Fetch payment directly from Razorpay API to confirm capture, order binding & exact plan amount
@@ -3531,51 +3540,39 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'Payment does not match the initiated Razorpay order.' });
       }
 
-      // 3. Independently verify subscription/order notes on Razorpay for intro-offer binding (never trust client flags!)
+      // 3. Independently verify the Razorpay Subscription mandate (never accept one-time orders or unauthenticated mandates)
       let serverConfirmedIntroOffer = false;
       const now = Date.now();
       const offerEligibility = isShopEligibleForWelcomeOffer(existingShop, now);
 
-      if (razorpay_subscription_id) {
-        try {
-          const rzpSub = await rzpClient.subscriptions.fetch(razorpay_subscription_id);
-          if (rzpSub?.notes?.shopId && rzpSub.notes.shopId !== shopId) {
-            return res.status(403).json({ error: 'Subscription belongs to a different shop account.' });
-          }
-          if (rzpSub?.notes?.planId && rzpSub.notes.planId !== planId) {
-            return res.status(400).json({ error: 'Subscription was created for a different plan.' });
-          }
-          if (
-            planId === 'business' &&
-            rzpSub?.notes?.introOffer === 'true' &&
-            String(rzpSub?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE &&
-            offerEligibility.eligible
-          ) {
-            serverConfirmedIntroOffer = true;
-          }
-        } catch (subFetchErr: any) {
-          console.warn('Could not fetch Razorpay subscription during verify:', subFetchErr?.message);
+      try {
+        const rzpSub = await rzpClient.subscriptions.fetch(razorpay_subscription_id);
+        if (!rzpSub || !rzpSub.id) {
+          return res.status(400).json({ error: 'Could not confirm Razorpay Autopay subscription.' });
         }
-      } else if (razorpay_order_id) {
-        try {
-          const rzpOrd = await rzpClient.orders.fetch(razorpay_order_id);
-          if (rzpOrd?.notes?.shopId && rzpOrd.notes.shopId !== shopId) {
-            return res.status(403).json({ error: 'Order belongs to a different shop account.' });
-          }
-          if (rzpOrd?.notes?.planId && rzpOrd.notes.planId !== planId) {
-            return res.status(400).json({ error: 'Order was created for a different plan.' });
-          }
-          if (
-            planId === 'business' &&
-            rzpOrd?.notes?.introOffer === 'true' &&
-            String(rzpOrd?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE &&
-            offerEligibility.eligible
-          ) {
-            serverConfirmedIntroOffer = true;
-          }
-        } catch (ordFetchErr: any) {
-          console.warn('Could not fetch Razorpay order during verify:', ordFetchErr?.message);
+        const allowedSubStatuses = new Set(['authenticated', 'active', 'pending', 'charged', 'completed']);
+        if (rzpSub.status && !allowedSubStatuses.has(String(rzpSub.status).toLowerCase())) {
+          return res.status(400).json({
+            error: `Autopay mandate is not active (current status: ${rzpSub.status}). Please complete Autopay authorization.`
+          });
         }
+        if (rzpSub?.notes?.shopId && rzpSub.notes.shopId !== shopId) {
+          return res.status(403).json({ error: 'Subscription belongs to a different shop account.' });
+        }
+        if (rzpSub?.notes?.planId && rzpSub.notes.planId !== planId) {
+          return res.status(400).json({ error: 'Subscription was created for a different plan.' });
+        }
+        if (
+          planId === 'business' &&
+          rzpSub?.notes?.introOffer === 'true' &&
+          String(rzpSub?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE &&
+          offerEligibility.eligible
+        ) {
+          serverConfirmedIntroOffer = true;
+        }
+      } catch (subFetchErr: any) {
+        console.error('Could not fetch Razorpay subscription during verify:', subFetchErr?.message);
+        return res.status(502).json({ error: 'Could not verify Autopay subscription status with Razorpay. Please try again.' });
       }
 
       const expectedPrice = serverConfirmedIntroOffer ? WELCOME_FIRST_MONTH_PRICE : planSpec.price;
@@ -3596,7 +3593,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       usedSubscriptionPaymentIds.add(razorpay_payment_id);
 
-      const isAutopay = !!razorpay_subscription_id;
+      const isAutopay = true;
       const isAnnual = planId === 'business_annual';
       const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
       const preserveIntroUsed = serverConfirmedIntroOffer || Boolean(existingShop?.subscription?.introOfferUsed);
@@ -5629,17 +5626,40 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'No file uploaded' });
       }
 
-      const originalName = req.file.originalname || 'document.pdf';
-      const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const filename = `store_${Date.now()}_${safeName}`;
+      const rawStoreName = path.basename(String(req.file.originalname || ''));
+      const storeExt = path.extname(rawStoreName).toLowerCase();
+      const STORE_ALLOWED_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.pdf']);
+      if (!STORE_ALLOWED_EXTS.has(storeExt)) {
+        return res.status(400).json({ error: 'Only JPG, PNG, WebP images and PDF files are allowed for store uploads.' });
+      }
+      if (/\.(php|phtml|js|mjs|cjs|ts|html|htm|svg|xml|exe|bat|cmd|sh|ps1|py|jar|zip|rar)\./i.test(rawStoreName.toLowerCase())) {
+        return res.status(400).json({ error: 'Suspicious filename blocked for security.' });
+      }
+      const sBuf = req.file.buffer;
+      const validStoreSig =
+        (storeExt === '.jpg' || storeExt === '.jpeg')
+          ? sBuf.length >= 3 && sBuf[0] === 0xff && sBuf[1] === 0xd8 && sBuf[2] === 0xff
+          : storeExt === '.png'
+          ? sBuf.length >= 8 && sBuf[0] === 0x89 && sBuf[1] === 0x50 && sBuf[2] === 0x4e && sBuf[3] === 0x47 && sBuf[4] === 0x0d && sBuf[5] === 0x0a && sBuf[6] === 0x1a && sBuf[7] === 0x0a
+          : storeExt === '.webp'
+          ? sBuf.length >= 12 && sBuf.subarray(0, 4).toString('ascii') === 'RIFF' && sBuf.subarray(8, 12).toString('ascii') === 'WEBP'
+          : storeExt === '.pdf'
+          ? sBuf.length >= 5 && sBuf.subarray(0, 5).toString('ascii') === '%PDF-'
+          : false;
+      if (!validStoreSig) {
+        return res.status(400).json({ error: 'Invalid or disguised file blocked. Please upload a genuine JPG, PNG, WebP, or PDF.' });
+      }
+
+      const safeName = rawStoreName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const filename = `store_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
       const localFilePath = path.join(uploadsDir, filename);
 
-      fsSync.writeFileSync(localFilePath, req.file.buffer);
+      fsSync.writeFileSync(localFilePath, sBuf);
       const publicUrl = `/uploads/${filename}`;
 
       res.json({
         success: true,
-        fileName: originalName,
+        fileName: rawStoreName,
         fileType: req.file.mimetype,
         fileSize: req.file.size,
         fileUrl: publicUrl,
@@ -5955,17 +5975,29 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   // Mascot Image Upload API to persist custom uploaded mascot image directly into public/
   const mascotUpload = multer({ limits: { fileSize: 10 * 1024 * 1024 } });
-  app.post('/api/mascot/upload', mascotUpload.single('file'), (req, res) => {
+  app.post('/api/mascot/upload', adminAuthMiddleware, mascotUpload.single('file'), (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded' });
+      }
+      const mBuf = req.file.buffer;
+      const mExt = path.extname(String(req.file.originalname || '')).toLowerCase();
+      if (!new Set(['.png', '.jpg', '.jpeg', '.webp']).has(mExt)) {
+        return res.status(400).json({ error: 'Only PNG, JPG, or WebP mascot images are allowed.' });
+      }
+      const isValidMascot =
+        (mExt === '.png' && mBuf.length >= 8 && mBuf[0] === 0x89 && mBuf[1] === 0x50 && mBuf[2] === 0x4e && mBuf[3] === 0x47 && mBuf[4] === 0x0d && mBuf[5] === 0x0a && mBuf[6] === 0x1a && mBuf[7] === 0x0a) ||
+        ((mExt === '.jpg' || mExt === '.jpeg') && mBuf.length >= 3 && mBuf[0] === 0xff && mBuf[1] === 0xd8 && mBuf[2] === 0xff) ||
+        (mExt === '.webp' && mBuf.length >= 12 && mBuf.subarray(0, 4).toString('ascii') === 'RIFF' && mBuf.subarray(8, 12).toString('ascii') === 'WEBP');
+      if (!isValidMascot) {
+        return res.status(400).json({ error: 'Invalid image file signature. Disguised files are rejected.' });
       }
       const targetDir = isServerless ? uploadsDir : path.join(process.cwd(), 'public');
       if (!fsSync.existsSync(targetDir)) {
         fsSync.mkdirSync(targetDir, { recursive: true });
       }
-      fsSync.writeFileSync(path.join(targetDir, 'eazi-mascot.png'), req.file.buffer);
-      fsSync.writeFileSync(path.join(targetDir, 'eazi-avatar.png'), req.file.buffer);
+      fsSync.writeFileSync(path.join(targetDir, 'eazi-mascot.png'), mBuf);
+      fsSync.writeFileSync(path.join(targetDir, 'eazi-avatar.png'), mBuf);
       return res.json({ success: true, url: isServerless ? '/uploads/eazi-mascot.png' : '/eazi-mascot.png' });
     } catch (e: any) {
       console.error('Mascot upload error:', e);

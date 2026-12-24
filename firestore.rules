@@ -96,7 +96,7 @@ service cloud.firestore {
     function isValidShopPayload(data) {
       return data.keys().hasOnly([
           'id', 'name', 'ownerId', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
-          'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
+          'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
           'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
           'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt', 'pricing',
           'plan', 'subscription', 'businessPlusPrice', 'status', 'approvedAt', 'approvedBy',
@@ -121,6 +121,8 @@ service cloud.firestore {
         (!('upiId' in data) || data.upiId == null || (data.upiId is string && data.upiId.size() <= 120)) &&
         (!('upiName' in data) || data.upiName == null || (data.upiName is string && data.upiName.size() <= 160)) &&
         (!('upiEnabled' in data) || data.upiEnabled is bool) &&
+        (!('nameboardImage' in data) || data.nameboardImage == null || (data.nameboardImage is string && data.nameboardImage.size() <= 250000)) &&
+        (!('referralCode' in data) || data.referralCode == null || (data.referralCode is string && data.referralCode.size() <= 32 && data.referralCode.matches('^[A-Za-z0-9_-]*$'))) &&
         (!('razorpayKeyId' in data) || data.razorpayKeyId == null || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 80)) &&
         (!('hasConfiguredRazorpay' in data) || data.hasConfiguredRazorpay is bool) &&
         (!('isOpen' in data) || data.isOpen is bool) &&
@@ -556,7 +558,7 @@ service cloud.firestore {
           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
-            'mapLink', 'location', 'services', 'coverImage', 'logo', 'paperSizes', 'printers',
+            'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
             'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
             'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
             'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',

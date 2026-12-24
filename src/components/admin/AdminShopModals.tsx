@@ -55,6 +55,8 @@ export function AdminShopDetailsModal({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [referralCode, setReferralCode] = useState('');
+  const [showFullNameboard, setShowFullNameboard] = useState(false);
   const [address, setAddress] = useState('');
   const [city, setCity] = useState('');
   const [district, setDistrict] = useState('');
@@ -88,6 +90,8 @@ export function AdminShopDetailsModal({
     setName(shop.name || '');
     setEmail(shop.email || '');
     setPhone(shop.phone || '');
+    setReferralCode(shop.referralCode ? String(shop.referralCode).toUpperCase() : '');
+    setShowFullNameboard(false);
     setAddress(shop.address || '');
     setCity(shop.city || '');
     setDistrict(shop.district || '');
@@ -185,6 +189,7 @@ export function AdminShopDetailsModal({
         name: name.trim(),
         email: email.trim(),
         phone: phone.trim(),
+        referralCode: referralCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32),
         address: address.trim(),
         city: city.trim(),
         district: district.trim(),
@@ -447,6 +452,63 @@ export function AdminShopDetailsModal({
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 outline-none font-semibold text-slate-900"
                 />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="font-bold text-slate-700">Referral Code</label>
+                  {referralCode && (
+                    <button
+                      type="button"
+                      onClick={() => copyValue('ref', referralCode)}
+                      className="text-[11px] text-indigo-600 hover:text-indigo-800 font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'ref' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>Copy</span>
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  maxLength={32}
+                  value={referralCode}
+                  onChange={(e) =>
+                    setReferralCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32))
+                  }
+                  placeholder="No referral code entered"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:border-indigo-500 outline-none font-mono text-xs font-bold uppercase text-emerald-700"
+                />
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="font-bold text-slate-700">Shop Nameboard Photo</label>
+                  {shop.nameboardImage && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullNameboard((v) => !v)}
+                      className="text-[11px] text-indigo-600 hover:text-indigo-800 font-bold cursor-pointer"
+                    >
+                      {showFullNameboard ? 'Collapse' : 'View Larger'}
+                    </button>
+                  )}
+                </div>
+                {shop.nameboardImage ? (
+                  <img
+                    src={shop.nameboardImage}
+                    alt={`${shop.name} nameboard`}
+                    onClick={() => setShowFullNameboard((v) => !v)}
+                    className={`w-full rounded-lg border border-slate-200 bg-white cursor-pointer transition-all ${
+                      showFullNameboard ? 'max-h-72 object-contain' : 'h-16 object-cover'
+                    }`}
+                  />
+                ) : (
+                  <p className="text-[11px] text-slate-400 py-4 text-center bg-white border border-dashed border-slate-200 rounded-lg">
+                    Not uploaded yet
+                  </p>
+                )}
               </div>
             </div>
           </div>

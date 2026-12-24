@@ -756,7 +756,11 @@ export function ProductDetails({ user }: { user: User | null }) {
                       <input
                         type="file"
                         className="hidden"
-                        accept={isPassportPhoto ? 'image/*' : 'image/*,.pdf'}
+                        accept={
+                          isPassportPhoto
+                            ? '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
+                            : '.jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf'
+                        }
                         onChange={(e) => {
                           const file = e.target.files?.[0];
                           if (file) handleFileUpload('primary_attachment', isPassportPhoto ? 'Passport Photo' : 'Card Artwork', file);
