@@ -1,251 +1,250 @@
-/*! jscanify v1.4.0 | (c) ColonelParrot and other contributors | MIT License */
+/*! jscanify v1.4.3-hardened | (c) ColonelParrot and other contributors | MIT License */
 
-/**
- * Calculates distance between two points. Each point must have `x` and `y` property
- * @param {*} p1 point 1
- * @param {*} p2 point 2
- * @returns distance between two points
- */
 function distance(p1, p2) {
   return Math.hypot(p1.x - p2.x, p1.y - p2.y);
 }
 
+function getCv() {
+  return typeof window !== 'undefined' ? window.cv : null;
+}
+
 export default class jscanify {
-  constructor() { }
+  constructor() {}
 
   /**
-   * Finds the contour of the paper within the image
-   * @param {*} img image to process (cv.Mat)
-   * @returns the biggest contour inside the image
+   * Finds the largest paper/card contour within an OpenCV Mat.
+   * Frees every intermediate WASM Mat to prevent memory leaks.
+   * @param {*} img cv.Mat image to process
+   * @returns largest contour cv.Mat (caller MUST .delete()) or null
    */
   findPaperContour(img) {
-    const cv = (typeof window !== 'undefined' ? window.cv : null);
-    if (!cv) return null;
+    const cv = getCv();
+    if (!cv || !img) return null;
 
-    const imgGray = new cv.Mat();
-    cv.Canny(img, imgGray, 50, 200);
-
+    const imgCanny = new cv.Mat();
     const imgBlur = new cv.Mat();
-    cv.GaussianBlur(
-      imgGray,
-      imgBlur,
-      new cv.Size(3, 3),
-      0,
-      0,
-      cv.BORDER_DEFAULT
-    );
-
     const imgThresh = new cv.Mat();
-    cv.threshold(
-      imgBlur,
-      imgThresh,
-      0,
-      255,
-      cv.THRESH_OTSU
-    );
+    const contours = new cv.MatVector();
+    const hierarchy = new cv.Mat();
+    let maxContour = null;
 
-    let contours = new cv.MatVector();
-    let hierarchy = new cv.Mat();
+    try {
+      cv.Canny(img, imgCanny, 50, 200);
+      cv.GaussianBlur(
+        imgCanny,
+        imgBlur,
+        new cv.Size(3, 3),
+        0,
+        0,
+        cv.BORDER_DEFAULT
+      );
+      cv.threshold(imgBlur, imgThresh, 0, 255, cv.THRESH_OTSU);
 
-    cv.findContours(
-      imgThresh,
-      contours,
-      hierarchy,
-      cv.RETR_CCOMP,
-      cv.CHAIN_APPROX_SIMPLE
-    );
+      cv.findContours(
+        imgThresh,
+        contours,
+        hierarchy,
+        cv.RETR_CCOMP,
+        cv.CHAIN_APPROX_SIMPLE
+      );
 
-    let maxArea = 0;
-    let maxContourIndex = -1;
-    for (let i = 0; i < contours.size(); ++i) {
-      let contourArea = cv.contourArea(contours.get(i));
-      if (contourArea > maxArea) {
-        maxArea = contourArea;
-        maxContourIndex = i;
+      let maxArea = 0;
+      let maxContourIndex = -1;
+      const count = contours.size();
+      for (let i = 0; i < count; ++i) {
+        const c = contours.get(i);
+        const contourArea = cv.contourArea(c);
+        if (contourArea > maxArea) {
+          maxArea = contourArea;
+          maxContourIndex = i;
+        }
+        c.delete();
       }
+
+      if (maxContourIndex >= 0) {
+        maxContour = contours.get(maxContourIndex);
+      }
+    } finally {
+      imgCanny.delete();
+      imgBlur.delete();
+      imgThresh.delete();
+      contours.delete();
+      hierarchy.delete();
     }
 
-    const maxContour =
-      maxContourIndex >= 0 ?
-        contours.get(maxContourIndex) :
-        null;
-
-    imgGray.delete();
-    imgBlur.delete();
-    imgThresh.delete();
-    contours.delete();
-    hierarchy.delete();
     return maxContour;
   }
 
-  /**
-   * Highlights the paper detected inside the image.
-   * @param {*} image image to process
-   * @param {*} options options for highlighting. Accepts `color` and `thickness` parameter
-   * @returns `HTMLCanvasElement` with original image and paper highlighted
-   */
   highlightPaper(image, options) {
-    const cv = (typeof window !== 'undefined' ? window.cv : null);
-    if (!cv) return null;
+    const cv = getCv();
+    if (!cv || !image) return null;
 
-    options = options || {};
-    options.color = options.color || "orange";
-    options.thickness = options.thickness || 10;
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
+    const opts = options || {};
+    const color = opts.color || 'orange';
+    const thickness = opts.thickness || 10;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
     const img = cv.imread(image);
+    let maxContour = null;
 
-    const maxContour = this.findPaperContour(img);
-    cv.imshow(canvas, img);
-    if (maxContour) {
+    try {
+      maxContour = this.findPaperContour(img);
+      cv.imshow(canvas, img);
+      if (maxContour && ctx) {
+        const {
+          topLeftCorner,
+          topRightCorner,
+          bottomLeftCorner,
+          bottomRightCorner,
+        } = this.getCornerPoints(maxContour, img);
+
+        if (
+          topLeftCorner &&
+          topRightCorner &&
+          bottomLeftCorner &&
+          bottomRightCorner
+        ) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = thickness;
+          ctx.beginPath();
+          ctx.moveTo(topLeftCorner.x, topLeftCorner.y);
+          ctx.lineTo(topRightCorner.x, topRightCorner.y);
+          ctx.lineTo(bottomRightCorner.x, bottomRightCorner.y);
+          ctx.lineTo(bottomLeftCorner.x, bottomLeftCorner.y);
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+    } finally {
+      if (maxContour) maxContour.delete();
+      img.delete();
+    }
+    return canvas;
+  }
+
+  extractPaper(image, resultWidth, resultHeight, cornerPoints) {
+    const cv = getCv();
+    if (!cv || !image) return null;
+
+    const canvas = document.createElement('canvas');
+    const img = cv.imread(image);
+    let maxContour = null;
+    let warpedDst = null;
+    let srcTri = null;
+    let dstTri = null;
+    let M = null;
+
+    try {
+      maxContour = cornerPoints ? null : this.findPaperContour(img);
+      if (maxContour == null && !cornerPoints) {
+        return null;
+      }
+
       const {
         topLeftCorner,
         topRightCorner,
         bottomLeftCorner,
         bottomRightCorner,
-      } = this.getCornerPoints(maxContour, img);
+      } = cornerPoints || this.getCornerPoints(maxContour, img);
 
       if (
-        topLeftCorner &&
-        topRightCorner &&
-        bottomLeftCorner &&
-        bottomRightCorner
+        !topLeftCorner ||
+        !topRightCorner ||
+        !bottomLeftCorner ||
+        !bottomRightCorner
       ) {
-        ctx.strokeStyle = options.color;
-        ctx.lineWidth = options.thickness;
-        ctx.beginPath();
-        ctx.moveTo(...Object.values(topLeftCorner));
-        ctx.lineTo(...Object.values(topRightCorner));
-        ctx.lineTo(...Object.values(bottomRightCorner));
-        ctx.lineTo(...Object.values(bottomLeftCorner));
-        ctx.lineTo(...Object.values(topLeftCorner));
-        ctx.stroke();
+        return null;
       }
-    }
 
-    img.delete();
-    return canvas;
+      warpedDst = new cv.Mat();
+      const dsize = new cv.Size(resultWidth, resultHeight);
+      srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+        topLeftCorner.x,
+        topLeftCorner.y,
+        topRightCorner.x,
+        topRightCorner.y,
+        bottomLeftCorner.x,
+        bottomLeftCorner.y,
+        bottomRightCorner.x,
+        bottomRightCorner.y,
+      ]);
+      dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+        0,
+        0,
+        resultWidth,
+        0,
+        0,
+        resultHeight,
+        resultWidth,
+        resultHeight,
+      ]);
+
+      M = cv.getPerspectiveTransform(srcTri, dstTri);
+      cv.warpPerspective(
+        img,
+        warpedDst,
+        M,
+        dsize,
+        cv.INTER_CUBIC,
+        cv.BORDER_REPLICATE,
+        new cv.Scalar()
+      );
+
+      cv.imshow(canvas, warpedDst);
+      return canvas;
+    } finally {
+      if (maxContour) maxContour.delete();
+      if (srcTri) srcTri.delete();
+      if (dstTri) dstTri.delete();
+      if (M) M.delete();
+      if (warpedDst) warpedDst.delete();
+      img.delete();
+    }
   }
 
-  /**
-   * Extracts and undistorts the image detected within the frame.
-   * 
-   * Returns `null` if no paper is detected.
-   *  
-   * @param {*} image image to process
-   * @param {*} resultWidth desired result paper width
-   * @param {*} resultHeight desired result paper height
-   * @param {*} cornerPoints optional custom corner points, in case automatic corner points are incorrect
-   * @returns `HTMLCanvasElement` containing undistorted image
-   */
-  extractPaper(image, resultWidth, resultHeight, cornerPoints) {
-    const cv = (typeof window !== 'undefined' ? window.cv : null);
-    if (!cv) return null;
-
-    const canvas = document.createElement("canvas");
-    const img = cv.imread(image);
-    const maxContour = cornerPoints ? null : this.findPaperContour(img);
-
-    if(maxContour == null && cornerPoints === undefined){
-      return null;
-    }
-
-    const {
-      topLeftCorner,
-      topRightCorner,
-      bottomLeftCorner,
-      bottomRightCorner,
-    } = cornerPoints || this.getCornerPoints(maxContour, img);
-    let warpedDst = new cv.Mat();
-
-    let dsize = new cv.Size(resultWidth, resultHeight);
-    let srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-      topLeftCorner.x,
-      topLeftCorner.y,
-      topRightCorner.x,
-      topRightCorner.y,
-      bottomLeftCorner.x,
-      bottomLeftCorner.y,
-      bottomRightCorner.x,
-      bottomRightCorner.y,
-    ]);
-
-    let dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-      0,
-      0,
-      resultWidth,
-      0,
-      0,
-      resultHeight,
-      resultWidth,
-      resultHeight,
-    ]);
-
-    let M = cv.getPerspectiveTransform(srcTri, dstTri);
-    cv.warpPerspective(
-      img,
-      warpedDst,
-      M,
-      dsize,
-      cv.INTER_LINEAR,
-      cv.BORDER_CONSTANT,
-      new cv.Scalar()
-    );
-
-    cv.imshow(canvas, warpedDst);
-
-    img.delete();
-    warpedDst.delete();
-    return canvas;
-  }
-
-  /**
-   * Calculates the corner points of a contour.
-   * @param {*} contour contour from {@link findPaperContour}
-   * @returns object with properties `topLeftCorner`, `topRightCorner`, `bottomLeftCorner`, `bottomRightCorner`, each with `x` and `y` property
-   */
   getCornerPoints(contour) {
-    const cv = (typeof window !== 'undefined' ? window.cv : null);
-    if (!cv) return { topLeftCorner: null, topRightCorner: null, bottomLeftCorner: null, bottomRightCorner: null };
+    const cv = getCv();
+    if (!cv || !contour) {
+      return {
+        topLeftCorner: null,
+        topRightCorner: null,
+        bottomLeftCorner: null,
+        bottomRightCorner: null,
+      };
+    }
 
-    let rect = cv.minAreaRect(contour);
+    const rect = cv.minAreaRect(contour);
     const center = rect.center;
 
-    let topLeftCorner;
+    let topLeftCorner = null;
     let topLeftCornerDist = 0;
-
-    let topRightCorner;
+    let topRightCorner = null;
     let topRightCornerDist = 0;
-
-    let bottomLeftCorner;
+    let bottomLeftCorner = null;
     let bottomLeftCornerDist = 0;
-
-    let bottomRightCorner;
+    let bottomRightCorner = null;
     let bottomRightCornerDist = 0;
 
-    for (let i = 0; i < contour.data32S.length; i += 2) {
-      const point = { x: contour.data32S[i], y: contour.data32S[i + 1] };
+    const data = contour.data32S;
+    for (let i = 0; i < data.length; i += 2) {
+      const point = { x: data[i], y: data[i + 1] };
       const dist = distance(point, center);
       if (point.x < center.x && point.y < center.y) {
-        // top left
         if (dist > topLeftCornerDist) {
           topLeftCorner = point;
           topLeftCornerDist = dist;
         }
       } else if (point.x > center.x && point.y < center.y) {
-        // top right
         if (dist > topRightCornerDist) {
           topRightCorner = point;
           topRightCornerDist = dist;
         }
       } else if (point.x < center.x && point.y > center.y) {
-        // bottom left
         if (dist > bottomLeftCornerDist) {
           bottomLeftCorner = point;
           bottomLeftCornerDist = dist;
         }
       } else if (point.x > center.x && point.y > center.y) {
-        // bottom right
         if (dist > bottomRightCornerDist) {
           bottomRightCorner = point;
           bottomRightCornerDist = dist;

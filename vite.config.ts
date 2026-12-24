@@ -20,11 +20,15 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      exclude: ['jscanify'],
+    },
     build: {
       rollupOptions: {
         output: {
           manualChunks(id) {
             if (!id.includes('node_modules')) return;
+            if (id.includes('@techstark/opencv-js')) return 'vendor-opencv';
             if (id.includes('firebase')) return 'vendor-firebase';
             if (id.includes('pdfjs-dist')) return 'vendor-pdfjs';
             if (id.includes('pdf-lib')) return 'vendor-pdflib';

@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ArrowLeft, Upload, Download, ScanLine, CheckCircle2, Smartphone, Crop as CropIcon } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { PerspectiveCrop } from './PerspectiveCrop';
+import { preloadDocumentScanner } from '../utils/documentScanner';
 
 export function SmartIDPrintTool({ onBack }: { onBack: () => void }) {
   const [frontImage, setFrontImage] = useState<string | null>(null);
@@ -12,6 +13,10 @@ export function SmartIDPrintTool({ onBack }: { onBack: () => void }) {
   const [croppedBack, setCroppedBack] = useState<string | null>(null);
 
   const [processingStatus, setProcessingStatus] = useState<string>('');
+
+  useEffect(() => {
+    preloadDocumentScanner();
+  }, []);
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>, side: 'front' | 'back') => {
     if (e.target.files && e.target.files[0]) {
@@ -48,15 +53,8 @@ export function SmartIDPrintTool({ onBack }: { onBack: () => void }) {
   };
 
   const startFinalProcessing = () => {
-    setStep('processing');
-    setProcessingStatus('Enhancing image quality...');
-    
-    setTimeout(() => {
-      setProcessingStatus('Aligning to A4 sheet standard dimensions...');
-      setTimeout(() => {
-        setStep('result');
-      }, 1000);
-    }, 1000);
+    setProcessingStatus('');
+    setStep('result');
   };
 
   const generatePDF = () => {
@@ -119,7 +117,7 @@ export function SmartIDPrintTool({ onBack }: { onBack: () => void }) {
                       <span className="text-xs text-slate-400 mt-1">JPEG, PNG</span>
                     </>
                   )}
-                  <input type="file" className="hidden" accept="image/*" onChange={(e) => handleImageUpload(e, 'front')} />
+                  <input type="file" className="hidden" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" onChange={(e) => handleImageUpload(e, 'front')} />
                 </label>
               </div>
 
@@ -141,7 +139,7 @@ export function SmartIDPrintTool({ onBack }: { onBack: () => void }) {
                       <span className="text-xs text-slate-400 mt-1">JPEG, PNG (Optional)</span>
                     </>
                   )}
-                  <input type="file" className="hidden" accept="image/*" onChange={(e) => handleImageUpload(e, 'back')} />
+                  <input type="file" className="hidden" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" onChange={(e) => handleImageUpload(e, 'back')} />
                 </label>
               </div>
             </div>

@@ -1,60 +1,46 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { trackToolOpen } from '../services/analyticsService';
 import { ToolsLayout, ToolCategory } from './ToolsLayout';
-import { MergePDFTool, SplitPDFTool } from '../components/PDFTools';
-import { SmartIDPrintTool } from '../components/SmartIDPrintTool';
-import { QuickReceiptTool } from '../components/QuickReceiptTool';
-import {
-  QRGeneratorTool,
-  BarcodeGeneratorTool,
-  ImageToPDFTool,
-  RotatePDFTool,
-  WatermarkPDFTool,
-  CompressPDFTool,
-  ImageCompressorTool,
-  PassportPhotoTool,
-  DigitalSignatureTool,
-} from '../components/OtherTools';
-import { CVBuilderTool } from '../components/CVBuilderTool';
-import { RemovePDFPasswordTool } from '../components/RemovePDFPasswordTool';
-import { DocumentScannerTool } from '../components/DocumentScannerTool';
-import { AIPassportImageMaker } from '../components/AIPassportImageMaker';
 import { ATTIRE_CATALOG } from '../data/passportAttireCatalog';
-import {
-  PdfToImageTool,
-  OrganizePdfTool,
-  PdfPageNumbersTool,
-  PdfNupTool,
-  PdfGrayscaleTool,
-  PdfToTextTool,
-} from '../components/JellyPdfTools';
-import {
-  ImageConverterResizerTool,
-  ImageEditorTool,
-  TextToPdfTool,
-  PrintSizeCalculatorTool,
-} from '../components/JellyImageAndPrintTools';
-import {
-  BrowserPdfExtraTool,
-  BrowserPdfToolId,
-} from '../components/tools/BrowserPdfExtraTools';
-import {
-  BrowserImageExtraTool,
-  BrowserImageToolId,
-} from '../components/tools/BrowserImageExtraTools';
-import {
-  BrowserPrintCalculatorTool,
-  BrowserCalcToolId,
-} from '../components/tools/BrowserPrintCalculators';
-import {
-  BrowserPrintableGeneratorTool,
-  BrowserPrintableToolId,
-} from '../components/tools/BrowserPrintableGenerators';
-import {
-  BrowserTextAndColorTool,
-  BrowserDtpToolId,
-} from '../components/tools/BrowserTextAndColorTools';
+import type { BrowserPdfToolId } from '../components/tools/BrowserPdfExtraTools';
+import type { BrowserImageToolId } from '../components/tools/BrowserImageExtraTools';
+import type { BrowserCalcToolId } from '../components/tools/BrowserPrintCalculators';
+import type { BrowserPrintableToolId } from '../components/tools/BrowserPrintableGenerators';
+import type { BrowserDtpToolId } from '../components/tools/BrowserTextAndColorTools';
+
+const MergePDFTool = lazy(() => import('../components/PDFTools').then((m) => ({ default: m.MergePDFTool })));
+const SplitPDFTool = lazy(() => import('../components/PDFTools').then((m) => ({ default: m.SplitPDFTool })));
+const SmartIDPrintTool = lazy(() => import('../components/SmartIDPrintTool').then((m) => ({ default: m.SmartIDPrintTool })));
+const QuickReceiptTool = lazy(() => import('../components/QuickReceiptTool').then((m) => ({ default: m.QuickReceiptTool })));
+const QRGeneratorTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.QRGeneratorTool })));
+const BarcodeGeneratorTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.BarcodeGeneratorTool })));
+const ImageToPDFTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.ImageToPDFTool })));
+const RotatePDFTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.RotatePDFTool })));
+const WatermarkPDFTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.WatermarkPDFTool })));
+const CompressPDFTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.CompressPDFTool })));
+const ImageCompressorTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.ImageCompressorTool })));
+const PassportPhotoTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.PassportPhotoTool })));
+const DigitalSignatureTool = lazy(() => import('../components/OtherTools').then((m) => ({ default: m.DigitalSignatureTool })));
+const CVBuilderTool = lazy(() => import('../components/CVBuilderTool').then((m) => ({ default: m.CVBuilderTool })));
+const RemovePDFPasswordTool = lazy(() => import('../components/RemovePDFPasswordTool').then((m) => ({ default: m.RemovePDFPasswordTool })));
+const DocumentScannerTool = lazy(() => import('../components/DocumentScannerTool').then((m) => ({ default: m.DocumentScannerTool })));
+const AIPassportImageMaker = lazy(() => import('../components/AIPassportImageMaker').then((m) => ({ default: m.AIPassportImageMaker })));
+const PdfToImageTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.PdfToImageTool })));
+const OrganizePdfTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.OrganizePdfTool })));
+const PdfPageNumbersTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.PdfPageNumbersTool })));
+const PdfNupTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.PdfNupTool })));
+const PdfGrayscaleTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.PdfGrayscaleTool })));
+const PdfToTextTool = lazy(() => import('../components/JellyPdfTools').then((m) => ({ default: m.PdfToTextTool })));
+const ImageConverterResizerTool = lazy(() => import('../components/JellyImageAndPrintTools').then((m) => ({ default: m.ImageConverterResizerTool })));
+const ImageEditorTool = lazy(() => import('../components/JellyImageAndPrintTools').then((m) => ({ default: m.ImageEditorTool })));
+const TextToPdfTool = lazy(() => import('../components/JellyImageAndPrintTools').then((m) => ({ default: m.TextToPdfTool })));
+const PrintSizeCalculatorTool = lazy(() => import('../components/JellyImageAndPrintTools').then((m) => ({ default: m.PrintSizeCalculatorTool })));
+const BrowserPdfExtraTool = lazy(() => import('../components/tools/BrowserPdfExtraTools').then((m) => ({ default: m.BrowserPdfExtraTool })));
+const BrowserImageExtraTool = lazy(() => import('../components/tools/BrowserImageExtraTools').then((m) => ({ default: m.BrowserImageExtraTool })));
+const BrowserPrintCalculatorTool = lazy(() => import('../components/tools/BrowserPrintCalculators').then((m) => ({ default: m.BrowserPrintCalculatorTool })));
+const BrowserPrintableGeneratorTool = lazy(() => import('../components/tools/BrowserPrintableGenerators').then((m) => ({ default: m.BrowserPrintableGeneratorTool })));
+const BrowserTextAndColorTool = lazy(() => import('../components/tools/BrowserTextAndColorTools').then((m) => ({ default: m.BrowserTextAndColorTool })));
 import {
   Search,
   Layers,
@@ -400,6 +386,14 @@ export function Tools() {
         onCategoryChange={handleCategoryChange}
         counts={categoryCounts}
       >
+        <Suspense
+          fallback={
+            <div className="flex flex-col items-center justify-center py-20 gap-3 text-slate-500">
+              <div className="w-8 h-8 rounded-full border-2 border-slate-200 border-t-indigo-600 animate-spin" />
+              <span className="text-xs font-medium">Loading tool...</span>
+            </div>
+          }
+        >
         {engine.kind === 'pdf-extra' && (
           <div className="max-w-3xl mx-auto">
             <BrowserPdfExtraTool
@@ -519,6 +513,7 @@ export function Tools() {
             {activeTool === 'CV Builder' && <div className="max-w-7xl w-full mx-auto"><CVBuilderTool onBack={closeTool} /></div>}
           </>
         )}
+        </Suspense>
       </ToolsLayout>
     );
   }

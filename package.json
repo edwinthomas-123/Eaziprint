@@ -17,10 +17,12 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@mediapipe/tasks-vision": "^1.5.0",
+    "@techstark/opencv-js": "^5.0.0-release.1",
     "adm-zip": "^0.5.18",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^12.15.0",
+    "jscanify": "^1.4.3",
     "multer": "^2.2.0",
     "nodemailer": "^10.0.14",
     "razorpay": "^2.9.8",

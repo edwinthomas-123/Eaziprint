@@ -7,6 +7,7 @@ import {
 import { PerspectiveCrop } from './PerspectiveCrop';
 import { jsPDF } from 'jspdf';
 import { PrintSettings } from '../types';
+import { detectDocumentQuadSync, preloadDocumentScanner, type Quad } from '../utils/documentScanner';
 
 interface IDCardPrintWorkflowProps {
   onComplete: (file: File, previewUrl: string, settings: Partial<PrintSettings>) => void;
@@ -28,8 +29,10 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraSide, setCameraSide] = useState<'front' | 'back'>('front');
   const videoRef = useRef<HTMLVideoElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [liveEdgeDetected, setLiveEdgeDetected] = useState<boolean>(false);
 
   // Layout mode: 'stacked' (Front on top, Back below on top-left) or 'side-by-side' (Front and Back side by side on top-left)
   const [layoutMode, setLayoutMode] = useState<'stacked' | 'side-by-side'>('stacked');
@@ -73,10 +76,108 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
   };
 
   useEffect(() => {
+    preloadDocumentScanner();
     return () => {
       stopCamera();
     };
   }, []);
+
+  // Throttled (~8 FPS) live ID card edge detection overlay inside camera viewfinder
+  useEffect(() => {
+    if (!cameraActive) {
+      setLiveEdgeDetected(false);
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let lastDetectTime = 0;
+
+    const drawQuadOverlay = (
+      ctx: CanvasRenderingContext2D,
+      canvasW: number,
+      canvasH: number,
+      videoW: number,
+      videoH: number,
+      points: Quad,
+      found: boolean
+    ) => {
+      ctx.clearRect(0, 0, canvasW, canvasH);
+      if (!found) return;
+
+      // Match video object-cover mapping onto canvas
+      const scale = Math.max(canvasW / videoW, canvasH / videoH);
+      const offsetX = (canvasW - videoW * scale) / 2;
+      const offsetY = (canvasH - videoH * scale) / 2;
+      const mapped = points.map((p) => ({
+        x: p.x * scale + offsetX,
+        y: p.y * scale + offsetY,
+      }));
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(mapped[0].x, mapped[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(mapped[i].x, mapped[i].y);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 3;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      for (const pt of mapped) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = '#10b981';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    const loop = (now: number) => {
+      if (cancelled) return;
+      const video = videoRef.current;
+      const overlay = overlayCanvasRef.current;
+      if (
+        video &&
+        overlay &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0 &&
+        now - lastDetectTime >= 125
+      ) {
+        lastDetectTime = now;
+        const rect = overlay.getBoundingClientRect();
+        const cw = Math.max(1, Math.round(rect.width));
+        const ch = Math.max(1, Math.round(rect.height));
+        if (overlay.width !== cw || overlay.height !== ch) {
+          overlay.width = cw;
+          overlay.height = ch;
+        }
+        const ctx = overlay.getContext('2d');
+        if (ctx) {
+          const res = detectDocumentQuadSync(video, { mode: 'idcard', maxDetectDim: 480 });
+          if (res) {
+            drawQuadOverlay(ctx, cw, ch, video.videoWidth, video.videoHeight, res.points, res.found);
+            setLiveEdgeDetected((prev) => (prev !== res.found ? res.found : prev));
+          } else {
+            ctx.clearRect(0, 0, cw, ch);
+          }
+        }
+      }
+      rafId = requestAnimationFrame(loop);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [cameraActive]);
 
   // Capture frame from active camera stream
   const capturePhoto = () => {
@@ -150,6 +251,11 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     frontImg.crossOrigin = 'anonymous';
     frontImg.src = frontImgSrc;
 
+    frontImg.onerror = () => {
+      console.error('Failed to load cropped front ID image for A4 layout');
+      setGeneratingA4(false);
+    };
+
     frontImg.onload = () => {
       const onAllImagesLoaded = (backImg: HTMLImageElement | null) => {
         // High resolution A4 sheet:
@@ -158,7 +264,10 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
         canvas.width = 2100;
         canvas.height = 2970;
         const ctx = canvas.getContext('2d');
-        if (!ctx) return;
+        if (!ctx) {
+          setGeneratingA4(false);
+          return;
+        }
 
         // Clean white paper background
         ctx.fillStyle = '#FFFFFF';
@@ -275,6 +384,10 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
         backImg.crossOrigin = 'anonymous';
         backImg.src = backImgSrc;
         backImg.onload = () => onAllImagesLoaded(backImg);
+        backImg.onerror = () => {
+          console.error('Failed to load cropped back ID image for A4 layout');
+          onAllImagesLoaded(null);
+        };
       } else {
         onAllImagesLoaded(null);
       }
@@ -452,15 +565,25 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
                 muted 
                 className="w-full h-full object-cover"
               />
+              <canvas
+                ref={overlayCanvasRef}
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              />
 
               {/* Card Bounding Frame Guide with Rounded Corners */}
-              <div className="absolute inset-8 sm:inset-12 border-2 border-indigo-400/90 rounded-2xl pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.4)] flex flex-col justify-between p-3">
+              <div className={`absolute inset-8 sm:inset-12 border-2 rounded-2xl pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.38)] flex flex-col justify-between p-3 transition-colors ${
+                liveEdgeDetected ? 'border-emerald-400/90' : 'border-indigo-400/70'
+              }`}>
                 <div className="flex justify-between items-center text-[10px] font-bold text-indigo-200 tracking-wider uppercase">
-                  <span>Align card edges</span>
-                  <span className="bg-indigo-600/80 text-white px-2 py-0.5 rounded-full">{cameraSide.toUpperCase()}</span>
+                  <span className={liveEdgeDetected ? 'text-emerald-300' : ''}>
+                    {liveEdgeDetected ? 'Card edges locked' : 'Align card edges'}
+                  </span>
+                  <span className={`text-white px-2 py-0.5 rounded-full ${liveEdgeDetected ? 'bg-emerald-600/90' : 'bg-indigo-600/80'}`}>
+                    {cameraSide.toUpperCase()}
+                  </span>
                 </div>
                 <div className="text-center text-[11px] font-medium text-white/80">
-                  Hold steady on a dark surface for best edge detection
+                  {liveEdgeDetected ? 'Hold steady and tap shutter' : 'Place on a dark flat surface for instant detection'}
                 </div>
               </div>
             </div>
@@ -543,7 +666,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
                 </span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                   className="hidden"
                   onChange={(e) => handleFileInput(e, 'front')}
                 />
@@ -620,7 +743,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
                 </span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                   className="hidden"
                   onChange={(e) => handleFileInput(e, 'back')}
                 />

@@ -5,9 +5,15 @@ import {
   RotateCw, Crop, Shield, HelpCircle, CheckCircle2, Zap, X
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import jscanify from '../utils/jscanify';
 import { jsPDF } from 'jspdf';
 import { PerspectiveCrop } from './PerspectiveCrop';
+import {
+  applyScanFilterToCanvas,
+  autoExtractDocument,
+  detectDocumentQuadSync,
+  loadDocumentScanner,
+  type Quad,
+} from '../utils/documentScanner';
 
 export interface DocumentScannerToolProps {
   onBack?: () => void;
@@ -52,14 +58,16 @@ export function DocumentScannerTool({
   const [adaptiveBlockSize, setAdaptiveBlockSize] = useState<number>(21);
   const [adaptiveC, setAdaptiveC] = useState<number>(15);
   
+  const [removeShadows, setRemoveShadows] = useState<boolean>(true);
+  const [liveEdgeDetected, setLiveEdgeDetected] = useState<boolean>(false);
+
   // Torch/flashlight state
   const [torchOn, setTorchOn] = useState<boolean>(false);
   const [hasTorch, setHasTorch] = useState<boolean>(false);
   const [isProcessingUpload, setIsProcessingUpload] = useState<boolean>(false);
-  
+
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const scannerRef = useRef<any>(null);
   const requestRef = useRef<number | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -68,63 +76,27 @@ export function DocumentScannerTool({
   };
 
   useEffect(() => {
-    // Load OpenCV
-    if ((window as any).cv && (window as any).cv.Mat) {
-      setIsCvLoaded(true);
-      return;
-    }
-
-    // Set Module BEFORE script appends
-    (window as any).Module = {
-      onRuntimeInitialized: () => {
-        setIsCvLoaded(true);
-      }
-    };
-
-    let script = document.getElementById('opencv-script') as HTMLScriptElement;
-    if (!script) {
-      script = document.createElement('script');
-      script.id = 'opencv-script';
-      script.src = 'https://docs.opencv.org/4.7.0/opencv.js';
-      script.async = true;
-      document.body.appendChild(script);
-    }
-
-    const handleLoad = () => {
-      if ((window as any).cv && (window as any).cv.Mat) {
-        setIsCvLoaded(true);
-      }
-    };
-
-    script.addEventListener('load', handleLoad);
-
+    let active = true;
+    loadDocumentScanner().finally(() => {
+      if (active) setIsCvLoaded(true);
+    });
     return () => {
-      script.removeEventListener('load', handleLoad);
+      active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (isCvLoaded && !scannerRef.current) {
-      try {
-        scannerRef.current = new jscanify();
-      } catch (err) {
-        console.warn("Scanner initialization:", err);
-      }
-    }
-  }, [isCvLoaded]);
 
   // Load initial image if passed as prop
   useEffect(() => {
     if (initialImage && isCvLoaded) {
-      handleProcessImageSrc(initialImage);
+      void handleProcessImageSrc(initialImage);
     }
   }, [initialImage, isCvLoaded]);
 
-  const handleProcessImageSrc = (src: string) => {
+  const handleProcessImageSrc = async (src: string) => {
     setIsProcessingUpload(true);
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    img.onload = async () => {
       const tempCanvas = document.createElement('canvas');
       tempCanvas.width = img.naturalWidth || img.width;
       tempCanvas.height = img.naturalHeight || img.height;
@@ -137,24 +109,14 @@ export function DocumentScannerTool({
       setRawSourceCanvas(tempCanvas);
       setManualCropSource(src);
 
-      // Attempt automatic document paper extraction
       try {
-        if (scannerRef.current) {
-          const isLandscape = tempCanvas.width > tempCanvas.height;
-          const targetW = isLandscape ? 1123 : 794;
-          const targetH = isLandscape ? 794 : 1123;
-          const extracted = scannerRef.current.extractPaper(tempCanvas, targetW, targetH);
-          if (extracted) {
-            setCapturedCanvas(extracted);
-            toast.success('Document boundaries automatically detected & straightened!');
-          } else {
-            setCapturedCanvas(tempCanvas);
-          }
-        } else {
-          setCapturedCanvas(tempCanvas);
+        const result = await autoExtractDocument(tempCanvas, 'document');
+        setCapturedCanvas(result.canvas);
+        if (result.detected) {
+          toast.success('Document edges detected & straightened!');
         }
       } catch (e) {
-        console.warn("Auto paper extraction fallback to original:", e);
+        console.warn('Auto paper extraction fallback to original:', e);
         setCapturedCanvas(tempCanvas);
       } finally {
         setIsProcessingUpload(false);
@@ -222,90 +184,144 @@ export function DocumentScannerTool({
     };
   }, [stopCamera]);
 
-  // Video processing loop for live contour highlighting (WhatsApp Scanner style)
-  const processVideo = useCallback(() => {
-    if (!videoRef.current || !canvasRef.current || !stream) {
-      requestRef.current = requestAnimationFrame(processVideo);
+  // Attach stream whenever the video element mounts
+  useEffect(() => {
+    if (stream && videoRef.current && videoRef.current.srcObject !== stream) {
+      videoRef.current.srcObject = stream;
+      void videoRef.current.play().catch(() => {});
+    }
+  }, [stream]);
+
+  // Throttled (~8 FPS) transparent overlay canvas with crisp green document contour
+  useEffect(() => {
+    if (!stream || !isCvLoaded) {
+      setLiveEdgeDetected(false);
       return;
     }
 
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    
-    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        
-        if (scannerRef.current) {
-          try {
-            const highlightedCanvas = scannerRef.current.highlightPaper(canvas);
-            if (highlightedCanvas) {
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
-              ctx.drawImage(highlightedCanvas, 0, 0);
-            }
-          } catch (e) {
-            // Ignore frame-by-frame highlight calculation lapses
+    let cancelled = false;
+    let lastDetectTime = 0;
+
+    const drawQuad = (
+      ctx: CanvasRenderingContext2D,
+      canvasW: number,
+      canvasH: number,
+      videoW: number,
+      videoH: number,
+      points: Quad,
+      found: boolean
+    ) => {
+      ctx.clearRect(0, 0, canvasW, canvasH);
+      if (!found) return;
+
+      // Match video object-contain scaling onto canvas
+      const scale = Math.min(canvasW / videoW, canvasH / videoH);
+      const offsetX = (canvasW - videoW * scale) / 2;
+      const offsetY = (canvasH - videoH * scale) / 2;
+      const mapped = points.map((p) => ({
+        x: p.x * scale + offsetX,
+        y: p.y * scale + offsetY,
+      }));
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(mapped[0].x, mapped[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(mapped[i].x, mapped[i].y);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 3;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      for (const pt of mapped) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = '#10b981';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const video = videoRef.current;
+      const overlay = canvasRef.current;
+
+      if (
+        video &&
+        overlay &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0 &&
+        now - lastDetectTime >= 125
+      ) {
+        lastDetectTime = now;
+        const rect = overlay.getBoundingClientRect();
+        const cw = Math.max(1, Math.round(rect.width));
+        const ch = Math.max(1, Math.round(rect.height));
+        if (overlay.width !== cw || overlay.height !== ch) {
+          overlay.width = cw;
+          overlay.height = ch;
+        }
+        const ctx = overlay.getContext('2d');
+        if (ctx) {
+          const result = detectDocumentQuadSync(video, { mode: 'document', maxDetectDim: 480 });
+          if (result) {
+            drawQuad(ctx, cw, ch, video.videoWidth, video.videoHeight, result.points, result.found);
+            setLiveEdgeDetected((prev) => (prev !== result.found ? result.found : prev));
+          } else {
+            ctx.clearRect(0, 0, cw, ch);
           }
         }
       }
-    }
 
-    requestRef.current = requestAnimationFrame(processVideo);
-  }, [stream]);
-
-  useEffect(() => {
-    if (stream && isCvLoaded) {
-      requestRef.current = requestAnimationFrame(processVideo);
-    }
-    return () => {
-      if (requestRef.current) {
-        cancelAnimationFrame(requestRef.current);
-      }
+      requestRef.current = requestAnimationFrame(tick);
     };
-  }, [stream, isCvLoaded, processVideo]);
 
-  const capturePhoto = () => {
+    requestRef.current = requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      if (requestRef.current) cancelAnimationFrame(requestRef.current);
+    };
+  }, [stream, isCvLoaded]);
+
+  const capturePhoto = async () => {
     if (!videoRef.current) return;
-    
+
     const video = videoRef.current;
     if (video.videoWidth <= 0 || video.videoHeight <= 0) {
       toast.error('Video is not ready yet. Please hold steady.');
       return;
     }
-    
+
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = video.videoWidth;
     tempCanvas.height = video.videoHeight;
     const ctx = tempCanvas.getContext('2d');
     if (!ctx) return;
-    
+
     ctx.drawImage(video, 0, 0);
     setRawSourceCanvas(tempCanvas);
     setManualCropSource(tempCanvas.toDataURL('image/jpeg', 0.95));
-    
+    stopCamera();
+    setIsProcessingUpload(true);
+
     try {
-      if (scannerRef.current) {
-        const isLandscape = tempCanvas.width > tempCanvas.height;
-        const paperWidth = isLandscape ? 1123 : 794;
-        const paperHeight = isLandscape ? 794 : 1123;
-        const extractedCanvas = scannerRef.current.extractPaper(tempCanvas, paperWidth, paperHeight);
-        if (extractedCanvas) {
-          setCapturedCanvas(extractedCanvas);
-          toast.success('Document detected & cropped automatically!');
-        } else {
-          setCapturedCanvas(tempCanvas);
-        }
-      } else {
-        setCapturedCanvas(tempCanvas);
+      const result = await autoExtractDocument(tempCanvas, 'document');
+      setCapturedCanvas(result.canvas);
+      if (result.detected) {
+        toast.success('Document detected & cropped automatically!');
       }
-      stopCamera();
     } catch (e) {
       console.error(e);
       setCapturedCanvas(tempCanvas);
-      stopCamera();
+    } finally {
+      setIsProcessingUpload(false);
     }
   };
 
@@ -341,117 +357,38 @@ export function DocumentScannerTool({
     setCapturedCanvas(newCanvas);
   };
 
-  // Filter application
+  // Filter & LAB shadow removal application via shared OpenCV engine
   const applyFilter = useCallback(() => {
     if (!capturedCanvas || capturedCanvas.width <= 0 || capturedCanvas.height <= 0) return;
-    
-    const finalCanvas = document.createElement('canvas');
-    finalCanvas.width = capturedCanvas.width;
-    finalCanvas.height = capturedCanvas.height;
-    
-    let processed = false;
-    
-    // Try OpenCV.js for high-fidelity scanning and thresholding
-    if ((window as any).cv && (window as any).cv.Mat) {
-      try {
-        const cv = (window as any).cv;
-        let src = cv.imread(capturedCanvas);
-        let dst = new cv.Mat();
-        
-        if (filter === 'bw') {
-          // Grayscale
-          cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY, 0);
-          
-          if (thresholdMode === 'adaptive') {
-            let blockSize = Math.max(3, adaptiveBlockSize);
-            if (blockSize % 2 === 0) blockSize += 1;
-            
-            cv.adaptiveThreshold(
-              dst,
-              dst,
-              255,
-              cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-              cv.THRESH_BINARY,
-              blockSize,
-              adaptiveC
-            );
-          } else if (thresholdMode === 'otsu') {
-            cv.threshold(dst, dst, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-          } else {
-            cv.threshold(dst, dst, binaryThreshold, 255, cv.THRESH_BINARY);
-          }
-          
-          cv.cvtColor(dst, src, cv.COLOR_GRAY2RGBA, 0);
-          
-          if (contrast !== 1.0 || brightness !== 0) {
-            src.convertTo(src, -1, contrast, brightness);
-          }
-          
-          cv.imshow(finalCanvas, src);
-        } else if (filter === 'enhanced') {
-          src.convertTo(dst, -1, contrast, brightness);
-          cv.imshow(finalCanvas, dst);
-        } else {
-          src.convertTo(dst, -1, contrast, brightness);
-          cv.imshow(finalCanvas, dst);
-        }
-        
-        src.delete();
-        dst.delete();
-        processed = true;
-      } catch (e) {
-        console.warn('OpenCV processing fallback: ', e);
-      }
-    }
-    
-    // Fallback pixel manipulation
-    if (!processed) {
-      const ctx = finalCanvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(capturedCanvas, 0, 0);
-        try {
-          const imgData = ctx.getImageData(0, 0, finalCanvas.width, finalCanvas.height);
-          const data = imgData.data;
-          
-          if (filter === 'bw') {
-            for (let i = 0; i < data.length; i += 4) {
-              const r = data[i];
-              const g = data[i + 1];
-              const b = data[i + 2];
-              const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-              const pixelVal = gray >= binaryThreshold ? 255 : 0;
-              let adjusted = (pixelVal - 128) * contrast + 128 + brightness;
-              adjusted = Math.min(255, Math.max(0, adjusted));
-              data[i] = adjusted;
-              data[i + 1] = adjusted;
-              data[i + 2] = adjusted;
-            }
-            ctx.putImageData(imgData, 0, 0);
-          } else {
-            for (let i = 0; i < data.length; i += 4) {
-              for (let j = 0; j < 3; j++) {
-                let val = data[i + j];
-                let adjusted = (val - 128) * contrast + 128 + brightness;
-                adjusted = Math.min(255, Math.max(0, adjusted));
-                data[i + j] = adjusted;
-              }
-            }
-            ctx.putImageData(imgData, 0, 0);
-          }
-        } catch (err) {
-          ctx.drawImage(capturedCanvas, 0, 0);
-        }
-      }
-    }
-    
-    setPreviewUrl(finalCanvas.toDataURL('image/jpeg', 0.95));
-  }, [capturedCanvas, filter, contrast, brightness, thresholdMode, binaryThreshold, adaptiveBlockSize, adaptiveC]);
+
+    const processedCanvas = applyScanFilterToCanvas(capturedCanvas, {
+      mode: filter,
+      removeShadows: filter !== 'original' && removeShadows,
+      contrast,
+      brightness,
+      thresholdMode,
+      binaryThreshold,
+      adaptiveBlockSize,
+      adaptiveC,
+    });
+    setPreviewUrl(processedCanvas.toDataURL('image/jpeg', 0.95));
+  }, [
+    capturedCanvas,
+    filter,
+    removeShadows,
+    contrast,
+    brightness,
+    thresholdMode,
+    binaryThreshold,
+    adaptiveBlockSize,
+    adaptiveC,
+  ]);
 
   useEffect(() => {
     if (capturedCanvas) {
       applyFilter();
     }
-  }, [capturedCanvas, filter, contrast, brightness, thresholdMode, binaryThreshold, adaptiveBlockSize, adaptiveC, applyFilter]);
+  }, [capturedCanvas, applyFilter]);
 
   const resetCapture = () => {
     setCapturedCanvas(null);
@@ -529,8 +466,8 @@ export function DocumentScannerTool({
     
     const doc = iframe.contentWindow?.document || iframe.contentDocument;
     if (!doc) {
-      const win = window.open(previewUrl);
-      if (win) win.print();
+      iframe.remove();
+      toast.error('Unable to open print preview. Try saving as PDF instead.');
       return;
     }
     
@@ -601,10 +538,24 @@ export function DocumentScannerTool({
     }
   };
 
-  // Manual Crop Handler
+  // Manual Crop Handler — apply cropped perspective result directly (no double crop)
   const handleManualCropComplete = (croppedDataUrl: string) => {
     setShowManualCrop(false);
-    handleProcessImageSrc(croppedDataUrl);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0);
+        setCapturedCanvas(canvas);
+        toast.success('Document corners updated!');
+      }
+    };
+    img.onerror = () => toast.error('Could not apply adjusted corners.');
+    img.src = croppedDataUrl;
   };
 
   return (
@@ -664,6 +615,7 @@ export function DocumentScannerTool({
           <PerspectiveCrop
             imageSrc={manualCropSource}
             cardSideTitle="Scanned Document"
+            scanMode="document"
             onComplete={handleManualCropComplete}
             onCancel={() => setShowManualCrop(false)}
           />
@@ -714,7 +666,7 @@ export function DocumentScannerTool({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                   onChange={handleFileUpload}
                   className="hidden"
                 />
@@ -726,14 +678,16 @@ export function DocumentScannerTool({
           {stream && !previewUrl && (
             <div className="space-y-4">
               <div className="relative rounded-3xl overflow-hidden bg-black aspect-[3/4] sm:aspect-video flex items-center justify-center border border-slate-800 shadow-2xl">
-                <video ref={videoRef} autoPlay playsInline muted className="hidden" />
-                <canvas ref={canvasRef} className="w-full h-full object-contain" />
+                <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-contain" />
+                <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
                 
                 {/* Live Helper Overlay */}
                 <div className="absolute top-4 left-4 right-4 flex items-center justify-between pointer-events-none z-10">
-                  <span className="bg-black/60 text-white text-[11px] font-bold px-3 py-1 rounded-full backdrop-blur-md flex items-center gap-1.5 border border-white/20">
-                    <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                    Align document within frame
+                  <span className={`text-white text-[11px] font-bold px-3 py-1 rounded-full backdrop-blur-md flex items-center gap-1.5 border ${
+                    liveEdgeDetected ? 'bg-emerald-600/85 border-emerald-300/60' : 'bg-black/60 border-white/20'
+                  }`}>
+                    <Sparkles className={`w-3.5 h-3.5 ${liveEdgeDetected ? 'text-white' : 'text-emerald-400'}`} />
+                    {liveEdgeDetected ? 'Document locked — tap shutter' : 'Align document within frame'}
                   </span>
 
                   {hasTorch && (
@@ -750,11 +704,13 @@ export function DocumentScannerTool({
                   )}
                 </div>
 
-                <div className="absolute inset-8 sm:inset-14 border-2 border-emerald-400/80 rounded-2xl pointer-events-none flex flex-col items-center justify-center shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
-                  <div className="text-[10px] uppercase font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full mb-auto mt-2">
-                    Auto Detection Active
+                {!liveEdgeDetected && (
+                  <div className="absolute inset-8 sm:inset-14 border-2 border-dashed border-emerald-400/50 rounded-2xl pointer-events-none flex flex-col items-center justify-center">
+                    <div className="text-[10px] uppercase font-bold text-emerald-200 bg-emerald-950/75 px-2.5 py-0.5 rounded-full mb-auto mt-2">
+                      OpenCV Auto Detection Active
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
 
               {/* Shutter & Cancel */}
@@ -881,13 +837,21 @@ export function DocumentScannerTool({
 
               {/* Filter Selection Tabs */}
               <div className="bg-slate-50 p-4 rounded-3xl border border-slate-200/80 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-black text-slate-800 uppercase tracking-wider">
                     Scan Enhancement Mode
                   </label>
-                  <span className="text-[11px] text-slate-500 font-medium">
-                    Adjusts contrast & removes page shadows
-                  </span>
+                  {filter !== 'original' && (
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={removeShadows}
+                        onChange={(e) => setRemoveShadows(e.target.checked)}
+                        className="accent-emerald-600 w-4 h-4 rounded cursor-pointer"
+                      />
+                      Remove shadows
+                    </label>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
