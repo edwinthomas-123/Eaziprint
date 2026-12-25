@@ -1,0 +1,1151 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import toast from 'react-hot-toast';
+import {
+  Bot,
+  Check,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Send,
+  Trash2,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  updateDoc,
+} from 'firebase/firestore';
+import { db } from '../../firebase';
+import {
+  WaAutomationConfig,
+  WaEnquiryRule,
+  WaPartnerRecord,
+  downloadCsv,
+  isValidPartnerCode,
+  isValidUpiId,
+  normalizeWaPhoneClient,
+  sanitizeHttpUrl,
+} from '../../utils/whatsappUtils';
+
+interface Props {
+  getAdminHeaders: () => Promise<Record<string, string>>;
+}
+
+type InnerView = 'directory' | 'partner_flow' | 'enquiry_rules';
+
+const STEP_LABELS: Record<WaPartnerRecord['step'], string> = {
+  completed: 'Code Issued',
+  awaiting_details: 'Awaiting Details',
+  awaiting_area: 'Awaiting Area',
+  awaiting_name: 'Awaiting Name',
+  awaiting_upi: 'Awaiting UPI',
+};
+
+const SOURCE_LABELS: Record<string, string> = {
+  whatsapp_button: 'PARTNER UP button',
+  whatsapp_reply: 'WhatsApp reply',
+  admin_manual: 'Added manually',
+};
+
+function renderPreviewTemplate(
+  cfg: WaAutomationConfig,
+  sample: { name: string; area: string; upi: string; code: string }
+): string {
+  const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://eaziprints.com';
+  const comm =
+    (cfg.partnerCommissionInfo || '').trim() ||
+    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
+  return (cfg.partnerSuccessTemplate || '')
+    .replace(/\{\{\s*NAME\s*\}\}/gi, sample.name)
+    .replace(/\{\{\s*AREA\s*\}\}/gi, sample.area)
+    .replace(/\{\{\s*UPI\s*\}\}/gi, sample.upi)
+    .replace(/\{\{\s*CODE\s*\}\}/gi, sample.code)
+    .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
+    .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, comm);
+}
+
+export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
+  const [innerView, setInnerView] = useState<InnerView>('directory');
+  const [partners, setPartners] = useState<WaPartnerRecord[]>([]);
+  const [shopRefCounts, setShopRefCounts] = useState<Record<string, number>>({});
+  const [loading, setLoading] = useState(true);
+
+  const [config, setConfig] = useState<WaAutomationConfig | null>(null);
+  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [savingConfig, setSavingConfig] = useState(false);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'in_progress' | 'paused'>('all');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [resendingPhone, setResendingPhone] = useState<string | null>(null);
+  const [confirmDeletePhone, setConfirmDeletePhone] = useState<string | null>(null);
+
+  // Add / Edit Partner modal
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [editingPartner, setEditingPartner] = useState<WaPartnerRecord | null>(null);
+  const [formPhone, setFormPhone] = useState('');
+  const [formName, setFormName] = useState('');
+  const [formArea, setFormArea] = useState('');
+  const [formUpi, setFormUpi] = useState('');
+  const [formCode, setFormCode] = useState('');
+  const [formNotes, setFormNotes] = useState('');
+  const [formSendWa, setFormSendWa] = useState(true);
+  const [submittingPartner, setSubmittingPartner] = useState(false);
+
+  const loadPartnersAndShops = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [partnerSnap, shopSnap] = await Promise.all([
+        getDocs(query(collection(db, 'wa_partners'), orderBy('updatedAt', 'desc'), limit(1000))),
+        getDocs(query(collection(db, 'shops'), limit(2000))).catch(() => null),
+      ]);
+
+      const rows: WaPartnerRecord[] = partnerSnap.docs.map((d) => ({
+        ...(d.data() as WaPartnerRecord),
+        phone: d.id,
+      }));
+      setPartners(rows);
+
+      const counts: Record<string, number> = {};
+      if (shopSnap) {
+        shopSnap.forEach((docSnap) => {
+          const code = String(docSnap.data()?.referralCode || '').trim().toUpperCase();
+          if (code) counts[code] = (counts[code] || 0) + 1;
+        });
+      }
+      setShopRefCounts(counts);
+
+      // Push persisted partner codes & sessions into server memory so webhook stays 100% collision-free
+      try {
+        const headers = await getAdminHeaders();
+        await fetch('/api/admin/whatsapp/partners/sync-codes', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ partners: rows }),
+        });
+      } catch {
+        // Non-blocking
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not load partners');
+    } finally {
+      setLoading(false);
+    }
+  }, [getAdminHeaders]);
+
+  const loadAutomationConfig = useCallback(async () => {
+    setLoadingConfig(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/automation', { headers });
+      const data = await resp.json().catch(() => null);
+      if (data?.success && data.config) {
+        setConfig(data.config as WaAutomationConfig);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to load automation settings');
+    } finally {
+      setLoadingConfig(false);
+    }
+  }, [getAdminHeaders]);
+
+  useEffect(() => {
+    loadPartnersAndShops();
+    loadAutomationConfig();
+  }, [loadPartnersAndShops, loadAutomationConfig]);
+
+  const copyText = (text: string, id: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedId(id);
+      toast.success('Copied');
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
+    });
+  };
+
+  const stats = useMemo(() => {
+    const total = partners.length;
+    const completed = partners.filter((p) => p.step === 'completed' && p.partnerCode).length;
+    const awaiting = partners.filter((p) => p.step !== 'completed' && p.status !== 'paused').length;
+    const totalShopsReferred = partners.reduce((sum, p) => {
+      const code = String(p.partnerCode || '').toUpperCase();
+      return sum + (code ? shopRefCounts[code] || 0 : 0);
+    }, 0);
+    return { total, completed, awaiting, totalShopsReferred };
+  }, [partners, shopRefCounts]);
+
+  const filteredPartners = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return partners.filter((p) => {
+      if (statusFilter === 'completed' && p.step !== 'completed') return false;
+      if (statusFilter === 'in_progress' && (p.step === 'completed' || p.status === 'paused')) return false;
+      if (statusFilter === 'paused' && p.status !== 'paused') return false;
+      if (!q) return true;
+      return (
+        String(p.phone || '').toLowerCase().includes(q) ||
+        String(p.name || '').toLowerCase().includes(q) ||
+        String(p.area || '').toLowerCase().includes(q) ||
+        String(p.upiId || '').toLowerCase().includes(q) ||
+        String(p.partnerCode || '').toLowerCase().includes(q)
+      );
+    });
+  }, [partners, search, statusFilter]);
+
+  const openAddModal = () => {
+    setEditingPartner(null);
+    setFormPhone('');
+    setFormName('');
+    setFormArea('');
+    setFormUpi('');
+    setFormCode('');
+    setFormNotes('');
+    setFormSendWa(true);
+    setShowAddModal(true);
+  };
+
+  const openEditModal = (p: WaPartnerRecord) => {
+    setEditingPartner(p);
+    setFormPhone(p.phone);
+    setFormName(p.name || '');
+    setFormArea(p.area || '');
+    setFormUpi(p.upiId || '');
+    setFormCode(p.partnerCode || '');
+    setFormNotes(p.notes || '');
+    setFormSendWa(false);
+    setShowAddModal(true);
+  };
+
+  const handleSavePartner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPhone = normalizeWaPhoneClient(formPhone);
+    if (!cleanPhone) {
+      toast.error('Enter a valid mobile number (e.g. 9847012345).');
+      return;
+    }
+    if (!formName.trim()) {
+      toast.error('Partner name is required.');
+      return;
+    }
+    if (!formArea.trim()) {
+      toast.error('Area / City is required.');
+      return;
+    }
+    if (formUpi.trim() && !isValidUpiId(formUpi.trim())) {
+      toast.error('Enter a valid UPI ID (e.g. rahul@okicici).');
+      return;
+    }
+    const cleanCustomCode = formCode.trim().toUpperCase();
+    if (cleanCustomCode && !isValidPartnerCode(cleanCustomCode)) {
+      toast.error('Partner code must be 2 letters + 3 digits (e.g. KL482).');
+      return;
+    }
+
+    setSubmittingPartner(true);
+    try {
+      if (editingPartner) {
+        if (cleanCustomCode) {
+          const duplicate = partners.find(
+            (p) =>
+              p.phone !== editingPartner.phone &&
+              String(p.partnerCode || '').toUpperCase() === cleanCustomCode
+          );
+          if (duplicate) {
+            toast.error(`Code ${cleanCustomCode} is already used by ${duplicate.name || duplicate.phone}.`);
+            setSubmittingPartner(false);
+            return;
+          }
+        }
+        const now = Date.now();
+        const updates: Partial<WaPartnerRecord> = {
+          name: formName.trim().slice(0, 120),
+          area: formArea.trim().slice(0, 140),
+          upiId: formUpi.trim().slice(0, 160),
+          partnerCode: cleanCustomCode,
+          notes: formNotes.trim().slice(0, 500),
+          step: cleanCustomCode ? 'completed' : editingPartner.step,
+          updatedAt: now,
+          ...(cleanCustomCode && !editingPartner.completedAt ? { completedAt: now } : {}),
+        };
+        await updateDoc(doc(db, 'wa_partners', editingPartner.phone), updates);
+        toast.success('Partner updated');
+        setShowAddModal(false);
+        await loadPartnersAndShops();
+      } else {
+        const headers = await getAdminHeaders();
+        const existingCodes = partners
+          .map((p) => String(p.partnerCode || '').toUpperCase())
+          .filter((c) => isValidPartnerCode(c));
+        const resp = await fetch('/api/admin/whatsapp/partners', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            phone: cleanPhone,
+            name: formName.trim(),
+            area: formArea.trim(),
+            upiId: formUpi.trim(),
+            partnerCode: cleanCustomCode || undefined,
+            notes: formNotes.trim(),
+            existingCodes,
+            sendWhatsApp: formSendWa,
+          }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data?.success) {
+          toast.error(data?.error || 'Could not create partner');
+          return;
+        }
+        if (formSendWa && data.waSent) {
+          toast.success(`Partner created (${data.partner.partnerCode}) & sent on WhatsApp!`);
+        } else if (formSendWa && data.waError) {
+          toast.success(`Partner created (${data.partner.partnerCode}). WhatsApp send note: ${data.waError}`);
+        } else {
+          toast.success(`Partner created with code ${data.partner.partnerCode}`);
+        }
+        setShowAddModal(false);
+        await loadPartnersAndShops();
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Save failed');
+    } finally {
+      setSubmittingPartner(false);
+    }
+  };
+
+  const handleResendCode = async (p: WaPartnerRecord) => {
+    setResendingPhone(p.phone);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch(`/api/admin/whatsapp/partners/${encodeURIComponent(p.phone)}/resend`, {
+        method: 'POST',
+        headers,
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        toast.error(data?.error || 'Could not resend WhatsApp message');
+        return;
+      }
+      toast.success(`Sent code ${data.partnerCode} + setup video to ${p.name || p.phone}`);
+      await loadPartnersAndShops();
+    } catch (err: any) {
+      toast.error(err?.message || 'Resend failed');
+    } finally {
+      setResendingPhone(null);
+    }
+  };
+
+  const handleToggleStatus = async (p: WaPartnerRecord) => {
+    const nextStatus = p.status === 'paused' ? 'active' : 'paused';
+    try {
+      await updateDoc(doc(db, 'wa_partners', p.phone), {
+        status: nextStatus,
+        updatedAt: Date.now(),
+      });
+      setPartners((prev) => prev.map((x) => (x.phone === p.phone ? { ...x, status: nextStatus } : x)));
+      toast.success(nextStatus === 'active' ? 'Partner activated' : 'Partner paused');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not update status');
+    }
+  };
+
+  const handleDeletePartner = async (phone: string) => {
+    try {
+      await deleteDoc(doc(db, 'wa_partners', phone));
+      const headers = await getAdminHeaders();
+      fetch(`/api/admin/whatsapp/partners/${encodeURIComponent(phone)}/remove-cache`, {
+        method: 'POST',
+        headers,
+      }).catch(() => null);
+      setPartners((prev) => prev.filter((x) => x.phone !== phone));
+      setConfirmDeletePhone(null);
+      toast.success('Partner removed');
+    } catch (err: any) {
+      toast.error(err?.message || 'Delete failed');
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headers = ['Partner Code', 'Name', 'Phone', 'Area', 'UPI ID', 'Step', 'Status', 'Shops Referred', 'Source', 'Updated At'];
+    const rows = filteredPartners.map((p) => {
+      const code = String(p.partnerCode || '').toUpperCase();
+      return [
+        code,
+        p.name || '',
+        p.phone,
+        p.area || '',
+        p.upiId || '',
+        STEP_LABELS[p.step] || p.step,
+        p.status,
+        code ? shopRefCounts[code] || 0 : 0,
+        SOURCE_LABELS[p.source || ''] || p.source || '',
+        p.updatedAt ? new Date(p.updatedAt).toLocaleString('en-IN') : '',
+      ];
+    });
+    downloadCsv(`eaziprints-partners-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
+  };
+
+  const handleSaveConfig = async () => {
+    if (!config) return;
+    if (config.partnerVideoUrl.trim() && !sanitizeHttpUrl(config.partnerVideoUrl)) {
+      toast.error('Video link must start with https:// or http://');
+      return;
+    }
+    setSavingConfig(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/automation', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(config),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        toast.error(data?.error || 'Could not save automation settings');
+        return;
+      }
+      setConfig(data.config as WaAutomationConfig);
+      toast.success('Automation & Partner-Up settings saved!');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save settings');
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const updateRule = (index: number, patch: Partial<WaEnquiryRule>) => {
+    setConfig((prev) => {
+      if (!prev) return prev;
+      const next = [...prev.enquiryRules];
+      next[index] = { ...next[index], ...patch };
+      return { ...prev, enquiryRules: next };
+    });
+  };
+
+  const addRule = () => {
+    setConfig((prev) => {
+      if (!prev) return prev;
+      if (prev.enquiryRules.length >= 25) {
+        toast.error('Maximum 25 enquiry rules supported.');
+        return prev;
+      }
+      const id = `rule_${Date.now().toString(36)}`;
+      return {
+        ...prev,
+        enquiryRules: [
+          ...prev.enquiryRules,
+          { id, label: 'New Enquiry Rule', keywords: ['keyword'], reply: 'Enter your automatic reply here.', enabled: true },
+        ],
+      };
+    });
+  };
+
+  const removeRule = (index: number) => {
+    setConfig((prev) => {
+      if (!prev) return prev;
+      return { ...prev, enquiryRules: prev.enquiryRules.filter((_, i) => i !== index) };
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Compact KPI Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Total Partners</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{stats.total}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Codes Issued (5-char)</p>
+          <p className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">{stats.completed}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Awaiting Area / Name / UPI</p>
+          <p className="text-2xl font-bold text-amber-600 mt-1 tabular-nums">{stats.awaiting}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Shops Referred via Codes</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{stats.totalShopsReferred}</p>
+        </div>
+      </div>
+
+      {/* Inner Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          {[
+            { id: 'directory', label: `Partners (${partners.length})`, icon: Users },
+            { id: 'partner_flow', label: 'Partner-Up Bot', icon: Video },
+            { id: 'enquiry_rules', label: 'Enquiry Auto-Replies', icon: Bot },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setInnerView(item.id as InnerView)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  innerView === item.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              loadPartnersAndShops();
+              loadAutomationConfig();
+            }}
+            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          {innerView === 'directory' && (
+            <>
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={filteredPartners.length === 0}
+                className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Partner</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* ================= VIEW 1: PARTNER DIRECTORY ================= */}
+      {innerView === 'directory' && (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+          <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-sm">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search code, name, phone, area, or UPI…"
+                className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'completed', label: 'Code Issued' },
+                { id: 'in_progress', label: 'In Progress' },
+                { id: 'paused', label: 'Paused' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setStatusFilter(f.id as any)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
+                    statusFilter === f.id
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="p-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading partners…</span>
+            </div>
+          ) : filteredPartners.length === 0 ? (
+            <div className="p-12 text-center space-y-2">
+              <Users className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-sm font-semibold text-slate-700">No partners yet</p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                When a printer technician clicks <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong> on WhatsApp, the bot asks for their Area, Name &amp; UPI ID, generates a unique 5-character code (2 letters + 3 digits), and lists them right here.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                    <th className="py-3 px-4">Code</th>
+                    <th className="py-3 px-4">Partner</th>
+                    <th className="py-3 px-4">Area</th>
+                    <th className="py-3 px-4">UPI ID</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-center">Shops</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {filteredPartners.map((p) => {
+                    const code = String(p.partnerCode || '').toUpperCase();
+                    const shopCount = code ? shopRefCounts[code] || 0 : 0;
+                    const isDeleting = confirmDeletePhone === p.phone;
+                    return (
+                      <tr key={p.phone} className="hover:bg-slate-50/70 transition">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {code ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono font-bold text-sm tracking-wider text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
+                                {code}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => copyText(code, `code_${p.phone}`)}
+                                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                title="Copy partner code"
+                              >
+                                {copiedId === `code_${p.phone}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 italic">Pending</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-slate-900">{p.name || '—'}</p>
+                          <p className="text-[11px] text-slate-500 font-mono">+{p.phone}</p>
+                          {p.source && (
+                            <p className="text-[10px] text-slate-400 mt-0.5">{SOURCE_LABELS[p.source] || p.source}</p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-slate-700">{p.area || '—'}</td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {p.upiId ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono text-slate-800">{p.upiId}</span>
+                              <button
+                                type="button"
+                                onClick={() => copyText(p.upiId!, `upi_${p.phone}`)}
+                                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                title="Copy UPI ID"
+                              >
+                                {copiedId === `upi_${p.phone}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {p.status === 'paused' ? (
+                            <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
+                              Paused
+                            </span>
+                          ) : p.step === 'completed' ? (
+                            <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                              Code Issued
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                              {STEP_LABELS[p.step] || p.step}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          <span className={`font-bold tabular-nums ${shopCount > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>
+                            {shopCount}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {isDeleting ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePartner(p.phone)}
+                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePhone(null)}
+                                className="px-2 py-1 rounded border border-slate-200 text-slate-600 text-[11px] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={resendingPhone === p.phone}
+                                onClick={() => handleResendCode(p)}
+                                title="Send / Resend Partner Code + Setup Video on WhatsApp"
+                                className="h-7 px-2 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                {resendingPhone === p.phone ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Send className="w-3 h-3" />
+                                )}
+                                <span>Send</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(p)}
+                                title="Edit partner"
+                                className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleStatus(p)}
+                                title={p.status === 'paused' ? 'Activate partner' : 'Pause partner'}
+                                className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                              >
+                                {p.status === 'paused' ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePhone(p.phone)}
+                                title="Remove partner"
+                                className="p-1.5 rounded-md border border-slate-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================= VIEW 2: PARTNER-UP BOT SETTINGS ================= */}
+      {innerView === 'partner_flow' && (
+        <div className="space-y-4">
+          {loadingConfig || !config ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading Partner-Up bot settings…</span>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+              <div className="lg:col-span-3 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+                <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">PARTNER UP Two-Step Flow</h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Triggered when a technician taps the <strong>PARTNER UP</strong> button or replies <strong>PARTNER</strong>. Step 1 asks for Area, Name &amp; UPI ID. Step 2 generates a unique 5-char code (e.g. <span className="font-mono font-semibold">KL482</span>) and sends the setup video &amp; referral instructions.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.partnerFlowEnabled}
+                      onChange={(e) => setConfig({ ...config, partnerFlowEnabled: e.target.checked })}
+                      className="w-4 h-4 accent-emerald-600"
+                    />
+                    <span>{config.partnerFlowEnabled ? 'ON' : 'OFF'}</span>
+                  </label>
+                </div>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-700">Shop Setup / Demo Video Link</span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="url"
+                      value={config.partnerVideoUrl}
+                      onChange={(e) => setConfig({ ...config, partnerVideoUrl: e.target.value })}
+                      placeholder="https://youtu.be/your-setup-video"
+                      className="flex-1 h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                    />
+                    {sanitizeHttpUrl(config.partnerVideoUrl) && (
+                      <a
+                        href={sanitizeHttpUrl(config.partnerVideoUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="h-10 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400">Must start with https:// or http://. Sent to every new partner and used in the Video auto-reply rule.</p>
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-700">Commission Line ({'{{COMMISSION_INFO}}'})</span>
+                  <input
+                    type="text"
+                    value={config.partnerCommissionInfo}
+                    onChange={(e) => setConfig({ ...config, partnerCommissionInfo: e.target.value })}
+                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-700">Step 1 — Ask Area, Name &amp; UPI ID</span>
+                  <textarea
+                    rows={6}
+                    value={config.partnerAskDetailsText}
+                    onChange={(e) => setConfig({ ...config, partnerAskDetailsText: e.target.value })}
+                    className="w-full p-3 rounded-lg border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-700">Step 2 — Send Partner Code, Video &amp; Instructions</span>
+                  </div>
+                  <textarea
+                    rows={10}
+                    value={config.partnerSuccessTemplate}
+                    onChange={(e) => setConfig({ ...config, partnerSuccessTemplate: e.target.value })}
+                    className="w-full p-3 rounded-lg border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Placeholders: <code className="bg-slate-100 px-1 rounded">{'{{NAME}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{AREA}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{UPI}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{CODE}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{VIDEO_URL}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{COMMISSION_INFO}}'}</code>
+                  </p>
+                </label>
+
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    disabled={savingConfig}
+                    onClick={handleSaveConfig}
+                    className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {savingConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Save Automation Settings</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Preview */}
+              <div className="lg:col-span-2 bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4 h-fit">
+                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">Live WhatsApp Preview (Step 2)</p>
+                <div className="bg-[#e7ffdb] border border-emerald-200 rounded-2xl rounded-tr-sm p-4 shadow-xs text-xs text-slate-900 whitespace-pre-wrap leading-relaxed break-words">
+                  {renderPreviewTemplate(config, {
+                    name: 'Rahul Nair',
+                    area: 'Kochi',
+                    upi: 'rahul@okicici',
+                    code: 'KL482',
+                  })}
+                </div>
+                <div className="text-[11px] text-slate-500 space-y-1">
+                  <p>• Every code is guaranteed unique and strictly <strong>5 characters: 2 uppercase letters + 3 digits</strong> (e.g. <span className="font-mono">KL482</span>, <span className="font-mono">EZ105</span>).</p>
+                  <p>• Shops enter that code in <strong>Shop Registration → Referral Code (Optional)</strong>.</p>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================= VIEW 3: ALL-ENQUIRY AUTO-REPLIES ================= */}
+      {innerView === 'enquiry_rules' && (
+        <div className="space-y-4">
+          {loadingConfig || !config ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading enquiry rules…</span>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Automatic Enquiry Replies</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Matches incoming English &amp; Malayalam messages by keyword (checked after STOP opt-outs and the PARTNER UP flow). 10-minute cooldown per rule prevents spam.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.enquiryRepliesEnabled}
+                      onChange={(e) => setConfig({ ...config, enquiryRepliesEnabled: e.target.checked })}
+                      className="w-4 h-4 accent-emerald-600"
+                    />
+                    <span>{config.enquiryRepliesEnabled ? 'Rules ON' : 'Rules OFF'}</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addRule}
+                    className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Rule</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingConfig}
+                    onClick={handleSaveConfig}
+                    className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {savingConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Save All Rules</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {config.enquiryRules.map((rule, idx) => (
+                  <div key={rule.id} className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        value={rule.label}
+                        onChange={(e) => updateRule(idx, { label: e.target.value })}
+                        className="flex-1 h-8 px-2.5 rounded-md border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
+                        placeholder="Rule name"
+                      />
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={(e) => updateRule(idx, { enabled: e.target.checked })}
+                          className="w-3.5 h-3.5 accent-emerald-600"
+                        />
+                        <span>On</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => removeRule(idx)}
+                        className="p-1.5 rounded-md text-rose-500 hover:bg-rose-50 cursor-pointer"
+                        title="Delete rule"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-slate-500">Trigger Keywords (comma-separated, English or Malayalam)</span>
+                      <input
+                        type="text"
+                        value={rule.keywords.join(', ')}
+                        onChange={(e) =>
+                          updateRule(idx, {
+                            keywords: e.target.value.split(',').map((k) => k.trim()),
+                          })
+                        }
+                        className="w-full h-9 px-2.5 rounded-md border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                        placeholder="price, plan, 499, വില"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-slate-500">Auto-Reply Message</span>
+                      <textarea
+                        rows={4}
+                        value={rule.reply}
+                        onChange={(e) => updateRule(idx, { reply: e.target.value })}
+                        className="w-full p-2.5 rounded-md border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
+                      />
+                    </label>
+                  </div>
+                ))}
+              </div>
+
+              {/* Fallback Menu Message */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900">Fallback Enquiry Menu (once per 6h)</h4>
+                    <p className="text-[11px] text-slate-500">Sent when a message doesn&apos;t match any keyword above (and Greeting/Away didn&apos;t just fire).</p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.fallbackEnquiryEnabled}
+                      onChange={(e) => setConfig({ ...config, fallbackEnquiryEnabled: e.target.checked })}
+                      className="w-4 h-4 accent-emerald-600"
+                    />
+                    <span>{config.fallbackEnquiryEnabled ? 'ON' : 'OFF'}</span>
+                  </label>
+                </div>
+                <textarea
+                  rows={5}
+                  value={config.fallbackEnquiryText}
+                  onChange={(e) => setConfig({ ...config, fallbackEnquiryText: e.target.value })}
+                  className="w-full p-3 rounded-lg border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
+                />
+                <button
+                  type="button"
+                  disabled={savingConfig}
+                  onClick={handleSaveConfig}
+                  className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {savingConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>Save Automation Settings</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================= ADD / EDIT PARTNER MODAL ================= */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSavePartner}
+            className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {editingPartner ? 'Edit Partner' : 'Add Partner & Generate Code'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Leave code blank to auto-generate a unique 2-letter + 3-digit code.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-xs font-semibold text-slate-700">WhatsApp Number *</span>
+                <input
+                  type="text"
+                  disabled={Boolean(editingPartner)}
+                  value={formPhone}
+                  onChange={(e) => setFormPhone(e.target.value)}
+                  placeholder="9847012345"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs font-mono disabled:bg-slate-50 disabled:text-slate-500 focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-semibold text-slate-700">Full Name *</span>
+                <input
+                  type="text"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="Rahul Nair"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-semibold text-slate-700">Area / City *</span>
+                <input
+                  type="text"
+                  value={formArea}
+                  onChange={(e) => setFormArea(e.target.value)}
+                  placeholder="Kochi"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-semibold text-slate-700">UPI ID</span>
+                <input
+                  type="text"
+                  value={formUpi}
+                  onChange={(e) => setFormUpi(e.target.value)}
+                  placeholder="rahul@okicici"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs font-mono focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-semibold text-slate-700">Partner Code (Optional)</span>
+                <input
+                  type="text"
+                  maxLength={5}
+                  value={formCode}
+                  onChange={(e) => setFormCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))}
+                  placeholder="Auto (e.g. KL482)"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs font-mono uppercase tracking-wider focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-xs font-semibold text-slate-700">Notes</span>
+                <input
+                  type="text"
+                  value={formNotes}
+                  onChange={(e) => setFormNotes(e.target.value)}
+                  placeholder="Printer technician region or note"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+            </div>
+
+            {!editingPartner && (
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={formSendWa}
+                  onChange={(e) => setFormSendWa(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-600"
+                />
+                <span>Send Partner Code + setup video on WhatsApp right away</span>
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="h-9 px-4 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingPartner}
+                className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {submittingPartner && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{editingPartner ? 'Save Changes' : 'Create Partner'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

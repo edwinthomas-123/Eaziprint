@@ -482,7 +482,7 @@
     },
     "WaBusinessSettings": {
       "title": "WaBusinessSettings",
-      "description": "Admin-only WhatsApp greeting and away auto-reply rules",
+      "description": "Admin-only WhatsApp greeting, away, enquiry auto-reply rules, and partner-up onboarding settings",
       "type": "object",
       "properties": {
         "greetingEnabled": { "type": "boolean" },
@@ -491,8 +491,38 @@
         "awayText": { "type": "string", "maxLength": 1500 },
         "hoursStart": { "type": "string", "maxLength": 10 },
         "hoursEnd": { "type": "string", "maxLength": 10 },
+        "partnerFlowEnabled": { "type": "boolean" },
+        "partnerVideoUrl": { "type": "string", "maxLength": 500 },
+        "partnerCommissionInfo": { "type": "string", "maxLength": 500 },
+        "partnerAskDetailsText": { "type": "string", "maxLength": 1500 },
+        "partnerSuccessTemplate": { "type": "string", "maxLength": 2000 },
+        "enquiryRepliesEnabled": { "type": "boolean" },
+        "enquiryRules": { "type": "array", "maxItems": 25 },
+        "fallbackEnquiryEnabled": { "type": "boolean" },
+        "fallbackEnquiryText": { "type": "string", "maxLength": 1500 },
         "updatedAt": { "type": "number" }
       }
+    },
+    "WaPartner": {
+      "title": "WaPartner",
+      "description": "Printer technician / referral partner onboarded via WhatsApp PARTNER UP flow or admin dashboard",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{8,15}$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "area": { "type": "string", "maxLength": 140 },
+        "upiId": { "type": "string", "maxLength": 160 },
+        "partnerCode": { "type": "string", "maxLength": 5, "pattern": "^$|^[A-Z]{2}[0-9]{3}$" },
+        "step": { "type": "string", "enum": ["awaiting_details", "awaiting_area", "awaiting_name", "awaiting_upi", "completed"] },
+        "status": { "type": "string", "enum": ["active", "paused"] },
+        "source": { "type": "string", "enum": ["whatsapp_button", "whatsapp_reply", "admin_manual"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "completedAt": { "type": "number" }
+      },
+      "required": ["phone", "step", "status", "createdAt", "updatedAt"]
     },
     "SiteAnalyticsDaily": {
       "title": "SiteAnalyticsDaily",
@@ -648,7 +678,11 @@
     },
     "wa_business_settings/{docId}": {
       "schema": "WaBusinessSettings",
-      "description": "Admin-only WhatsApp greeting and away automation settings"
+      "description": "Admin-only WhatsApp greeting, away, enquiry auto-reply, and partner-up automation settings"
+    },
+    "wa_partners/{phone}": {
+      "schema": "WaPartner",
+      "description": "Super-admin-only WhatsApp partner directory with unique 5-char referral codes (2 letters + 3 digits)"
     },
     "site_analytics_daily/{dateKey}": {
       "schema": "SiteAnalyticsDaily",

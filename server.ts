@@ -55,6 +55,13 @@ import {
   sendSingleCampaignRecipient,
   handleMetaWebhookEvents,
   normalizeWaPhone,
+  generateUniquePartnerCode,
+  isValidPartnerCode,
+  isValidUpiId,
+  buildPartnerWelcomeMessage,
+  registerKnownPartnerCodes,
+  syncPartnerRecordInMemory,
+  removePartnerRecordFromMemory,
 } from './serverWhatsAppService.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 import {
@@ -7063,6 +7070,258 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to save automation settings' });
     }
+  });
+
+  app.post('/api/admin/whatsapp/partners/sync-codes', async (req: any, res) => {
+    try {
+      const partners = Array.isArray(req.body?.partners) ? req.body.partners : [];
+      const codes: string[] = [];
+      for (const p of partners.slice(0, 5000)) {
+        if (!p || typeof p !== 'object') continue;
+        const phone = normalizeWaPhone(p.phone);
+        if (!phone) continue;
+        if (typeof p.partnerCode === 'string' && isValidPartnerCode(p.partnerCode)) {
+          codes.push(p.partnerCode.trim().toUpperCase());
+        }
+        syncPartnerRecordInMemory({
+          phone,
+          name: typeof p.name === 'string' ? p.name : '',
+          area: typeof p.area === 'string' ? p.area : '',
+          upiId: typeof p.upiId === 'string' ? p.upiId : '',
+          partnerCode: typeof p.partnerCode === 'string' ? p.partnerCode.trim().toUpperCase() : '',
+          step: p.step,
+          status: p.status === 'paused' ? 'paused' : 'active',
+          source: p.source,
+          notes: typeof p.notes === 'string' ? p.notes : '',
+          createdAt: Number(p.createdAt) || Date.now(),
+          updatedAt: Number(p.updatedAt) || Date.now(),
+          ...(p.completedAt ? { completedAt: Number(p.completedAt) } : {}),
+        });
+      }
+      const totalKnown = registerKnownPartnerCodes(codes);
+      res.json({ success: true, totalKnown });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to sync partner codes' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/partners', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const body = req.body || {};
+      const phone = normalizeWaPhone(body.phone);
+      if (!phone) {
+        return res.status(400).json({ success: false, error: 'Enter a valid mobile number (e.g. 9847012345 or 919847012345).' });
+      }
+      const name = String(body.name || '').trim().slice(0, 120);
+      const area = String(body.area || '').trim().slice(0, 140);
+      const upiId = String(body.upiId || '').trim().slice(0, 160);
+      const notes = String(body.notes || '').trim().slice(0, 500);
+      const sendWhatsApp = Boolean(body.sendWhatsApp);
+      const rawCustomCode = String(body.partnerCode || '').trim().toUpperCase();
+
+      if (!name) return res.status(400).json({ success: false, error: 'Partner name is required.' });
+      if (!area) return res.status(400).json({ success: false, error: 'Area / City is required.' });
+      if (upiId && !isValidUpiId(upiId)) {
+        return res.status(400).json({ success: false, error: 'Enter a valid UPI ID (e.g. rahul@okicici).' });
+      }
+
+      const existingCodesArr = Array.isArray(body.existingCodes)
+        ? body.existingCodes.map((c: unknown) => String(c || '').trim().toUpperCase()).filter((c: string) => isValidPartnerCode(c))
+        : [];
+      const extraSet = new Set<string>(existingCodesArr);
+      registerKnownPartnerCodes(existingCodesArr);
+
+      let partnerCode = '';
+      if (rawCustomCode) {
+        if (!isValidPartnerCode(rawCustomCode)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Partner code must be exactly 5 characters: 2 uppercase letters + 3 digits (e.g. KL482).',
+          });
+        }
+        if (extraSet.has(rawCustomCode)) {
+          return res.status(409).json({
+            success: false,
+            error: `Partner code ${rawCustomCode} is already assigned to another partner.`,
+          });
+        }
+        partnerCode = rawCustomCode;
+        registerKnownPartnerCodes([partnerCode]);
+      } else {
+        partnerCode = generateUniquePartnerCode(extraSet);
+      }
+
+      const now = Date.now();
+      const record = {
+        phone,
+        name,
+        area,
+        upiId,
+        partnerCode,
+        step: 'completed' as const,
+        status: 'active' as const,
+        source: 'admin_manual' as const,
+        notes,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+      };
+
+      const fsHelpers = getWaFirestoreHelpers();
+      const saved = await fsHelpers.updateDoc('wa_partners', phone, record, authToken);
+      if (!saved) {
+        return res.status(500).json({ success: false, error: 'Could not save partner record to Firestore.' });
+      }
+      syncPartnerRecordInMemory(record);
+
+      let waSent = false;
+      let waError = '';
+      if (sendWhatsApp) {
+        const cfg = getAutoReplyConfig();
+        const welcomeMsg = buildPartnerWelcomeMessage(cfg, record);
+        const sendRes = await sendWhatsAppTextMessage({ to: phone, body: welcomeMsg, previewUrl: true });
+        if (sendRes.ok) {
+          waSent = true;
+          const sentAt = Date.now();
+          const msgId = sanitizeWaMessageId(sendRes.wamid || `partner_${sentAt}`);
+          await upsertConversationWithIncrement({
+            fs: fsHelpers,
+            phone,
+            authToken,
+            fields: {
+              phone,
+              contactName: name,
+              city: area,
+              notes: `Partner Code: ${partnerCode}${upiId ? ` | UPI: ${upiId}` : ''} | Area: ${area}`.slice(0, 2000),
+              status: 'open',
+              lastMessageText: welcomeMsg.slice(0, 480),
+              lastMessageType: 'text',
+              lastMessageDirection: 'out',
+              lastMessageStatus: 'sent',
+              lastMessageAt: sentAt,
+              updatedAt: sentAt,
+            },
+          });
+          await fsHelpers.updateDoc(
+            `wa_conversations/${phone}/messages`,
+            msgId,
+            {
+              id: msgId,
+              phone,
+              ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+              direction: 'out',
+              type: 'text',
+              body: welcomeMsg,
+              status: 'sent',
+              sentBy: 'Partner Bot (Admin)',
+              timestamp: sentAt,
+            },
+            authToken
+          );
+        } else {
+          waError = sendRes.errorMessage || 'WhatsApp send failed';
+        }
+      }
+
+      res.json({ success: true, partner: record, waSent, ...(waError ? { waError } : {}) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to create partner' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/partners/:phone/resend', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const phone = normalizeWaPhone(req.params?.phone);
+      if (!phone) {
+        return res.status(400).json({ success: false, error: 'Invalid partner phone number.' });
+      }
+      const fsHelpers = getWaFirestoreHelpers();
+      const docData = await fsHelpers.getDoc('wa_partners', phone, authToken);
+      if (!docData) {
+        return res.status(404).json({ success: false, error: 'Partner record not found.' });
+      }
+
+      let partnerCode = String(docData.partnerCode || '').trim().toUpperCase();
+      let updatedPartner: any = { ...docData, phone };
+      if (!isValidPartnerCode(partnerCode)) {
+        partnerCode = generateUniquePartnerCode();
+        updatedPartner = {
+          ...updatedPartner,
+          partnerCode,
+          step: 'completed',
+          completedAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        await fsHelpers.updateDoc('wa_partners', phone, updatedPartner, authToken);
+      }
+      syncPartnerRecordInMemory(updatedPartner);
+
+      // Hydrate latest automation config if available
+      const settingsDoc = await fsHelpers.getDoc('wa_business_settings', 'default', authToken).catch(() => null);
+      const cfg = settingsDoc ? setAutoReplyConfig(settingsDoc) : getAutoReplyConfig();
+      const welcomeMsg = buildPartnerWelcomeMessage(cfg, {
+        name: String(updatedPartner.name || 'Partner'),
+        area: String(updatedPartner.area || '-'),
+        upiId: String(updatedPartner.upiId || '-'),
+        partnerCode,
+      });
+
+      const sendRes = await sendWhatsAppTextMessage({ to: phone, body: welcomeMsg, previewUrl: true });
+      if (!sendRes.ok) {
+        return res.status(400).json({
+          success: false,
+          error: sendRes.errorMessage || 'Failed to send WhatsApp message (note: freeform messages require a 24h customer reply window).',
+        });
+      }
+
+      const sentAt = Date.now();
+      const msgId = sanitizeWaMessageId(sendRes.wamid || `partner_${sentAt}`);
+      await upsertConversationWithIncrement({
+        fs: fsHelpers,
+        phone,
+        authToken,
+        fields: {
+          phone,
+          ...(updatedPartner.name ? { contactName: String(updatedPartner.name).slice(0, 160) } : {}),
+          ...(updatedPartner.area ? { city: String(updatedPartner.area).slice(0, 120) } : {}),
+          status: 'open',
+          lastMessageText: welcomeMsg.slice(0, 480),
+          lastMessageType: 'text',
+          lastMessageDirection: 'out',
+          lastMessageStatus: 'sent',
+          lastMessageAt: sentAt,
+          updatedAt: sentAt,
+        },
+      });
+      await fsHelpers.updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: 'text',
+          body: welcomeMsg,
+          status: 'sent',
+          sentBy: 'Partner Bot (Resend)',
+          timestamp: sentAt,
+        },
+        authToken
+      );
+
+      res.json({ success: true, wamid: sendRes.wamid, partnerCode });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to resend partner code' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp/partners/:phone/remove-cache', async (req: any, res) => {
+    const phone = normalizeWaPhone(req.params?.phone);
+    if (phone) removePartnerRecordFromMemory(phone);
+    res.json({ success: true });
   });
 
   app.get('/api/admin/whatsapp/diagnostics', async (_req, res) => {

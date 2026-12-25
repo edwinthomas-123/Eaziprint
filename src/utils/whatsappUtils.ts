@@ -79,6 +79,55 @@ export interface WaRecipientRecord {
   updatedAt: number;
 }
 
+export interface WaEnquiryRule {
+  id: string;
+  label: string;
+  keywords: string[];
+  reply: string;
+  enabled: boolean;
+}
+
+export interface WaAutomationConfig {
+  greetingEnabled: boolean;
+  greetingText: string;
+  awayEnabled: boolean;
+  awayText: string;
+  hoursStart: string;
+  hoursEnd: string;
+  partnerFlowEnabled: boolean;
+  partnerVideoUrl: string;
+  partnerCommissionInfo: string;
+  partnerAskDetailsText: string;
+  partnerSuccessTemplate: string;
+  enquiryRepliesEnabled: boolean;
+  enquiryRules: WaEnquiryRule[];
+  fallbackEnquiryEnabled: boolean;
+  fallbackEnquiryText: string;
+  updatedAt?: number;
+}
+
+export type WaPartnerStep =
+  | 'awaiting_details'
+  | 'awaiting_area'
+  | 'awaiting_name'
+  | 'awaiting_upi'
+  | 'completed';
+
+export interface WaPartnerRecord {
+  phone: string;
+  name?: string;
+  area?: string;
+  upiId?: string;
+  partnerCode?: string;
+  step: WaPartnerStep;
+  status: 'active' | 'paused';
+  source?: 'whatsapp_button' | 'whatsapp_reply' | 'admin_manual';
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
 export const INDIA_MARKETING_RATE_INR = 0.8631;
 export const INDIA_GST_RATE = 0.18;
 
@@ -175,3 +224,26 @@ export function downloadCsv(filename: string, headers: string[], rows: Array<Arr
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export const PARTNER_CODE_REGEX = /^[A-Z]{2}[0-9]{3}$/;
+export const UPI_ID_REGEX = /^[a-zA-Z0-9._\-]{2,128}@[a-zA-Z0-9.\-]{2,64}$/;
+
+export function isValidPartnerCode(code: string): boolean {
+  return PARTNER_CODE_REGEX.test(String(code || '').trim().toUpperCase());
+}
+
+export function formatPartnerCode(code: string): string {
+  return String(code || '').trim().toUpperCase().slice(0, 5);
+}
+
+export function isValidUpiId(upi: string): boolean {
+  return UPI_ID_REGEX.test(String(upi || '').trim());
+}
+
+export function sanitizeHttpUrl(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\/\S+$/i.test(s)) return s.slice(0, 500);
+  return '';
+}
+

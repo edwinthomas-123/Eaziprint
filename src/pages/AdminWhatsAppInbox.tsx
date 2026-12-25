@@ -140,6 +140,15 @@ interface AutomationData {
   awayText: string;
   hoursStart: string;
   hoursEnd: string;
+  partnerFlowEnabled?: boolean;
+  partnerVideoUrl?: string;
+  partnerCommissionInfo?: string;
+  partnerAskDetailsText?: string;
+  partnerSuccessTemplate?: string;
+  enquiryRepliesEnabled?: boolean;
+  enquiryRules?: Array<{ id: string; label: string; keywords: string[]; reply: string; enabled: boolean }>;
+  fallbackEnquiryEnabled?: boolean;
+  fallbackEnquiryText?: string;
 }
 
 type DesktopSection = 'chats' | 'quick_replies' | 'labels' | 'settings';
@@ -498,6 +507,7 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
       const autoJson = await autoResp.json().catch(() => null);
       if (autoJson?.success && autoJson.config) {
         setAutomation({
+          ...autoJson.config,
           greetingEnabled: Boolean(autoJson.config.greetingEnabled),
           greetingText: autoJson.config.greetingText || '',
           awayEnabled: Boolean(autoJson.config.awayEnabled),
@@ -1669,6 +1679,13 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
               />
             </div>
 
+            <p className="text-[11px] text-slate-500">
+              Keyword enquiry auto-replies, the <strong>PARTNER UP</strong> onboarding bot, setup video link, and the partner directory are managed in{' '}
+              <Link to="/master-admin" className="font-semibold text-emerald-700 hover:underline">
+                Master Admin → WhatsApp → Partners &amp; Auto-Reply
+              </Link>
+              .
+            </p>
             <button
               type="submit"
               disabled={savingAutomation}

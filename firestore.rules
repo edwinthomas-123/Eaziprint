@@ -465,14 +465,49 @@ service cloud.firestore {
     }
 
     function isValidWaBusinessSettingsPayload(data) {
-      return data.keys().hasOnly(['greetingEnabled', 'greetingText', 'awayEnabled', 'awayText', 'hoursStart', 'hoursEnd', 'updatedAt']) &&
+      return data.keys().hasOnly([
+          'greetingEnabled', 'greetingText', 'awayEnabled', 'awayText', 'hoursStart', 'hoursEnd',
+          'partnerFlowEnabled', 'partnerVideoUrl', 'partnerCommissionInfo', 'partnerAskDetailsText', 'partnerSuccessTemplate',
+          'enquiryRepliesEnabled', 'enquiryRules', 'fallbackEnquiryEnabled', 'fallbackEnquiryText',
+          'updatedAt'
+        ]) &&
         (!('greetingEnabled' in data) || data.greetingEnabled is bool) &&
         (!('greetingText' in data) || (data.greetingText is string && data.greetingText.size() <= 1500)) &&
         (!('awayEnabled' in data) || data.awayEnabled is bool) &&
         (!('awayText' in data) || (data.awayText is string && data.awayText.size() <= 1500)) &&
         (!('hoursStart' in data) || (data.hoursStart is string && data.hoursStart.size() <= 10)) &&
         (!('hoursEnd' in data) || (data.hoursEnd is string && data.hoursEnd.size() <= 10)) &&
+        (!('partnerFlowEnabled' in data) || data.partnerFlowEnabled is bool) &&
+        (!('partnerVideoUrl' in data) || (data.partnerVideoUrl is string && data.partnerVideoUrl.size() <= 500 && (data.partnerVideoUrl == '' || data.partnerVideoUrl.matches('^https?://.*')))) &&
+        (!('partnerCommissionInfo' in data) || (data.partnerCommissionInfo is string && data.partnerCommissionInfo.size() <= 500)) &&
+        (!('partnerAskDetailsText' in data) || (data.partnerAskDetailsText is string && data.partnerAskDetailsText.size() <= 1500)) &&
+        (!('partnerSuccessTemplate' in data) || (data.partnerSuccessTemplate is string && data.partnerSuccessTemplate.size() <= 2000)) &&
+        (!('enquiryRepliesEnabled' in data) || data.enquiryRepliesEnabled is bool) &&
+        (!('enquiryRules' in data) || (data.enquiryRules is list && data.enquiryRules.size() <= 25)) &&
+        (!('fallbackEnquiryEnabled' in data) || data.fallbackEnquiryEnabled is bool) &&
+        (!('fallbackEnquiryText' in data) || (data.fallbackEnquiryText is string && data.fallbackEnquiryText.size() <= 1500)) &&
         (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
+    function isValidWaPartnerPayload(data, phone) {
+      return data.keys().hasAll(['phone', 'step', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'phone', 'name', 'area', 'upiId', 'partnerCode', 'step', 'status',
+          'source', 'notes', 'serverProof', 'createdAt', 'updatedAt', 'completedAt'
+        ]) &&
+        isValidWaPhone(data.phone) && data.phone == phone &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
+        (!('area' in data) || (data.area is string && data.area.size() <= 140)) &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 160)) &&
+        (!('partnerCode' in data) || (data.partnerCode is string && (data.partnerCode == '' || data.partnerCode.matches('^[A-Z]{2}[0-9]{3}$')))) &&
+        data.step is string && data.step in ['awaiting_details', 'awaiting_area', 'awaiting_name', 'awaiting_upi', 'completed'] &&
+        data.status is string && data.status in ['active', 'paused'] &&
+        (!('source' in data) || (data.source is string && data.source in ['whatsapp_button', 'whatsapp_reply', 'admin_manual'])) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        (!('completedAt' in data) || data.completedAt is number);
     }
 
     function isValidDateKey(dateKey) {
@@ -1025,6 +1060,21 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow create, update: if isValidId(docId) && isSuperAdmin() && isValidWaBusinessSettingsPayload(incoming());
       allow delete: if isValidId(docId) && isSuperAdmin();
+    }
+
+    match /wa_partners/{phone} {
+      allow get: if isValidWaPhone(phone) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidWaPhone(phone) &&
+        isValidWaPartnerPayload(incoming(), phone) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow delete: if isValidWaPhone(phone) && isSuperAdmin();
     }
 
     // =====================================================

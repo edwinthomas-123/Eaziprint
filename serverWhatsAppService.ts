@@ -1308,6 +1308,36 @@ export async function sendSingleCampaignRecipient(params: {
   };
 }
 
+export interface WaEnquiryRule {
+  id: string;
+  label: string;
+  keywords: string[];
+  reply: string;
+  enabled: boolean;
+}
+
+export type WaPartnerStep =
+  | 'awaiting_details'
+  | 'awaiting_area'
+  | 'awaiting_name'
+  | 'awaiting_upi'
+  | 'completed';
+
+export interface WaPartnerRecord {
+  phone: string;
+  name: string;
+  area: string;
+  upiId: string;
+  partnerCode: string;
+  step: WaPartnerStep;
+  status: 'active' | 'paused';
+  source: 'whatsapp_button' | 'whatsapp_reply' | 'admin_manual';
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
 export interface WaAutoReplyConfig {
   greetingEnabled: boolean;
   greetingText: string;
@@ -1315,26 +1345,387 @@ export interface WaAutoReplyConfig {
   awayText: string;
   hoursStart: string; // HH:mm in IST
   hoursEnd: string;   // HH:mm in IST
+  partnerFlowEnabled: boolean;
+  partnerVideoUrl: string;
+  partnerCommissionInfo: string;
+  partnerAskDetailsText: string;
+  partnerSuccessTemplate: string;
+  enquiryRepliesEnabled: boolean;
+  enquiryRules: WaEnquiryRule[];
+  fallbackEnquiryEnabled: boolean;
+  fallbackEnquiryText: string;
   updatedAt: number;
 }
+
+export const PARTNER_CODE_REGEX = /^[A-Z]{2}[0-9]{3}$/;
+export const UPI_ID_REGEX = /^[a-zA-Z0-9._\-]{2,128}@[a-zA-Z0-9.\-]{2,64}$/;
+
+export function isValidPartnerCode(raw: unknown): boolean {
+  return PARTNER_CODE_REGEX.test(String(raw ?? '').trim().toUpperCase());
+}
+
+export function isValidUpiId(raw: unknown): boolean {
+  return UPI_ID_REGEX.test(String(raw ?? '').trim());
+}
+
+function sanitizeHttpUrl(raw: unknown, fallback = ''): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (/^https?:\/\/\S+$/i.test(s)) return s.slice(0, 500);
+  return fallback;
+}
+
+export const DEFAULT_ENQUIRY_RULES: WaEnquiryRule[] = [
+  {
+    id: 'pricing',
+    label: 'Pricing & Plans',
+    keywords: ['price', 'pricing', 'plan', 'plans', 'cost', 'rate', 'fee', 'charge', 'subscription', '499', '4999', 'autopay', 'വില', 'ചാർജ്', 'പ്ലാൻ'],
+    reply:
+      '*EaziPrints Plans*\n\n• *Free Starter*: QR upload portal + 100+ document & ID card tools\n• *Monthly Pro*: ₹499/month (Auto-Pay enabled)\n• *Yearly Pro*: ₹4,999/year (save 2 months, Auto-Pay enabled)\n\nGet started at https://eaziprints.com\nReply *VIDEO* for the setup guide or *PARTNER* to earn commissions referring print shops.',
+    enabled: true,
+  },
+  {
+    id: 'demo_video',
+    label: 'Demo & Setup Video',
+    keywords: ['demo', 'video', 'setup', 'install', 'how to', 'tutorial', 'guide', 'വീഡിയോ', 'സെറ്റപ്പ്'],
+    reply:
+      '*Shop Setup & Demo Guide*\n\nWatch how shops register, connect their QR & auto-printer, and accept customer orders in 2 minutes:\n{{VIDEO_URL}}\n\nRegister here: https://eaziprints.com\nReply *PRICE* for plans or *SUPPORT* if you need help setting up.',
+    enabled: true,
+  },
+  {
+    id: 'auto_print',
+    label: 'Auto-Print & Printers',
+    keywords: ['bridge', 'auto print', 'autoprint', 'printer', 'windows', 'connect', 'software', 'download', 'പ്രിന്റർ', 'ഡൗൺലോഡ്'],
+    reply:
+      '*EaziPrints Auto-Print Bridge*\n\nWorks on Windows with USB or network laser/inkjet printers:\n1. Sign up & open Shop Dashboard -> Settings\n2. Download the EaziPrints Print Bridge app\n3. Pair using your Shop Code — paid orders print automatically!\n\nGuide: https://eaziprints.com\nReply *VIDEO* for setup help.',
+    enabled: true,
+  },
+  {
+    id: 'tools_features',
+    label: 'Tools & Features',
+    keywords: ['tool', 'tools', 'passport', 'id card', 'aadhaar', 'pdf', 'scan', 'scanner', 'crop', 'feature', 'features'],
+    reply:
+      '*100+ Free Print Shop Tools*\n\n• Instant ID Card & Aadhaar auto-edge scanner\n• Passport Photo Studio (4x6 / A4 sheets)\n• PDF merge, split, compress, unlock & watermark\n• QR self-service print orders with UPI payments\n\nTry free: https://eaziprints.com/tools',
+    enabled: true,
+  },
+  {
+    id: 'payout_commission',
+    label: 'Settlement & Commission',
+    keywords: ['settlement', 'payout', 'commission', 'withdraw', 'bank', 'earnings', 'money', 'payment', 'upi', 'gpay', 'കമ്മീഷൻ'],
+    reply:
+      '*Payouts & Partner Commissions*\n\n• *Shop Orders*: Paid print order revenue can be settled directly to your bank/UPI from Shop Dashboard.\n• *Partner Referrals*: Once a referred shop subscribes & pays, your commission is credited directly to your UPI / GPay within 24 hours.\n\nReply *PARTNER* to get your unique Partner Code!',
+    enabled: true,
+  },
+  {
+    id: 'support_help',
+    label: 'Support & Contact',
+    keywords: ['help', 'support', 'call', 'contact', 'issue', 'problem', 'error', 'bug', 'agent', 'human', 'talk', 'സഹായം'],
+    reply:
+      '*EaziPrints Support*\n\nWe received your request! Please share your *Shop Name* or *screenshot* of the issue right here and our team will assist you shortly.\n\nEmail: info@eaziprints.com\nPortal: https://eaziprints.com',
+    enabled: true,
+  },
+];
+
+export const DEFAULT_PARTNER_ASK_DETAILS_TEXT =
+  '*Become an EaziPrints Partner!* 🤝\n\nTo generate your unique 5-character *Partner Code*, please reply with:\n\n1. *Area / City* (e.g. Kochi)\n2. *Full Name* (e.g. Rahul Nair)\n3. *UPI ID* for commission payouts (e.g. rahul@okicici)\n\nYou can send all 3 in one message like:\n_Kochi, Rahul Nair, rahul@okicici_\n\n(Reply *CANCEL* anytime to exit.)';
+
+export const DEFAULT_PARTNER_SUCCESS_TEMPLATE =
+  '🎉 *Welcome to EaziPrints Partners, {{NAME}}!*\n\nYour unique *Partner Code* is:\n*{{CODE}}*\n_(Area: {{AREA}} | UPI: {{UPI}})_\n\n📺 *Shop Setup Video (Share with shops):*\n{{VIDEO_URL}}\n\n💼 *What Partners Do:*\n1. Introduce EaziPrints to Print Shops, Xerox / Photostat & DTP centers you visit.\n2. Help them register using the setup video above.\n3. {{COMMISSION_INFO}}\n\n📝 *Where Shops Enter Your Code:*\nVisit https://eaziprints.com -> *Register Shop* -> enter *{{CODE}}* in the *Referral Code (Optional)* box.\n\nSave this message and reply *SUPPORT* anytime if you need help!';
 
 const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
   greetingEnabled: false,
   greetingText:
-    'നമസ്കാരം! EaziPrints ലേക്ക് സ്വാഗതം. എങ്ങനെ സഹായിക്കാം?\nHi! Welcome to EaziPrints. How can we help your print shop today?',
+    'നമസ്കാരം! EaziPrints ലേക്ക് സ്വാഗതം. എങ്ങനെ സഹായിക്കാം?\nHi! Welcome to EaziPrints. Reply PRICE, VIDEO, PARTNER, or SUPPORT for instant help.',
   awayEnabled: false,
   awayText:
     'We are currently outside business hours (9 AM – 8 PM IST). Leave your message and our team will reply shortly.',
   hoursStart: '09:00',
   hoursEnd: '20:00',
+  partnerFlowEnabled: true,
+  partnerVideoUrl: 'https://eaziprints.com',
+  partnerCommissionInfo:
+    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.',
+  partnerAskDetailsText: DEFAULT_PARTNER_ASK_DETAILS_TEXT,
+  partnerSuccessTemplate: DEFAULT_PARTNER_SUCCESS_TEMPLATE,
+  enquiryRepliesEnabled: true,
+  enquiryRules: DEFAULT_ENQUIRY_RULES.map((r) => ({ ...r, keywords: [...r.keywords] })),
+  fallbackEnquiryEnabled: true,
+  fallbackEnquiryText:
+    'Thanks for messaging *EaziPrints*! 🙏\nOur team has received your enquiry.\n\nFor instant info, reply:\n• *PRICE* — Plans (₹499/mo)\n• *VIDEO* — Shop setup demo\n• *TOOLS* — 100+ free print tools\n• *PARTNER* — Get your Partner Code\n• *SUPPORT* — Talk to our team',
   updatedAt: 0,
 };
 
-let autoReplyConfigCache: WaAutoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG };
+let autoReplyConfigCache: WaAutoReplyConfig = {
+  ...DEFAULT_AUTO_REPLY_CONFIG,
+  enquiryRules: DEFAULT_AUTO_REPLY_CONFIG.enquiryRules.map((r) => ({ ...r, keywords: [...r.keywords] })),
+};
 const lastAutoReplySentAt = new Map<string, number>();
+const lastRuleReplySentAt = new Map<string, number>();
+const lastFallbackReplySentAt = new Map<string, number>();
+
+// In-memory Partner onboarding sessions & unique code registry
+// (Mirrored to Firestore `wa_partners/{phone}` via serverProof so Admin sees every partner immediately.)
+const partnerSessions = new Map<string, WaPartnerRecord>();
+const knownPartnerCodes = new Set<string>();
+
+export function registerKnownPartnerCodes(codes: string[]): number {
+  for (const raw of codes) {
+    const clean = String(raw || '').trim().toUpperCase();
+    if (PARTNER_CODE_REGEX.test(clean)) {
+      knownPartnerCodes.add(clean);
+    }
+  }
+  return knownPartnerCodes.size;
+}
+
+export function syncPartnerRecordInMemory(record: Partial<WaPartnerRecord> & { phone: string }): void {
+  const phone = normalizeWaPhone(record.phone);
+  if (!phone) return;
+  const existing = partnerSessions.get(phone);
+  const code = String(record.partnerCode ?? existing?.partnerCode ?? '').trim().toUpperCase();
+  if (PARTNER_CODE_REGEX.test(code)) {
+    knownPartnerCodes.add(code);
+  }
+  const now = Date.now();
+  partnerSessions.set(phone, {
+    phone,
+    name: String(record.name ?? existing?.name ?? '').slice(0, 120),
+    area: String(record.area ?? existing?.area ?? '').slice(0, 140),
+    upiId: String(record.upiId ?? existing?.upiId ?? '').slice(0, 160),
+    partnerCode: PARTNER_CODE_REGEX.test(code) ? code : '',
+    step: record.step ?? existing?.step ?? (PARTNER_CODE_REGEX.test(code) ? 'completed' : 'awaiting_details'),
+    status: record.status ?? existing?.status ?? 'active',
+    source: record.source ?? existing?.source ?? 'whatsapp_reply',
+    notes: String(record.notes ?? existing?.notes ?? '').slice(0, 500),
+    createdAt: record.createdAt ?? existing?.createdAt ?? now,
+    updatedAt: record.updatedAt ?? now,
+    ...(record.completedAt ?? existing?.completedAt
+      ? { completedAt: record.completedAt ?? existing?.completedAt }
+      : {}),
+  });
+}
+
+export function removePartnerRecordFromMemory(phone: string): void {
+  const normalized = normalizeWaPhone(phone);
+  if (!normalized) return;
+  partnerSessions.delete(normalized);
+}
+
+/**
+ * Generates a unique 5-character Partner/Referral Code:
+ * strictly 2 uppercase alphabets (A-Z) + 3 digits (0-9), e.g. KL482, EZ109.
+ */
+export function generateUniquePartnerCode(extraExisting?: Set<string>): string {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const a = letters[crypto.randomInt(0, 26)];
+    const b = letters[crypto.randomInt(0, 26)];
+    const num = String(crypto.randomInt(0, 1000)).padStart(3, '0');
+    const code = `${a}${b}${num}`;
+    if (!knownPartnerCodes.has(code) && !(extraExisting && extraExisting.has(code))) {
+      knownPartnerCodes.add(code);
+      return code;
+    }
+  }
+  // Fallback linear scan guarantees termination across 676,000 possible codes
+  for (let l1 = 0; l1 < 26; l1++) {
+    for (let l2 = 0; l2 < 26; l2++) {
+      for (let d = 0; d < 1000; d++) {
+        const code = `${letters[l1]}${letters[l2]}${String(d).padStart(3, '0')}`;
+        if (!knownPartnerCodes.has(code) && !(extraExisting && extraExisting.has(code))) {
+          knownPartnerCodes.add(code);
+          return code;
+        }
+      }
+    }
+  }
+  throw new Error('Exhausted all unique 5-character partner codes');
+}
+
+export function buildPartnerWelcomeMessage(
+  cfg: WaAutoReplyConfig,
+  partner: { name?: string; area?: string; upiId?: string; partnerCode: string }
+): string {
+  const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://eaziprints.com';
+  const commissionInfo =
+    (cfg.partnerCommissionInfo || '').trim() ||
+    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
+  const template = (cfg.partnerSuccessTemplate || '').trim() || DEFAULT_PARTNER_SUCCESS_TEMPLATE;
+  return template
+    .replace(/\{\{\s*NAME\s*\}\}/gi, (partner.name || 'Partner').trim())
+    .replace(/\{\{\s*AREA\s*\}\}/gi, (partner.area || '-').trim())
+    .replace(/\{\{\s*UPI\s*\}\}/gi, (partner.upiId || '-').trim())
+    .replace(/\{\{\s*CODE\s*\}\}/gi, (partner.partnerCode || '').trim().toUpperCase())
+    .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
+    .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, commissionInfo)
+    .slice(0, 4096);
+}
+
+function isPartnerTriggerMessage(text: string): boolean {
+  const t = String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!t) return false;
+  if (
+    t === 'partner' ||
+    t === 'partner up' ||
+    t === 'partnerup' ||
+    t === 'become partner' ||
+    t === 'become a partner' ||
+    t === 'partner code' ||
+    t === 'get partner code' ||
+    t === 'referral code' ||
+    t === 'join partner' ||
+    t === 'പാർട്ണർ'
+  ) {
+    return true;
+  }
+  return /\bpartner\s*up\b/i.test(t) || /\bget\s+partner\s+code\b/i.test(t) || /\bpartner\s+code\b/i.test(t);
+}
+
+function isCancelFlowMessage(text: string): boolean {
+  const t = String(text || '').trim().toLowerCase();
+  return t === 'cancel' || t === 'reset' || t === 'exit' || t === 'skip';
+}
+
+function parsePartnerDetailsFromMessage(
+  rawText: string,
+  current: { area: string; name: string; upiId: string; step: WaPartnerStep }
+): { area: string; name: string; upiId: string; hadInvalidUpi: boolean } {
+  const text = String(rawText || '').trim();
+  let area = current.area || '';
+  let name = current.name || '';
+  let upiId = current.upiId || '';
+  let hadInvalidUpi = false;
+
+  if (!text) return { area, name, upiId, hadInvalidUpi };
+
+  // 1. Check for labeled fields (e.g. "Area: Kochi\nName: Rahul\nUPI: rahul@okicici")
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let matchedLabeled = false;
+  for (const line of lines) {
+    const mArea = line.match(/^(?:\d+[.)]\s*)?(?:area|city|place|location|district|town)\s*[:\-–]\s*(.+)$/i);
+    if (mArea) {
+      area = mArea[1].trim().slice(0, 140);
+      matchedLabeled = true;
+      continue;
+    }
+    const mName = line.match(/^(?:\d+[.)]\s*)?(?:name|full\s*name)\s*[:\-–]\s*(.+)$/i);
+    if (mName) {
+      name = mName[1].trim().slice(0, 120);
+      matchedLabeled = true;
+      continue;
+    }
+    const mUpi = line.match(/^(?:\d+[.)]\s*)?(?:upi|upi\s*id|gpay|phonepe|paytm)\s*[:\-–]\s*(.+)$/i);
+    if (mUpi) {
+      const candidate = mUpi[1].trim().replace(/\s+/g, '');
+      if (isValidUpiId(candidate)) {
+        upiId = candidate.slice(0, 160);
+      } else {
+        hadInvalidUpi = true;
+      }
+      matchedLabeled = true;
+      continue;
+    }
+  }
+
+  // Always extract an explicit UPI ID anywhere in the message if we still don't have one
+  if (!upiId) {
+    const upiTokenMatch = text.match(/[a-zA-Z0-9._\-]{2,128}@[a-zA-Z0-9.\-]{2,64}/);
+    if (upiTokenMatch) {
+      upiId = upiTokenMatch[0].trim().slice(0, 160);
+    }
+  }
+
+  if (matchedLabeled) {
+    return { area, name, upiId, hadInvalidUpi };
+  }
+
+  // 2. Comma / pipe / semicolon / newline separated multi-value reply (e.g. "Kochi, Rahul, rahul@okicici")
+  const rawParts =
+    lines.length >= 2
+      ? lines
+      : text.split(/[,|;]+/).map((p) => p.trim()).filter(Boolean);
+
+  if (rawParts.length >= 2) {
+    const nonUpiParts = rawParts
+      .map((p) => p.replace(/^\d+[.)]\s*/, '').trim())
+      .filter((p) => p && !isValidUpiId(p) && !p.includes('@'));
+
+    if (!area && nonUpiParts[0]) {
+      area = nonUpiParts[0].slice(0, 140);
+    }
+    if (!name && nonUpiParts[1]) {
+      name = nonUpiParts[1].slice(0, 120);
+    } else if (!name && area && nonUpiParts[0] && current.area) {
+      name = nonUpiParts[0].slice(0, 120);
+    }
+    // Check if one part looked like an invalid UPI attempt
+    if (!upiId && rawParts.some((p) => p.includes('@'))) {
+      hadInvalidUpi = true;
+    }
+    return { area, name, upiId, hadInvalidUpi };
+  }
+
+  // 3. Single value reply based on whichever field is currently missing
+  const single = text.replace(/^\d+[.)]\s*/, '').trim();
+  if (current.step === 'awaiting_upi' || (!upiId && area && name)) {
+    if (isValidUpiId(single)) {
+      upiId = single.slice(0, 160);
+    } else {
+      hadInvalidUpi = true;
+    }
+    return { area, name, upiId, hadInvalidUpi };
+  }
+
+  if (current.step === 'awaiting_name' || (area && !name)) {
+    if (!isValidUpiId(single)) {
+      name = single.slice(0, 120);
+    }
+    return { area, name, upiId, hadInvalidUpi };
+  }
+
+  if (!area && !isValidUpiId(single)) {
+    area = single.slice(0, 140);
+  }
+  return { area, name, upiId, hadInvalidUpi };
+}
+
+function sanitizeEnquiryRules(raw: unknown): WaEnquiryRule[] {
+  if (!Array.isArray(raw)) return autoReplyConfigCache.enquiryRules;
+  const out: WaEnquiryRule[] = [];
+  for (let i = 0; i < Math.min(raw.length, 25); i++) {
+    const r: any = raw[i];
+    if (!r || typeof r !== 'object') continue;
+    const id = String(r.id || `rule_${i + 1}`)
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 48) || `rule_${i + 1}`;
+    const label = String(r.label || id).trim().slice(0, 80);
+    const reply = String(r.reply || '').trim().slice(0, 1500);
+    const rawKeywords = Array.isArray(r.keywords)
+      ? r.keywords
+      : typeof r.keywords === 'string'
+      ? r.keywords.split(',')
+      : [];
+    const keywords = rawKeywords
+      .map((k: unknown) => String(k ?? '').trim().toLowerCase().slice(0, 60))
+      .filter(Boolean)
+      .slice(0, 30);
+    if (!reply || keywords.length === 0) continue;
+    out.push({
+      id,
+      label: label || 'Auto Reply',
+      keywords,
+      reply,
+      enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+    });
+  }
+  return out;
+}
 
 export function getAutoReplyConfig(): WaAutoReplyConfig {
-  return { ...autoReplyConfigCache };
+  return {
+    ...autoReplyConfigCache,
+    enquiryRules: autoReplyConfigCache.enquiryRules.map((r) => ({ ...r, keywords: [...r.keywords] })),
+  };
 }
 
 export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoReplyConfig {
@@ -1361,9 +1752,45 @@ export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoR
         : autoReplyConfigCache.awayText,
     hoursStart: cleanTime(partial.hoursStart, autoReplyConfigCache.hoursStart),
     hoursEnd: cleanTime(partial.hoursEnd, autoReplyConfigCache.hoursEnd),
+    partnerFlowEnabled:
+      typeof partial.partnerFlowEnabled === 'boolean'
+        ? partial.partnerFlowEnabled
+        : autoReplyConfigCache.partnerFlowEnabled,
+    partnerVideoUrl:
+      typeof partial.partnerVideoUrl === 'string'
+        ? sanitizeHttpUrl(partial.partnerVideoUrl, autoReplyConfigCache.partnerVideoUrl)
+        : autoReplyConfigCache.partnerVideoUrl,
+    partnerCommissionInfo:
+      typeof partial.partnerCommissionInfo === 'string'
+        ? partial.partnerCommissionInfo.trim().slice(0, 500)
+        : autoReplyConfigCache.partnerCommissionInfo,
+    partnerAskDetailsText:
+      typeof partial.partnerAskDetailsText === 'string'
+        ? partial.partnerAskDetailsText.slice(0, 1500)
+        : autoReplyConfigCache.partnerAskDetailsText,
+    partnerSuccessTemplate:
+      typeof partial.partnerSuccessTemplate === 'string'
+        ? partial.partnerSuccessTemplate.slice(0, 2000)
+        : autoReplyConfigCache.partnerSuccessTemplate,
+    enquiryRepliesEnabled:
+      typeof partial.enquiryRepliesEnabled === 'boolean'
+        ? partial.enquiryRepliesEnabled
+        : autoReplyConfigCache.enquiryRepliesEnabled,
+    enquiryRules:
+      partial.enquiryRules !== undefined
+        ? sanitizeEnquiryRules(partial.enquiryRules)
+        : autoReplyConfigCache.enquiryRules,
+    fallbackEnquiryEnabled:
+      typeof partial.fallbackEnquiryEnabled === 'boolean'
+        ? partial.fallbackEnquiryEnabled
+        : autoReplyConfigCache.fallbackEnquiryEnabled,
+    fallbackEnquiryText:
+      typeof partial.fallbackEnquiryText === 'string'
+        ? partial.fallbackEnquiryText.slice(0, 1500)
+        : autoReplyConfigCache.fallbackEnquiryText,
     updatedAt: Date.now(),
   };
-  return { ...autoReplyConfigCache };
+  return getAutoReplyConfig();
 }
 
 function isWithinBusinessHoursIst(hoursStart: string, hoursEnd: string, nowMs: number = Date.now()): boolean {
@@ -2028,8 +2455,243 @@ export async function handleMetaWebhookEvents(params: {
           continue;
         }
 
-        // Greeting / Away auto-reply (cooldown 12h per number to avoid loops/spam)
+        const sendAndMirrorAutoReply = async (replyText: string, sentBy: string): Promise<boolean> => {
+          const trimmed = String(replyText || '').trim().slice(0, 4096);
+          if (!trimmed) return false;
+          const autoRes = await sendWhatsAppTextMessage({ to: fromPhone, body: trimmed, previewUrl: true });
+          if (!autoRes.ok) return false;
+          autoRepliesSent++;
+          const sentAt = Date.now();
+          const autoMsgId = sanitizeWaMessageId(autoRes.wamid || `auto_${sentAt}`);
+          const autoProof = fs.generateProof(`wa_msg:${fromPhone}:${autoMsgId}:${sentAt}`);
+          await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, autoMsgId, {
+            id: autoMsgId,
+            phone: fromPhone,
+            ...(autoRes.wamid ? { wamid: autoRes.wamid.slice(0, 200) } : {}),
+            direction: 'out',
+            type: 'text',
+            body: trimmed,
+            status: 'sent',
+            sentBy,
+            serverProof: autoProof,
+            timestamp: sentAt,
+          });
+          const convOutProof = fs.generateProof(`wa_conv:${fromPhone}:${sentAt}`);
+          await upsertConversationWithIncrement({
+            fs,
+            phone: fromPhone,
+            fields: {
+              phone: fromPhone,
+              status: 'open',
+              lastMessageText: trimmed.slice(0, 480),
+              lastMessageType: 'text',
+              lastMessageDirection: 'out',
+              lastMessageStatus: 'sent',
+              lastMessageAt: sentAt,
+              serverProof: convOutProof,
+              updatedAt: sentAt,
+            },
+          });
+          return true;
+        };
+
+        const persistPartnerDoc = async (rec: WaPartnerRecord): Promise<void> => {
+          const partnerProof = fs.generateProof(`wa_partner:${rec.phone}:${rec.step}:${rec.partnerCode}:${rec.updatedAt}`);
+          const ok = await fs.updateDoc('wa_partners', rec.phone, {
+            phone: rec.phone,
+            name: rec.name.slice(0, 120),
+            area: rec.area.slice(0, 140),
+            upiId: rec.upiId.slice(0, 160),
+            partnerCode: rec.partnerCode ? rec.partnerCode.toUpperCase().slice(0, 5) : '',
+            step: rec.step,
+            status: rec.status,
+            source: rec.source,
+            ...(rec.notes ? { notes: rec.notes.slice(0, 500) } : {}),
+            serverProof: partnerProof,
+            createdAt: rec.createdAt,
+            updatedAt: rec.updatedAt,
+            ...(rec.completedAt ? { completedAt: rec.completedAt } : {}),
+          });
+          if (!ok) {
+            errors.push(`partner_write_failed:${rec.phone}`);
+          }
+        };
+
         const ar = autoReplyConfigCache;
+        const cleanIncomingText = String(textBody || '').trim();
+        const lowerIncoming = cleanIncomingText.toLowerCase();
+
+        // 3. PARTNER-UP 2-Step Onboarding Flow (Button tap "PARTNER UP" or reply "PARTNER")
+        if (ar.partnerFlowEnabled && cleanIncomingText) {
+          const existingSession = partnerSessions.get(fromPhone);
+          const isActiveOnboarding =
+            Boolean(existingSession) && existingSession!.step !== 'completed';
+          const isPartnerTrigger = isPartnerTriggerMessage(cleanIncomingText);
+
+          if (isActiveOnboarding && isCancelFlowMessage(cleanIncomingText)) {
+            const cancelled: WaPartnerRecord = {
+              ...existingSession!,
+              status: 'paused',
+              updatedAt: Date.now(),
+              notes: 'User cancelled onboarding via WhatsApp',
+            };
+            partnerSessions.delete(fromPhone);
+            await persistPartnerDoc(cancelled);
+            await sendAndMirrorAutoReply(
+              'Partner registration cancelled. Reply *PARTNER* anytime when you are ready to get your unique Partner Code!',
+              'Partner Bot'
+            );
+            continue;
+          }
+
+          if (isPartnerTrigger) {
+            if (existingSession && existingSession.step === 'completed' && isValidPartnerCode(existingSession.partnerCode)) {
+              const welcomeMsg = buildPartnerWelcomeMessage(ar, existingSession);
+              await sendAndMirrorAutoReply(welcomeMsg, 'Partner Bot');
+              continue;
+            }
+            const source: 'whatsapp_button' | 'whatsapp_reply' =
+              reason === 'quick_reply_button' ? 'whatsapp_button' : 'whatsapp_reply';
+            const started: WaPartnerRecord = {
+              phone: fromPhone,
+              name: existingSession?.name || '',
+              area: existingSession?.area || '',
+              upiId: existingSession?.upiId || '',
+              partnerCode: '',
+              step: 'awaiting_details',
+              status: 'active',
+              source,
+              createdAt: existingSession?.createdAt || now,
+              updatedAt: now,
+            };
+            partnerSessions.set(fromPhone, started);
+            await persistPartnerDoc(started);
+            const askMsg = (ar.partnerAskDetailsText || DEFAULT_PARTNER_ASK_DETAILS_TEXT).trim();
+            await sendAndMirrorAutoReply(askMsg, 'Partner Bot');
+            continue;
+          }
+
+          if (isActiveOnboarding && existingSession) {
+            const parsed = parsePartnerDetailsFromMessage(cleanIncomingText, existingSession);
+            const updatedRec: WaPartnerRecord = {
+              ...existingSession,
+              area: parsed.area,
+              name: parsed.name,
+              upiId: parsed.upiId,
+              updatedAt: Date.now(),
+            };
+
+            if (updatedRec.area && updatedRec.name && updatedRec.upiId && isValidUpiId(updatedRec.upiId)) {
+              const newCode = generateUniquePartnerCode();
+              const completedRec: WaPartnerRecord = {
+                ...updatedRec,
+                partnerCode: newCode,
+                step: 'completed',
+                status: 'active',
+                completedAt: Date.now(),
+              };
+              partnerSessions.set(fromPhone, completedRec);
+              await persistPartnerDoc(completedRec);
+              const welcomeMsg = buildPartnerWelcomeMessage(ar, completedRec);
+              await sendAndMirrorAutoReply(welcomeMsg, 'Partner Bot');
+              // Save quick reference note on the conversation
+              const noteProof = fs.generateProof(`wa_conv:${fromPhone}:${Date.now()}`);
+              await upsertConversationWithIncrement({
+                fs,
+                phone: fromPhone,
+                fields: {
+                  phone: fromPhone,
+                  contactName: completedRec.name.slice(0, 160),
+                  city: completedRec.area.slice(0, 120),
+                  notes: `Partner Code: ${newCode} | UPI: ${completedRec.upiId} | Area: ${completedRec.area}`.slice(0, 2000),
+                  status: 'open',
+                  lastMessageAt: Date.now(),
+                  serverProof: noteProof,
+                  updatedAt: Date.now(),
+                },
+              });
+              continue;
+            }
+
+            // Still missing one or more fields — prompt specifically for what's left
+            const missing: string[] = [];
+            if (!updatedRec.area) missing.push('*Area / City* (e.g. Kochi)');
+            if (!updatedRec.name) missing.push('*Full Name* (e.g. Rahul Nair)');
+            if (!updatedRec.upiId) {
+              missing.push(
+                parsed.hadInvalidUpi
+                  ? 'valid *UPI ID* (e.g. name@okicici or 9876543210@ybl)'
+                  : '*UPI ID* (e.g. name@okicici)'
+              );
+            }
+
+            if (!updatedRec.area) {
+              updatedRec.step = 'awaiting_area';
+            } else if (!updatedRec.name) {
+              updatedRec.step = 'awaiting_name';
+            } else {
+              updatedRec.step = 'awaiting_upi';
+            }
+
+            partnerSessions.set(fromPhone, updatedRec);
+            await persistPartnerDoc(updatedRec);
+
+            const gotParts: string[] = [];
+            if (updatedRec.area) gotParts.push(`Area: ${updatedRec.area}`);
+            if (updatedRec.name) gotParts.push(`Name: ${updatedRec.name}`);
+            if (updatedRec.upiId) gotParts.push(`UPI: ${updatedRec.upiId}`);
+            const promptMsg =
+              (gotParts.length ? `Got it ✅ (${gotParts.join(' | ')})\n\n` : '') +
+              `Please reply with your ${missing.join(', ')} so I can send your unique *Partner Code* right away.`;
+            await sendAndMirrorAutoReply(promptMsg, 'Partner Bot');
+            continue;
+          }
+        }
+
+        // 4. All-Enquiry Keyword Auto-Replies (10 min cooldown per phone+rule)
+        if (ar.enquiryRepliesEnabled && cleanIncomingText) {
+          const matchedRule = ar.enquiryRules.find((rule) => {
+            if (!rule.enabled || !rule.keywords?.length || !rule.reply?.trim()) return false;
+            return rule.keywords.some((kw) => {
+              const cleanKw = String(kw || '').trim().toLowerCase();
+              if (!cleanKw) return false;
+              return lowerIncoming.includes(cleanKw);
+            });
+          });
+          if (matchedRule) {
+            const ruleKey = `${fromPhone}:${matchedRule.id}`;
+            const lastRuleAt = lastRuleReplySentAt.get(ruleKey) || 0;
+            if (now - lastRuleAt > 10 * 60 * 1000) {
+              const videoUrl = sanitizeHttpUrl(ar.partnerVideoUrl) || 'https://eaziprints.com';
+              const rendered = matchedRule.reply
+                .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
+                .trim();
+              const ok = await sendAndMirrorAutoReply(rendered, `Auto-Reply (${matchedRule.label})`);
+              if (ok) {
+                lastRuleReplySentAt.set(ruleKey, now);
+                if (matchedRule.id === 'support_help') {
+                  const pProof = fs.generateProof(`wa_conv:${fromPhone}:${Date.now()}`);
+                  await upsertConversationWithIncrement({
+                    fs,
+                    phone: fromPhone,
+                    fields: {
+                      phone: fromPhone,
+                      status: 'pending',
+                      lastMessageAt: Date.now(),
+                      serverProof: pProof,
+                      updatedAt: Date.now(),
+                    },
+                  });
+                }
+                continue;
+              }
+            } else {
+              continue;
+            }
+          }
+        }
+
+        // 5. Greeting / Away / Fallback Enquiry auto-reply
         const lastSent = lastAutoReplySentAt.get(fromPhone) || 0;
         if ((ar.greetingEnabled || ar.awayEnabled) && now - lastSent > 12 * 60 * 60 * 1000) {
           const inHours = isWithinBusinessHoursIst(ar.hoursStart, ar.hoursEnd, now);
@@ -2040,24 +2702,20 @@ export async function handleMetaWebhookEvents(params: {
             : '';
 
           if (replyText) {
-            const autoRes = await sendWhatsAppTextMessage({ to: fromPhone, body: replyText });
-            if (autoRes.ok) {
+            const ok = await sendAndMirrorAutoReply(replyText, 'Auto-Reply');
+            if (ok) {
               lastAutoReplySentAt.set(fromPhone, now);
-              autoRepliesSent++;
-              const autoMsgId = sanitizeWaMessageId(autoRes.wamid || `auto_${now}`);
-              const autoProof = fs.generateProof(`wa_msg:${fromPhone}:${autoMsgId}:${now}`);
-              await fs.updateDoc(`wa_conversations/${fromPhone}/messages`, autoMsgId, {
-                id: autoMsgId,
-                phone: fromPhone,
-                ...(autoRes.wamid ? { wamid: autoRes.wamid.slice(0, 200) } : {}),
-                direction: 'out',
-                type: 'text',
-                body: replyText.slice(0, 4096),
-                status: 'sent',
-                sentBy: 'Auto-Reply',
-                serverProof: autoProof,
-                timestamp: Date.now(),
-              });
+              continue;
+            }
+          }
+        }
+
+        if (ar.fallbackEnquiryEnabled && ar.fallbackEnquiryText.trim() && cleanIncomingText) {
+          const lastFb = lastFallbackReplySentAt.get(fromPhone) || 0;
+          if (now - lastFb > 6 * 60 * 60 * 1000) {
+            const ok = await sendAndMirrorAutoReply(ar.fallbackEnquiryText.trim(), 'Auto-Reply (Menu)');
+            if (ok) {
+              lastFallbackReplySentAt.set(fromPhone, now);
             }
           }
         }
