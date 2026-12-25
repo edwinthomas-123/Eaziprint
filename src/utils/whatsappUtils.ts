@@ -103,6 +103,10 @@ export interface WaAutomationConfig {
   enquiryRules: WaEnquiryRule[];
   fallbackEnquiryEnabled: boolean;
   fallbackEnquiryText: string;
+  expiryReminderEnabled?: boolean;
+  expiryReminderText?: string;
+  expiryReminderTemplateName?: string;
+  expiryReminderTemplateLang?: string;
   updatedAt?: number;
 }
 

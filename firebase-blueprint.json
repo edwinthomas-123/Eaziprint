@@ -27,6 +27,12 @@
         "razorpayKeyId": { "type": "string", "maxLength": 80 },
         "paidOrderCount": { "type": "number" },
         "paidOrderCountProof": { "type": "string", "maxLength": 64 },
+        "shopCode": { "type": "string", "maxLength": 12, "pattern": "^[A-Z0-9]{4,12}$" },
+        "whatsappVerified": { "type": "boolean" },
+        "whatsappPhone": { "type": "string", "maxLength": 20, "pattern": "^$|^[0-9]{8,15}$" },
+        "whatsappVerifiedAt": { "type": "number" },
+        "whatsappVerifyProof": { "type": "string", "maxLength": 64 },
+        "lastExpiryReminderAt": { "type": "number" },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" }
       }
@@ -500,8 +506,29 @@
         "enquiryRules": { "type": "array", "maxItems": 25 },
         "fallbackEnquiryEnabled": { "type": "boolean" },
         "fallbackEnquiryText": { "type": "string", "maxLength": 1500 },
+        "expiryReminderEnabled": { "type": "boolean" },
+        "expiryReminderText": { "type": "string", "maxLength": 1500 },
+        "expiryReminderTemplateName": { "type": "string", "maxLength": 160 },
+        "expiryReminderTemplateLang": { "type": "string", "maxLength": 20 },
         "updatedAt": { "type": "number" }
       }
+    },
+    "WaShopVerification": {
+      "title": "WaShopVerification",
+      "description": "Maps a shop verification code (e.g. EP4K92) to a shopId for inbound WhatsApp number verification",
+      "type": "object",
+      "properties": {
+        "shopCode": { "type": "string", "maxLength": 12, "pattern": "^[A-Z0-9]{4,12}$" },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "verified"] },
+        "verifiedPhone": { "type": "string", "maxLength": 20 },
+        "verifiedAt": { "type": "number" },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["shopCode", "shopId", "status", "updatedAt"]
     },
     "WaPartner": {
       "title": "WaPartner",
@@ -683,6 +710,10 @@
     "wa_partners/{phone}": {
       "schema": "WaPartner",
       "description": "Super-admin-only WhatsApp partner directory with unique 5-char referral codes (2 letters + 3 digits)"
+    },
+    "wa_shop_verifications/{shopCode}": {
+      "schema": "WaShopVerification",
+      "description": "Short shop verification codes linking inbound WhatsApp sender numbers to shop accounts"
     },
     "site_analytics_daily/{dateKey}": {
       "schema": "SiteAnalyticsDaily",

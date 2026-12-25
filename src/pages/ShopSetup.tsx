@@ -11,6 +11,7 @@ import {
   PrinterColorMode,
   getPrinterColorMode,
   mappedServicesForColorMode,
+  getShopVerificationCode,
 } from '../types';
 import {
   INDIAN_STATES,
@@ -593,10 +594,6 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       toast.error('Please enter your print shop name.');
       return;
     }
-    if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 10) {
-      toast.error('Please enter a valid 10-digit shop phone number.');
-      return;
-    }
     if (!cleanAddress) {
       toast.error('Please enter your full shop address.');
       return;
@@ -654,7 +651,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
     const shopData: Record<string, any> = {
       name: cleanName,
-      phone: cleanPhone,
+      ...(cleanPhone ? { phone: cleanPhone } : {}),
       email: user.email || '',
       address: cleanAddress,
       city: cleanCity,
@@ -691,6 +688,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     // (firestore.rules restricts non-admin updates from modifying `status`)
     if (!isExistingShop) {
       shopData.status = isSuperAdmin ? 'approved' : 'pending';
+      shopData.shopCode = getShopVerificationCode(user.uid);
       // Allow new shops to immediately use the app (QR, printers, dashboard) while awaiting admin verification
       shopData.isOpen = true;
       shopData.autoPrintEnabled = true;
@@ -838,33 +836,21 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
             <div className="space-y-6">
               <div className="w-full space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      Shop Name <span className="text-rose-500">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="Enter your print shop name"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      Owner Phone Number <span className="text-rose-500">*</span>
-                    </label>
-                    <input
-                      type="tel"
-                      required
-                      placeholder="10-digit mobile number"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
-                    />
-                  </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Shop Name <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Enter your print shop name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1.5">
+                    No phone number needed to get started — you&apos;ll verify your WhatsApp number only when purchasing a plan or requesting a settlement.
+                  </p>
                 </div>
 
                 <div>
@@ -1670,7 +1656,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               <div className="space-y-1">
                 <h4 className="font-bold text-slate-900 text-xs">1. Partner Eligibility &amp; Store Verification</h4>
                 <p>
-                  Partners must operate a legitimate printing storefront and be at least 18 years of age. During registration, you must provide accurate business information including your shop name, contact phone number, complete street address, city, state, district, PIN code, and a working Google Maps location link. EaziPrints reviews submitted storefront details prior to activation and may request updated verification information through your Shop Dashboard whenever location or contact records require clarification.
+                  Partners must operate a legitimate printing storefront and be at least 18 years of age. During registration, you must provide accurate business information including your shop name, complete street address, city, state, district, PIN code, and a working Google Maps location link. WhatsApp number verification is required before purchasing a paid plan or requesting settlements. EaziPrints reviews submitted storefront details prior to activation and may request updated verification information through your Shop Dashboard whenever location or contact records require clarification.
                 </p>
               </div>
 

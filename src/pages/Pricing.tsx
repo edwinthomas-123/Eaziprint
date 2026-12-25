@@ -6,6 +6,7 @@ import { db, handleFirestoreError, OperationType, signInWithGoogle } from '../fi
 import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } from '../types';
 import toast from 'react-hot-toast';
 import { openRazorpayModal } from '../utils/razorpay';
+import { WhatsAppVerifyModal } from '../components/WhatsAppVerifyModal';
 import {
   getWelcomeOfferStatus,
   FREE_MONTHLY_ORDER_LIMIT,
@@ -76,6 +77,8 @@ export function Pricing({ user }: { user: User | null }) {
   const [businessPlusPrice, setBusinessPlusPrice] = useState<number>(1499);
   const [savingAdminPrice, setSavingAdminPrice] = useState(false);
   const [showAdminConfig, setShowAdminConfig] = useState(false);
+  const [showVerifyModal, setShowVerifyModal] = useState(false);
+  const [pendingPlanAfterVerify, setPendingPlanAfterVerify] = useState<SubscriptionPlanId | null>(null);
 
   useEffect(() => {
     if (!user) {
@@ -105,7 +108,7 @@ export function Pricing({ user }: { user: User | null }) {
   const currentPlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   const welcomeOffer = getWelcomeOfferStatus(shop);
 
-  const handleSelectPlan = async (planId: SubscriptionPlanId) => {
+  const handleSelectPlan = async (planId: SubscriptionPlanId, skipWaCheck = false) => {
     if (!user) {
       localStorage.setItem('intendedRole', 'shop');
       try {
@@ -129,6 +132,12 @@ export function Pricing({ user }: { user: User | null }) {
 
     if (currentPlanId === planId) {
       toast.success(`You are already on the ${PARTNER_PLANS[planId].name} plan!`);
+      return;
+    }
+
+    if (planId !== 'free' && !skipWaCheck && !shop.whatsappVerified) {
+      setPendingPlanAfterVerify(planId);
+      setShowVerifyModal(true);
       return;
     }
 
@@ -189,6 +198,13 @@ export function Pricing({ user }: { user: User | null }) {
       });
 
       const orderData = await orderRes.json();
+      if (orderData?.code === 'WHATSAPP_VERIFICATION_REQUIRED') {
+        toast.dismiss(toastId);
+        setUpgradingPlan(null);
+        setPendingPlanAfterVerify(planId);
+        setShowVerifyModal(true);
+        return;
+      }
       if (!orderRes.ok || !orderData.success || !orderData.subscriptionId || !orderData.autopay) {
         throw new Error(
           orderData.error || 'Autopay mandate is required for all paid plans, but could not be initialized. Please try again.'
@@ -556,7 +572,7 @@ export function Pricing({ user }: { user: User | null }) {
                     <span className="text-xs font-medium text-emerald-700">Current</span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500">15 days unlimited, then {FREE_MONTHLY_ORDER_LIMIT}/mo free.</p>
+                <p className="text-xs text-slate-500">7 days unlimited, then {FREE_MONTHLY_ORDER_LIMIT}/mo free.</p>
               </div>
 
               <div className="space-y-1 tabular-nums">
@@ -570,7 +586,7 @@ export function Pricing({ user }: { user: User | null }) {
               <ul className="space-y-2.5 text-xs text-slate-600 pt-4 border-t border-slate-100">
                 <li className="flex items-start gap-2">
                   <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>15 days unlimited orders</span>
+                  <span>7 days unlimited orders</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
@@ -1026,6 +1042,24 @@ export function Pricing({ user }: { user: User | null }) {
           </div>
         </div>
       </div>
+      <WhatsAppVerifyModal
+        open={showVerifyModal}
+        shop={shop}
+        shopId={shop?.id || ''}
+        purpose="plan"
+        onClose={() => {
+          setShowVerifyModal(false);
+          setPendingPlanAfterVerify(null);
+        }}
+        onVerified={() => {
+          setShowVerifyModal(false);
+          const next = pendingPlanAfterVerify;
+          setPendingPlanAfterVerify(null);
+          if (next) {
+            void handleSelectPlan(next, true);
+          }
+        }}
+      />
     </div>
   );
 }

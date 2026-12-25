@@ -82,8 +82,20 @@ export function applyPlatformPriceDistribution(
   };
 }
 
+const NON_PLATFORM_PAYMENT_MODES = new Set([
+  'testing_free',
+  'free',
+  'cash',
+  'cash_on_counter',
+  'cod',
+  'direct_upi',
+  'offline',
+  'manual',
+]);
+
 /**
  * Resolves exact settlement numbers for an order (used by Admin Settlements & Shop Settlements).
+ * Strictly counts ONLY verified platform-collected online PAID orders with a real Razorpay payment ID.
  */
 export function getOrderSettlementBreakdown(order: PrintOrder): {
   customerPaid: number;
@@ -93,42 +105,144 @@ export function getOrderSettlementBreakdown(order: PrintOrder): {
   isDemoFree: boolean;
   isSettleable: boolean;
   isSettled: boolean;
+  needsReview: boolean;
+  excludeReason?: string;
 } {
+  const mode = String(order.paymentMode || '').toLowerCase().trim();
   const isDemoFree =
     Boolean(order.testModeNoPayment) ||
-    order.paymentMode === 'testing_free' ||
-    Number(order.price || 0) <= 0;
+    mode === 'testing_free' ||
+    mode === 'free';
 
-  const isPaid =
-    !isDemoFree &&
-    (order.paymentStatus === 'PAID' ||
-      order.status === 'Payment Complete' ||
-      order.status === 'Printing Started' ||
-      order.status === 'Printing Completed' ||
-      order.status === 'Ready for Pickup' ||
-      order.status === 'Completed');
-
-  if (!isPaid) {
+  if (isDemoFree) {
     return {
       customerPaid: 0,
       shopNet: 0,
       platformFee: 0,
       isPaid: false,
-      isDemoFree,
+      isDemoFree: true,
       isSettleable: false,
       isSettled: false,
+      needsReview: false,
+      excludeReason: 'Test / demo order (no money collected)',
     };
   }
 
-  const customerPaid = Number((Number(order.amountPaid || order.price) || 0).toFixed(2));
-  const shopNet =
-    typeof order.shopNetAmount === 'number' && order.shopNetAmount >= 0
-      ? Number(order.shopNetAmount.toFixed(2))
+  if (order.settlementStatus === 'NOT_APPLICABLE') {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: false,
+      excludeReason: 'Marked non-settleable',
+    };
+  }
+
+  if (mode && NON_PLATFORM_PAYMENT_MODES.has(mode)) {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: false,
+      excludeReason: `Offline / non-platform payment (${mode})`,
+    };
+  }
+
+  if (order.status === 'Cancelled') {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: order.paymentStatus === 'PAID',
+      excludeReason: 'Order cancelled',
+    };
+  }
+
+  const refundStatus = String((order as any).refundStatus || '').toUpperCase();
+  if (order.paymentStatus === 'REFUNDED' || refundStatus === 'REFUNDED') {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: false,
+      excludeReason: 'Order refunded',
+    };
+  }
+
+  // NEVER infer paid solely from fulfillment status (Printing Started / Completed)
+  if (order.paymentStatus !== 'PAID') {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: false,
+      excludeReason: `Payment status is ${order.paymentStatus || 'UNPAID'}`,
+    };
+  }
+
+  const rzpId = String(order.razorpayPaymentId || '').trim();
+  const hasVerifiedRzpId = /^pay_[a-zA-Z0-9]+$/.test(rzpId);
+  if (!hasVerifiedRzpId) {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: order.settlementStatus === 'SETTLED',
+      needsReview: true,
+      excludeReason: 'Missing verified Razorpay payment ID',
+    };
+  }
+
+  const rawPaid =
+    typeof order.amountPaid === 'number' && Number.isFinite(order.amountPaid)
+      ? order.amountPaid
+      : Number(order.price || 0);
+  const customerPaid = Number(Math.max(0, rawPaid).toFixed(2));
+
+  if (customerPaid <= 0) {
+    return {
+      customerPaid: 0,
+      shopNet: 0,
+      platformFee: 0,
+      isPaid: false,
+      isDemoFree: false,
+      isSettleable: false,
+      isSettled: false,
+      needsReview: true,
+      excludeReason: 'Amount collected is ₹0.00',
+    };
+  }
+
+  const rawShopNet =
+    typeof order.shopNetAmount === 'number' && Number.isFinite(order.shopNetAmount) && order.shopNetAmount >= 0
+      ? order.shopNetAmount
       : customerPaid;
-  const platformFee =
-    typeof order.platformFeeAmount === 'number' && order.platformFeeAmount >= 0
-      ? Number(order.platformFeeAmount.toFixed(2))
-      : Number(Math.max(0, customerPaid - shopNet).toFixed(2));
+  // Never allow payout to exceed actual money collected from the customer
+  const shopNet = Number(Math.min(Math.max(0, rawShopNet), customerPaid).toFixed(2));
+  const platformFee = Number(Math.max(0, customerPaid - shopNet).toFixed(2));
 
   const isSettled = order.settlementStatus === 'SETTLED';
 
@@ -140,6 +254,7 @@ export function getOrderSettlementBreakdown(order: PrintOrder): {
     isDemoFree: false,
     isSettleable: shopNet > 0 && !isSettled,
     isSettled,
+    needsReview: false,
   };
 }
 
@@ -160,7 +275,7 @@ export function getNextSundayLabel(now = new Date()): string {
   });
 }
 
-export const FREE_TRIAL_DAYS = 15;
+export const FREE_TRIAL_DAYS = 7;
 export const FREE_TRIAL_DURATION_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
 export const FREE_MONTHLY_ORDER_LIMIT = 10;
 export const BUSINESS_REGULAR_MONTHLY_PRICE = 499;
@@ -181,7 +296,7 @@ export function getFreeTrialStatus(
   const subStartMs = Number(shop?.subscription?.periodStart || 0);
   const subEndMs = Number(shop?.subscription?.periodEnd || 0);
 
-  // If admin explicitly granted a custom periodEnd, respect it; otherwise anchor 15 days to shop creation.
+  // If admin explicitly granted a custom periodEnd, respect it; otherwise anchor 7 days to shop creation.
   if (shop?.subscription?.adminGranted && subEndMs > 0) {
     const start = subStartMs > 0 ? subStartMs : subEndMs - FREE_TRIAL_DURATION_MS;
     const msLeft = subEndMs - nowMs;

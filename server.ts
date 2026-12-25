@@ -62,6 +62,12 @@ import {
   registerKnownPartnerCodes,
   syncPartnerRecordInMemory,
   removePartnerRecordFromMemory,
+  registerPendingShopVerification,
+  getPendingShopVerification,
+  findPartnerByCode,
+  buildReferralSignupMessage,
+  buildReferralFreeReminderMessage,
+  buildReferralApprovedMessage,
 } from './serverWhatsAppService.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 import {
@@ -2150,7 +2156,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
     }
 
-    const FREE_TRIAL_DAYS = 15;
+    const FREE_TRIAL_DAYS = 7;
     const FREE_TRIAL_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
     const FREE_MONTHLY_ORDER_LIMIT = 10;
     const INTRO_COUPON_CODE = 'WELCOME199';
@@ -2185,7 +2191,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       isTrialExpired = !isPendingVerification && now > trialEnd;
       trialDaysRemaining = now <= trialEnd ? Math.max(1, Math.ceil((trialEnd - now) / (24 * 60 * 60 * 1000))) : 0;
 
-      // During the first 15 days, track against the trial window; after 15 days, reset cleanly every calendar month (10 free orders/month).
+      // During the first 7 days, track against the trial window; after 7 days, reset cleanly every calendar month (10 free orders/month).
       if (isTrialExpired) {
         periodStart = calendarStart;
         periodEnd = calendarEnd;
@@ -2251,7 +2257,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     const PLAN_LIMITS: Record<string, number | null> = {
-      free: isTrialExpired ? FREE_MONTHLY_ORDER_LIMIT : null, // Unlimited during first 15 days, then 10 orders/month free
+      free: isTrialExpired ? FREE_MONTHLY_ORDER_LIMIT : null, // Unlimited during first 7 days, then 10 orders/month free
       starter: 200,
       business: null,        // UNLIMITED
       business_annual: null, // UNLIMITED (Full Year)
@@ -2969,6 +2975,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             });
           }
           console.log(`[Razorpay Webhook] Autopay renewal processed for shop ${shopId} (${planId}).`);
+          const wasFreeBefore = String(existingShopDoc?.plan || existingSub?.plan || 'free').toLowerCase() === 'free';
+          if (wasFreeBefore && existingShopDoc?.referralCode) {
+            void notifyPartnerOnReferralEvent('approved', existingShopDoc, planId === 'business_annual' ? '₹4,999 Yearly Plan' : planId === 'business' ? '₹499 Paid Plan' : `${planId.toUpperCase()} Plan`).catch(() => {});
+          }
           getFirestoreDoc('shops', shopId)
             .then((shopDoc) =>
               sendPartnerSubscriptionConfirmationEmail({
@@ -3316,6 +3326,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
+      // Require verified WhatsApp number before purchasing any paid plan
+      if (!existingShop?.whatsappVerified) {
+        return res.status(403).json({
+          success: false,
+          code: 'WHATSAPP_VERIFICATION_REQUIRED',
+          error: 'Please verify your WhatsApp number before purchasing a plan.',
+        });
+      }
+
       // Ensure live Razorpay credentials exist before starting checkout
       const rzpClient = getPlatformRazorpayClient();
       const { keyId: platformKeyId } = getPlatformRazorpayCredentials();
@@ -3340,7 +3359,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({
           error: offerEligibility.alreadyUsed
             ? 'The WELCOME199 first-month offer has already been redeemed for this shop.'
-            : 'WELCOME199 unlocks automatically after your 15-day unlimited free trial ends.'
+            : 'WELCOME199 unlocks automatically after your 7-day unlimited free trial ends.'
         });
       }
 
@@ -3669,6 +3688,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }).catch((mailErr) => {
         console.error('[Subscription] Error sending partner welcome email:', mailErr);
       });
+
+      // Notify referring partner on WhatsApp that their ₹400 commission is approved!
+      if (existingShop?.referralCode && ['business', 'business_annual', 'business_plus', 'starter'].includes(planId)) {
+        const planLabel =
+          planId === 'business_annual'
+            ? '₹4,999 Yearly Plan'
+            : planId === 'business'
+            ? '₹499 Paid Plan'
+            : planId === 'business_plus'
+            ? 'Business Plus Plan'
+            : 'Starter Plan';
+        void notifyPartnerOnReferralEvent('approved', existingShop, planLabel, authToken).catch(() => {});
+      }
 
       res.json({
         success: true,
@@ -6282,6 +6314,120 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  // Deduplicated automated WhatsApp alerts to referring printer technician partners
+  const sentReferralSignupShops = new Set<string>();
+  const sentReferralApprovedShops = new Set<string>();
+
+  async function sendReferralAlertMessage(params: {
+    partnerPhone: string;
+    partnerName?: string;
+    shopName: string;
+    body: string;
+    sentBy: string;
+    authToken?: string;
+    templateName?: string;
+    templateLanguage?: string;
+    templateParams?: string[];
+  }): Promise<{ ok: boolean; wamid?: string; error?: string }> {
+    const phone = normalizeWaPhone(params.partnerPhone);
+    if (!phone) return { ok: false, error: 'Invalid partner WhatsApp number' };
+    const templateName = String(params.templateName || '').trim().slice(0, 160);
+    const templateLanguage = String(params.templateLanguage || 'en').trim().slice(0, 20) || 'en';
+    const sendRes = templateName
+      ? await sendWhatsAppTemplateMessage({
+          to: phone,
+          templateName,
+          templateLanguage,
+          bodyParams: params.templateParams || [params.shopName],
+        })
+      : await sendWhatsAppTextMessage({ to: phone, body: params.body, previewUrl: true });
+
+    if (!sendRes.ok) {
+      return { ok: false, error: sendRes.errorMessage || 'WhatsApp delivery failed' };
+    }
+
+    const fsHelpers = getWaFirestoreHelpers();
+    const sentAt = Date.now();
+    const msgId = sanitizeWaMessageId(sendRes.wamid || `ref_${sentAt}`);
+    await upsertConversationWithIncrement({
+      fs: fsHelpers,
+      phone,
+      authToken: params.authToken,
+      fields: {
+        phone,
+        ...(params.partnerName ? { contactName: String(params.partnerName).slice(0, 120) } : {}),
+        shopName: String(params.shopName).slice(0, 160),
+        status: 'open',
+        lastMessageText: params.body.slice(0, 480),
+        lastMessageType: templateName ? 'template' : 'text',
+        lastMessageDirection: 'out',
+        lastMessageStatus: 'sent',
+        lastMessageAt: sentAt,
+        updatedAt: sentAt,
+      },
+    }).catch(() => {});
+
+    await fsHelpers
+      .updateDoc(
+        `wa_conversations/${phone}/messages`,
+        msgId,
+        {
+          id: msgId,
+          phone,
+          ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+          direction: 'out',
+          type: templateName ? 'template' : 'text',
+          body: params.body,
+          ...(templateName ? { templateName, templateLanguage } : {}),
+          status: 'sent',
+          sentBy: params.sentBy,
+          timestamp: sentAt,
+        },
+        params.authToken
+      )
+      .catch(() => {});
+
+    return { ok: true, wamid: sendRes.wamid };
+  }
+
+  async function notifyPartnerOnReferralEvent(
+    eventType: 'signup' | 'approved',
+    shop: any,
+    planLabel?: string,
+    authToken?: string
+  ): Promise<void> {
+    const shopId = String(shop?.id || shop?.ownerId || '').trim();
+    const refCode = String(shop?.referralCode || '').trim().toUpperCase();
+    if (!refCode || !shopId) return;
+
+    const dedupSet = eventType === 'signup' ? sentReferralSignupShops : sentReferralApprovedShops;
+    const dedupKey = `${shopId}_${refCode}`;
+    if (dedupSet.has(dedupKey)) return;
+
+    const partner = findPartnerByCode(refCode);
+    if (!partner?.phone) return;
+
+    const shopName = String(shop?.name || 'New Print Shop').trim().slice(0, 120);
+    const body =
+      eventType === 'signup'
+        ? buildReferralSignupMessage(shopName, refCode)
+        : buildReferralApprovedMessage(shopName, refCode, planLabel || '₹499 Paid Plan');
+
+    dedupSet.add(dedupKey);
+    const res = await sendReferralAlertMessage({
+      partnerPhone: partner.phone,
+      partnerName: partner.name,
+      shopName,
+      body,
+      sentBy: eventType === 'signup' ? 'Referral Signup Bot' : 'Referral Approved Bot',
+      authToken,
+    });
+    if (!res.ok) {
+      dedupSet.delete(dedupKey);
+      console.warn(`[Referral WA] ${eventType} alert failed for partner ${partner.phone}:`, res.error);
+    }
+  }
+
   // Authenticated one-time welcome email for freshly registered print shops (noreply@eaziprints.com)
   const sentRegistrationEmails = new Map<string, number>();
   app.post('/api/shops/notify-registered', async (req, res) => {
@@ -6311,6 +6457,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       sentRegistrationEmails.set(verified.uid, Date.now());
+      // Send WhatsApp referral congratulation message to referring partner immediately
+      if (shop.referralCode) {
+        void notifyPartnerOnReferralEvent('signup', { ...shop, id: verified.uid }, undefined, token).catch(() => {});
+      }
       const result = await sendShopRegisteredEmail({
         shop,
         fallbackEmail: verified.email,
@@ -7322,6 +7472,392 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     const phone = normalizeWaPhone(req.params?.phone);
     if (phone) removePartnerRecordFromMemory(phone);
     res.json({ success: true });
+  });
+
+  // ── Shop WhatsApp Number Verification (Authenticated Shop Owner) ──
+  const deriveShopVerifyCode = (shopId: string, existingCode?: unknown): string => {
+    const clean = String(existingCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (/^[A-Z0-9]{4,12}$/.test(clean)) return clean;
+    const raw = String(shopId || 'SHOP').trim();
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      hash ^= raw.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let suffix = '';
+    let n = hash >>> 0;
+    for (let i = 0; i < 4; i++) {
+      suffix += alphabet[n % alphabet.length];
+      n = Math.floor(n / alphabet.length) ^ (i * 7 + 3);
+    }
+    return `EP${suffix}`;
+  };
+
+  app.post('/api/shops/:shopId/whatsapp-verify-init', async (req: any, res) => {
+    try {
+      const shopId = String(req.params?.shopId || '').trim();
+      const authCheck = await verifyShopOwnerAuth(req, shopId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
+      }
+      const shop = authCheck.shop || {};
+      const authToken = authCheck.authToken;
+      const shopCode = deriveShopVerifyCode(shopId, shop.shopCode);
+      const shopName = String(shop.name || 'EaziPrints Shop').slice(0, 160);
+      const ownerUid = String(shop.ownerId || shopId).slice(0, 128);
+      const alreadyVerified = Boolean(shop.whatsappVerified);
+      const now = Date.now();
+
+      const fsHelpers = getWaFirestoreHelpers();
+      // Save shopCode on shop doc if missing
+      if (!shop.shopCode) {
+        await fsHelpers.updateDoc('shops', shopId, { shopCode, updatedAt: now }, authToken).catch(() => null);
+      }
+
+      registerPendingShopVerification({
+        shopCode,
+        shopId,
+        shopName,
+        ownerUid,
+        status: alreadyVerified ? 'verified' : 'pending',
+        verifiedPhone: shop.whatsappPhone || '',
+        verifiedAt: shop.whatsappVerifiedAt || undefined,
+      });
+
+      if (!alreadyVerified) {
+        await fsHelpers.updateDoc(
+          'wa_shop_verifications',
+          shopCode,
+          {
+            shopCode,
+            shopId,
+            shopName,
+            ownerUid,
+            status: 'pending',
+            verifiedPhone: '',
+            updatedAt: now,
+          },
+          authToken
+        ).catch(() => null);
+      }
+
+      const message = `Hi EaziPrint\nVerify my number ${shopCode}`;
+      const waUrl = `https://wa.me/919048639020?text=${encodeURIComponent(message)}`;
+      res.json({
+        success: true,
+        shopCode,
+        message,
+        waUrl,
+        displayNumber: '9048639020',
+        alreadyVerified,
+        verifiedPhone: alreadyVerified ? String(shop.whatsappPhone || shop.phone || '') : '',
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Could not start WhatsApp verification' });
+    }
+  });
+
+  app.get('/api/shops/:shopId/whatsapp-verify-status', async (req: any, res) => {
+    try {
+      const shopId = String(req.params?.shopId || '').trim();
+      const authCheck = await verifyShopOwnerAuth(req, shopId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
+      }
+      const shop = authCheck.shop || {};
+      const shopCode = deriveShopVerifyCode(shopId, shop.shopCode);
+      const mem = getPendingShopVerification(shopCode);
+      const verified = Boolean(shop.whatsappVerified || mem?.status === 'verified');
+      const verifiedPhone = String(shop.whatsappPhone || mem?.verifiedPhone || '');
+      res.json({ success: true, verified, shopCode, verifiedPhone });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Status check failed' });
+    }
+  });
+
+  // ── Admin: Send Partner Referral Lifecycle WhatsApp Alert (Signup / Free-Plan Reminder / ₹400 Approved) ──
+  app.post('/api/admin/whatsapp/partners/send-referral-alert', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const body = req.body || {};
+      const type = String(body.type || 'reminder').trim() as 'signup' | 'reminder' | 'approved';
+      if (!['signup', 'reminder', 'approved'].includes(type)) {
+        return res.status(400).json({ success: false, error: 'Invalid referral alert type.' });
+      }
+      const partnerPhone = normalizeWaPhone(body.partnerPhone);
+      if (!partnerPhone) {
+        return res.status(400).json({ success: false, error: 'Valid partner WhatsApp number is required.' });
+      }
+      const partnerName = String(body.partnerName || 'Partner').trim().slice(0, 120);
+      const partnerCode = String(body.partnerCode || '').trim().toUpperCase().slice(0, 32);
+      const shopName = String(body.shopName || 'your referred shop').trim().slice(0, 120);
+      const planLabel = String(body.planLabel || '₹499 Paid Plan').trim().slice(0, 80);
+      const templateName = String(body.templateName || '').trim().slice(0, 160);
+      const templateLanguage = String(body.templateLanguage || 'en').trim().slice(0, 20) || 'en';
+
+      const msgBody =
+        typeof body.customMessage === 'string' && body.customMessage.trim()
+          ? body.customMessage.trim().slice(0, 1200)
+          : type === 'signup'
+          ? buildReferralSignupMessage(shopName, partnerCode)
+          : type === 'approved'
+          ? buildReferralApprovedMessage(shopName, partnerCode, planLabel)
+          : buildReferralFreeReminderMessage(shopName, partnerCode);
+
+      const sentBy =
+        type === 'signup'
+          ? 'Referral Signup Alert'
+          : type === 'approved'
+          ? 'Referral Approved Alert'
+          : 'Referral Reminder Alert';
+
+      const sendRes = await sendReferralAlertMessage({
+        partnerPhone,
+        partnerName,
+        shopName,
+        body: msgBody,
+        sentBy,
+        authToken,
+        templateName,
+        templateLanguage,
+        templateParams: [shopName, partnerCode || 'PARTNER', planLabel],
+      });
+
+      if (!sendRes.ok) {
+        return res.status(400).json({
+          success: false,
+          error: sendRes.error || 'Could not send WhatsApp alert (outside 24h window, use an approved Meta template).',
+        });
+      }
+
+      res.json({ success: true, wamid: sendRes.wamid });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send referral alert' });
+    }
+  });
+
+  // ── Admin: Send Plan Expiry Reminders ──
+  app.post('/api/admin/whatsapp/send-expiry-reminders', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const body = req.body || {};
+      const recipients = Array.isArray(body.recipients) ? body.recipients.slice(0, 200) : [];
+      if (recipients.length === 0) {
+        return res.status(400).json({ success: false, error: 'Select at least one shop to remind.' });
+      }
+      const messageTemplate = String(
+        body.messageTemplate ||
+          'Hi {{SHOP_NAME}}, your EaziPrints plan ends tomorrow! ⚠️\n\nRecharge today for uninterrupted auto-prints & instant UPI orders:\nhttps://eaziprints.com/pricing'
+      ).slice(0, 1500);
+      const templateName = String(body.templateName || '').trim().slice(0, 160);
+      const templateLanguage = String(body.templateLanguage || 'en').trim().slice(0, 20) || 'en';
+      const fsHelpers = getWaFirestoreHelpers();
+
+      let sent = 0;
+      let failed = 0;
+      const results: Array<{ shopId: string; phone: string; ok: boolean; error?: string }> = [];
+
+      for (const r of recipients) {
+        const shopId = String(r?.shopId || '').trim();
+        const shopName = String(r?.shopName || 'Partner Print Shop').trim().slice(0, 120);
+        const phone = normalizeWaPhone(r?.phone);
+        const planLabel = String(r?.planLabel || 'Pro Plan').trim().slice(0, 60);
+        if (!phone) {
+          failed++;
+          results.push({ shopId, phone: '', ok: false, error: 'Missing valid WhatsApp number' });
+          continue;
+        }
+        const rendered = messageTemplate
+          .replace(/\{\{\s*SHOP_NAME\s*\}\}/gi, shopName)
+          .replace(/\{\{\s*PLAN\s*\}\}/gi, planLabel)
+          .trim();
+
+        const sendRes = templateName
+          ? await sendWhatsAppTemplateMessage({
+              to: phone,
+              templateName,
+              templateLanguage,
+              bodyParams: [shopName, planLabel],
+            })
+          : await sendWhatsAppTextMessage({ to: phone, body: rendered, previewUrl: true });
+
+        if (sendRes.ok) {
+          sent++;
+          const sentAt = Date.now();
+          const msgId = sanitizeWaMessageId(sendRes.wamid || `rem_${sentAt}`);
+          await upsertConversationWithIncrement({
+            fs: fsHelpers,
+            phone,
+            authToken,
+            fields: {
+              phone,
+              shopName,
+              status: 'open',
+              lastMessageText: rendered.slice(0, 480),
+              lastMessageType: templateName ? 'template' : 'text',
+              lastMessageDirection: 'out',
+              lastMessageStatus: 'sent',
+              lastMessageAt: sentAt,
+              updatedAt: sentAt,
+            },
+          });
+          await fsHelpers.updateDoc(
+            `wa_conversations/${phone}/messages`,
+            msgId,
+            {
+              id: msgId,
+              phone,
+              ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+              direction: 'out',
+              type: templateName ? 'template' : 'text',
+              body: rendered,
+              ...(templateName ? { templateName, templateLanguage } : {}),
+              status: 'sent',
+              sentBy: 'Expiry Reminder',
+              timestamp: sentAt,
+            },
+            authToken
+          );
+          if (shopId) {
+            await fsHelpers.updateDoc('shops', shopId, { lastExpiryReminderAt: sentAt, updatedAt: sentAt }, authToken).catch(() => null);
+          }
+          results.push({ shopId, phone, ok: true });
+        } else {
+          failed++;
+          results.push({ shopId, phone, ok: false, error: sendRes.errorMessage || 'Send failed' });
+        }
+      }
+
+      res.json({ success: true, sent, failed, results });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Expiry reminder broadcast failed' });
+    }
+  });
+
+  // ── Admin: Send New Offers / Partner Store Updates Broadcast ──
+  app.post('/api/admin/whatsapp/send-offer-broadcast', async (req: any, res) => {
+    try {
+      const authToken = req.authToken as string | undefined;
+      const body = req.body || {};
+      const title = String(body.title || '').trim().slice(0, 140);
+      const discountText = String(body.discountText || '').trim().slice(0, 80);
+      const messageBody = String(body.body || '').trim().slice(0, 1200);
+      const rawRedirect = String(body.redirectUrl || '').trim();
+      const redirectUrl = /^https?:\/\/\S+$/i.test(rawRedirect) ? rawRedirect.slice(0, 500) : '';
+      const mediaId = String(body.mediaId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 160);
+      const templateName = String(body.templateName || '').trim().slice(0, 160);
+      const templateLanguage = String(body.templateLanguage || 'en').trim().slice(0, 20) || 'en';
+      const recipients = Array.isArray(body.recipients) ? body.recipients.slice(0, 300) : [];
+
+      if (rawRedirect && !redirectUrl) {
+        return res.status(400).json({ success: false, error: 'Redirect link must start with https:// or http://' });
+      }
+      if (!title && !messageBody) {
+        return res.status(400).json({ success: false, error: 'Enter an offer headline or message body.' });
+      }
+      if (recipients.length === 0) {
+        return res.status(400).json({ success: false, error: 'No valid recipients selected.' });
+      }
+
+      const parts: string[] = [];
+      if (title) parts.push(`*${title}*`);
+      if (discountText) parts.push(`🔥 *${discountText}*`);
+      if (messageBody) parts.push(messageBody);
+      if (redirectUrl) parts.push(`👉 ${redirectUrl}`);
+      const fullCaption = parts.join('\n\n').slice(0, 1024);
+      const fsHelpers = getWaFirestoreHelpers();
+
+      let sent = 0;
+      let failed = 0;
+      const results: Array<{ phone: string; ok: boolean; error?: string }> = [];
+
+      for (const r of recipients) {
+        const phone = normalizeWaPhone(r?.phone);
+        const name = String(r?.name || r?.shopName || 'Partner').trim().slice(0, 120);
+        if (!phone) {
+          failed++;
+          results.push({ phone: '', ok: false, error: 'Invalid phone' });
+          continue;
+        }
+        const personalized = fullCaption
+          .replace(/\{\{\s*NAME\s*\}\}/gi, name)
+          .replace(/\{\{\s*SHOP_NAME\s*\}\}/gi, String(r?.shopName || name).trim())
+          .slice(0, 1024);
+
+        let sendRes: { ok: boolean; wamid?: string; errorMessage?: string };
+        if (templateName) {
+          sendRes = await sendWhatsAppTemplateMessage({
+            to: phone,
+            templateName,
+            templateLanguage,
+            bodyParams: [name, discountText || title || 'Special Offer', redirectUrl || 'https://eaziprints.com'],
+            ...(mediaId ? { headerFormat: 'IMAGE', headerMediaUrl: `meta:${mediaId}` } : {}),
+          });
+        } else if (mediaId) {
+          sendRes = await sendWhatsAppMediaMessage({
+            to: phone,
+            mediaType: 'image',
+            mediaId,
+            caption: personalized,
+          });
+        } else {
+          sendRes = await sendWhatsAppTextMessage({
+            to: phone,
+            body: personalized,
+            previewUrl: true,
+          });
+        }
+
+        if (sendRes.ok) {
+          sent++;
+          const sentAt = Date.now();
+          const msgId = sanitizeWaMessageId(sendRes.wamid || `offer_${sentAt}`);
+          await upsertConversationWithIncrement({
+            fs: fsHelpers,
+            phone,
+            authToken,
+            fields: {
+              phone,
+              ...(r?.shopName ? { shopName: String(r.shopName).slice(0, 160) } : {}),
+              status: 'open',
+              lastMessageText: personalized.slice(0, 480),
+              lastMessageType: templateName ? 'template' : mediaId ? 'image' : 'text',
+              lastMessageDirection: 'out',
+              lastMessageStatus: 'sent',
+              lastMessageAt: sentAt,
+              updatedAt: sentAt,
+            },
+          });
+          await fsHelpers.updateDoc(
+            `wa_conversations/${phone}/messages`,
+            msgId,
+            {
+              id: msgId,
+              phone,
+              ...(sendRes.wamid ? { wamid: sendRes.wamid.slice(0, 200) } : {}),
+              direction: 'out',
+              type: templateName ? 'template' : mediaId ? 'image' : 'text',
+              body: personalized,
+              ...(mediaId ? { mediaId } : {}),
+              ...(templateName ? { templateName, templateLanguage } : {}),
+              status: 'sent',
+              sentBy: 'Offer Broadcast',
+              timestamp: sentAt,
+            },
+            authToken
+          );
+          results.push({ phone, ok: true });
+        } else {
+          failed++;
+          results.push({ phone, ok: false, error: sendRes.errorMessage || 'Send failed' });
+        }
+      }
+
+      res.json({ success: true, sent, failed, results });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Offer broadcast failed' });
+    }
   });
 
   app.get('/api/admin/whatsapp/diagnostics', async (_req, res) => {

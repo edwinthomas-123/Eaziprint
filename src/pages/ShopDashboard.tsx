@@ -1794,7 +1794,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     .filter((curr) => isToday((curr as any).paidAt || curr.createdAt))
     .reduce((acc, curr) => {
       const breakdown = getOrderSettlementBreakdown(curr);
-      return acc + (breakdown.isPaid ? breakdown.shopNet : Number(curr.shopNetAmount ?? curr.price) || 0);
+      return acc + (breakdown.isPaid ? breakdown.shopNet : 0);
     }, 0);
 
   const waitingOrders = paidOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
@@ -2203,7 +2203,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 {activePlanId === 'free'
                   ? freeTrial.isExpired
                     ? 'Free (10/mo)'
-                    : '15-day free'
+                    : '7-day free'
                   : currentPlanConfig.name}
               </button>
             </div>

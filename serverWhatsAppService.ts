@@ -1354,6 +1354,10 @@ export interface WaAutoReplyConfig {
   enquiryRules: WaEnquiryRule[];
   fallbackEnquiryEnabled: boolean;
   fallbackEnquiryText: string;
+  expiryReminderEnabled: boolean;
+  expiryReminderText: string;
+  expiryReminderTemplateName: string;
+  expiryReminderTemplateLang: string;
   updatedAt: number;
 }
 
@@ -1452,6 +1456,11 @@ const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
   fallbackEnquiryEnabled: true,
   fallbackEnquiryText:
     'Thanks for messaging *EaziPrints*! 🙏\nOur team has received your enquiry.\n\nFor instant info, reply:\n• *PRICE* — Plans (₹499/mo)\n• *VIDEO* — Shop setup demo\n• *TOOLS* — 100+ free print tools\n• *PARTNER* — Get your Partner Code\n• *SUPPORT* — Talk to our team',
+  expiryReminderEnabled: true,
+  expiryReminderText:
+    'Hi {{SHOP_NAME}}, your EaziPrints plan ends tomorrow! ⚠️\n\nRecharge today for uninterrupted auto-prints & instant UPI orders:\nhttps://eaziprints.com/pricing',
+  expiryReminderTemplateName: '',
+  expiryReminderTemplateLang: 'en',
   updatedAt: 0,
 };
 
@@ -1462,6 +1471,112 @@ let autoReplyConfigCache: WaAutoReplyConfig = {
 const lastAutoReplySentAt = new Map<string, number>();
 const lastRuleReplySentAt = new Map<string, number>();
 const lastFallbackReplySentAt = new Map<string, number>();
+
+// Shop WhatsApp Number Verification registry (code -> shop metadata)
+export interface PendingShopVerification {
+  shopCode: string;
+  shopId: string;
+  shopName: string;
+  ownerUid: string;
+  status: 'pending' | 'verified';
+  verifiedPhone?: string;
+  verifiedAt?: number;
+  updatedAt: number;
+}
+
+const pendingShopVerifications = new Map<string, PendingShopVerification>();
+
+export function registerPendingShopVerification(entry: Omit<PendingShopVerification, 'updatedAt'>): PendingShopVerification {
+  const code = String(entry.shopCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  const full: PendingShopVerification = {
+    ...entry,
+    shopCode: code,
+    updatedAt: Date.now(),
+  };
+  pendingShopVerifications.set(code, full);
+  return full;
+}
+
+export function getPendingShopVerification(shopCode: string): PendingShopVerification | undefined {
+  const code = String(shopCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  return pendingShopVerifications.get(code);
+}
+
+export function extractShopVerifyCodeFromMessage(text: string): string | null {
+  const clean = String(text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  const patterns = [
+    /verify\s+(?:my\s+)?(?:whatsapp\s+)?(?:number|no\.?|phone|shop|account)\s*[:\-]?\s*([A-Z0-9]{4,12})\b/i,
+    /hi\s+eazi\s*prints?\s+verify\s+(?:my\s+)?(?:number\s*)?([A-Z0-9]{4,12})\b/i,
+    /^verify\s+([A-Z0-9]{4,12})$/i,
+  ];
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m && m[1]) {
+      return m[1].toUpperCase();
+    }
+  }
+  return null;
+}
+
+export async function linkVerifiedWhatsAppToShop(params: {
+  fs: WaFirestoreHelpers;
+  shopCode: string;
+  shopId: string;
+  shopName: string;
+  ownerUid: string;
+  verifiedPhone: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { fs, shopCode, shopId, shopName, ownerUid, verifiedPhone } = params;
+  const now = Date.now();
+  const cleanCode = String(shopCode || '').trim().toUpperCase();
+  const cleanPhone = normalizeWaPhone(verifiedPhone);
+  if (!cleanPhone || !shopId || !/^[A-Z0-9]{4,12}$/.test(cleanCode)) {
+    return { ok: false, error: 'Invalid verification parameters' };
+  }
+
+  const verifyProof = fs.generateProof(`wa_shop_verify:${shopId}:${cleanPhone}:${cleanCode}:${now}`);
+  const verRecordProof = fs.generateProof(`wa_ver_rec:${cleanCode}:${shopId}:${cleanPhone}:${now}`);
+
+  const shopUpdated = await fs.updateDoc('shops', shopId, {
+    phone: cleanPhone,
+    whatsappPhone: cleanPhone,
+    whatsappVerified: true,
+    whatsappVerifiedAt: now,
+    whatsappVerifyProof: verifyProof,
+    shopCode: cleanCode,
+    updatedAt: now,
+  });
+
+  if (!shopUpdated) {
+    return { ok: false, error: `shop_update_failed:${shopId}` };
+  }
+
+  await fs.updateDoc('wa_shop_verifications', cleanCode, {
+    shopCode: cleanCode,
+    shopId,
+    shopName: String(shopName || '').slice(0, 160),
+    ownerUid: String(ownerUid || shopId).slice(0, 128),
+    status: 'verified',
+    verifiedPhone: cleanPhone,
+    verifiedAt: now,
+    serverProof: verRecordProof,
+    updatedAt: now,
+  });
+
+  pendingShopVerifications.set(cleanCode, {
+    shopCode: cleanCode,
+    shopId,
+    shopName,
+    ownerUid,
+    status: 'verified',
+    verifiedPhone: cleanPhone,
+    verifiedAt: now,
+    updatedAt: now,
+  });
+
+  return { ok: true };
+}
 
 // In-memory Partner onboarding sessions & unique code registry
 // (Mirrored to Firestore `wa_partners/{phone}` via serverProof so Admin sees every partner immediately.)
@@ -1509,6 +1624,52 @@ export function removePartnerRecordFromMemory(phone: string): void {
   const normalized = normalizeWaPhone(phone);
   if (!normalized) return;
   partnerSessions.delete(normalized);
+}
+
+export function findPartnerByCode(code: string): WaPartnerRecord | null {
+  const clean = String(code || '').trim().toUpperCase();
+  if (!clean) return null;
+  for (const partner of partnerSessions.values()) {
+    if (String(partner.partnerCode || '').trim().toUpperCase() === clean && partner.status !== 'paused') {
+      return partner;
+    }
+  }
+  return null;
+}
+
+export function buildReferralSignupMessage(shopName: string, code: string): string {
+  const cleanName = String(shopName || 'a new print shop').trim().slice(0, 120);
+  const cleanCode = String(code || '').trim().toUpperCase();
+  return [
+    `🎉 *Congratulations!*`,
+    `A new shop *${cleanName}* just registered under your referral code *${cleanCode}*.`,
+    `Your *₹400 commission* is waiting! 💰`,
+    `Whenever *${cleanName}* converts from the Free plan (7-day trial) to the *₹499 paid plan*, your commission will be approved right away.`,
+  ].join('\n\n');
+}
+
+export function buildReferralFreeReminderMessage(shopName: string, code: string): string {
+  const cleanName = String(shopName || 'your referred shop').trim().slice(0, 120);
+  const cleanCode = String(code || '').trim().toUpperCase();
+  return [
+    `⏰ *Reminder — Don't lose your ₹400!*`,
+    `Your referral *${cleanName}* (Code: *${cleanCode}*) is still on the *Free plan*.`,
+    `Their free trial is only *7 days* — please follow up and help them upgrade to the *₹499 paid plan* so your ₹400 commission isn't missed!`,
+  ].join('\n\n');
+}
+
+export function buildReferralApprovedMessage(
+  shopName: string,
+  code: string,
+  planLabel: string = '₹499 Paid Plan'
+): string {
+  const cleanName = String(shopName || 'your referred shop').trim().slice(0, 120);
+  const cleanCode = String(code || '').trim().toUpperCase();
+  return [
+    `🎉 *Congratulations! Your ₹400 is Approved!*`,
+    `Your referred shop *${cleanName}* (Code: *${cleanCode}*) upgraded to the *${planLabel}*.`,
+    `Your *₹400 commission* will be credited directly to your UPI within *24 hours*. Thank you for partnering with EaziPrints!`,
+  ].join('\n\n');
 }
 
 /**
@@ -1788,6 +1949,22 @@ export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoR
       typeof partial.fallbackEnquiryText === 'string'
         ? partial.fallbackEnquiryText.slice(0, 1500)
         : autoReplyConfigCache.fallbackEnquiryText,
+    expiryReminderEnabled:
+      typeof partial.expiryReminderEnabled === 'boolean'
+        ? partial.expiryReminderEnabled
+        : autoReplyConfigCache.expiryReminderEnabled,
+    expiryReminderText:
+      typeof partial.expiryReminderText === 'string'
+        ? partial.expiryReminderText.slice(0, 1500)
+        : autoReplyConfigCache.expiryReminderText,
+    expiryReminderTemplateName:
+      typeof partial.expiryReminderTemplateName === 'string'
+        ? partial.expiryReminderTemplateName.trim().slice(0, 160)
+        : autoReplyConfigCache.expiryReminderTemplateName,
+    expiryReminderTemplateLang:
+      typeof partial.expiryReminderTemplateLang === 'string'
+        ? partial.expiryReminderTemplateLang.trim().slice(0, 20) || 'en'
+        : autoReplyConfigCache.expiryReminderTemplateLang,
     updatedAt: Date.now(),
   };
   return getAutoReplyConfig();
@@ -2520,6 +2697,50 @@ export async function handleMetaWebhookEvents(params: {
         const ar = autoReplyConfigCache;
         const cleanIncomingText = String(textBody || '').trim();
         const lowerIncoming = cleanIncomingText.toLowerCase();
+
+        // 2b. Shop WhatsApp Number Verification ("Hi EaziPrint Verify my number EP4K92")
+        const verifyCode = cleanIncomingText ? extractShopVerifyCodeFromMessage(cleanIncomingText) : null;
+        if (verifyCode) {
+          const pending = getPendingShopVerification(verifyCode);
+          if (pending && pending.shopId) {
+            const linkRes = await linkVerifiedWhatsAppToShop({
+              fs,
+              shopCode: verifyCode,
+              shopId: pending.shopId,
+              shopName: pending.shopName,
+              ownerUid: pending.ownerUid,
+              verifiedPhone: fromPhone,
+            });
+            if (linkRes.ok) {
+              const confirmMsg =
+                `✅ *WhatsApp Verified!*\n\nYour number (+${fromPhone}) is now linked to *${pending.shopName || 'your EaziPrints shop'}* (Code: *${verifyCode}*).\n\nYou can return to EaziPrints now to complete your plan purchase or settlement request. You'll also receive plan reminders & exclusive partner updates here.`;
+              await sendAndMirrorAutoReply(confirmMsg, 'Verification Bot');
+              const convNoteProof = fs.generateProof(`wa_conv:${fromPhone}:${Date.now()}`);
+              await upsertConversationWithIncrement({
+                fs,
+                phone: fromPhone,
+                fields: {
+                  phone: fromPhone,
+                  shopName: String(pending.shopName || '').slice(0, 160),
+                  notes: `Verified Shop: ${pending.shopName} (${verifyCode}) | Shop ID: ${pending.shopId}`.slice(0, 2000),
+                  status: 'resolved',
+                  lastMessageAt: Date.now(),
+                  serverProof: convNoteProof,
+                  updatedAt: Date.now(),
+                },
+              });
+              continue;
+            } else {
+              errors.push(linkRes.error || `verify_link_failed:${verifyCode}`);
+            }
+          } else {
+            await sendAndMirrorAutoReply(
+              `We couldn't find an active verification request for code *${verifyCode}*. Please open *EaziPrints → Plan / Settlements → Verify WhatsApp* and tap the verification button again.`,
+              'Verification Bot'
+            );
+            continue;
+          }
+        }
 
         // 3. PARTNER-UP 2-Step Onboarding Flow (Button tap "PARTNER UP" or reply "PARTNER")
         if (ar.partnerFlowEnabled && cleanIncomingText) {

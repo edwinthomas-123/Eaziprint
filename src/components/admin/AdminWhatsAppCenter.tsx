@@ -54,8 +54,9 @@ import {
   templateHasOptOutHint,
 } from '../../utils/whatsappUtils';
 import { AdminWaPartnersTab } from './AdminWaPartnersTab';
+import { AdminWaOffersTab } from './AdminWaOffersTab';
 
-type WaSubTab = 'campaigns' | 'partners' | 'leads' | 'templates' | 'optouts' | 'setup';
+type WaSubTab = 'campaigns' | 'partners' | 'offers' | 'leads' | 'templates' | 'optouts' | 'setup';
 
 interface SampleTemplate {
   label: string;
@@ -1540,6 +1541,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
           {[
             { id: 'campaigns', label: 'Campaigns' },
             { id: 'partners', label: 'Partners & Auto-Reply' },
+            { id: 'offers', label: 'Reminders & Offers' },
             { id: 'leads', label: `Leads (${leads.length})` },
             { id: 'templates', label: `Templates (${templates.length})` },
             { id: 'optouts', label: `Opt-Outs (${optOuts.length})` },
@@ -1586,6 +1588,10 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
       {/* ==================== TAB 1: CAMPAIGNS ==================== */}
       {subTab === 'partners' && (
         <AdminWaPartnersTab getAdminHeaders={getAdminHeaders} />
+      )}
+
+      {subTab === 'offers' && (
+        <AdminWaOffersTab getAdminHeaders={getAdminHeaders} />
       )}
 
       {subTab === 'campaigns' && (

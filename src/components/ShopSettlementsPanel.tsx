@@ -29,6 +29,7 @@ import {
   getNextSundayLabel,
   getOrderSettlementBreakdown,
 } from '../utils/pricingAdjustment';
+import { WhatsAppVerifyModal } from './WhatsAppVerifyModal';
 
 interface ShopSettlementsPanelProps {
   shop: Shop | null;
@@ -47,6 +48,12 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [submittingRequest, setSubmittingRequest] = useState(false);
   const [justInitiatedNotice, setJustInitiatedNotice] = useState(false);
+  const [showVerifyModal, setShowVerifyModal] = useState(false);
+  const [resumeSettlementAfterVerify, setResumeSettlementAfterVerify] = useState(false);
+  const [locallyVerifiedPhone, setLocallyVerifiedPhone] = useState('');
+
+  const isWaVerified = Boolean(shop?.whatsappVerified || locallyVerifiedPhone);
+  const verifiedWaDisplay = locallyVerifiedPhone || shop?.whatsappPhone || shop?.phone || '';
 
   useEffect(() => {
     setUpiId(sanitizeUpi(shop?.upiId || ''));
@@ -82,9 +89,15 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
     let pendingAmount = 0;
     let pendingCount = 0;
     let settledOrdersAmount = 0;
-    const pendingOrders: Array<{ order: PrintOrder; shopNet: number }> = [];
+    const pendingOrders: Array<{
+      order: PrintOrder;
+      customerPaid: number;
+      platformFee: number;
+      shopNet: number;
+    }> = [];
 
     for (const order of orders) {
+      if (order.shopId && shopId && order.shopId !== shopId) continue;
       const b = getOrderSettlementBreakdown(order);
       if (!b.isPaid) continue;
       if (b.isSettled) {
@@ -92,7 +105,12 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
       } else if (b.isSettleable) {
         pendingAmount += b.shopNet;
         pendingCount += 1;
-        pendingOrders.push({ order, shopNet: b.shopNet });
+        pendingOrders.push({
+          order,
+          customerPaid: b.customerPaid,
+          platformFee: b.platformFee,
+          shopNet: b.shopNet,
+        });
       }
     }
 
@@ -100,15 +118,17 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
       ? [...shop!.settlementHistory].sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0))
       : [];
     const historySettledTotal = history.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    // Use exact transferred payout history when available (avoids mixing net vs gross via Math.max)
+    const totalSettled = history.length > 0 ? historySettledTotal : settledOrdersAmount;
 
     return {
       pendingAmount: Number(pendingAmount.toFixed(2)),
       pendingCount,
-      totalSettled: Number(Math.max(settledOrdersAmount, historySettledTotal).toFixed(2)),
+      totalSettled: Number(totalSettled.toFixed(2)),
       pendingOrders,
       history,
     };
-  }, [orders, shop?.settlementHistory]);
+  }, [orders, shopId, shop?.settlementHistory]);
 
   const nextSunday = useMemo(() => getNextSundayLabel(), []);
   const activePendingRequest = useMemo(
@@ -131,6 +151,11 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
       toast.success('Your request is already initiated and will be credited within 24 hours.');
       return;
     }
+    if (!isWaVerified) {
+      setResumeSettlementAfterVerify(true);
+      setShowVerifyModal(true);
+      return;
+    }
     if (!shop?.upiId?.trim() || !shop?.upiName?.trim()) {
       toast.error('Please save your Payout UPI ID and Registered Name below before requesting a settlement.');
       return;
@@ -145,6 +170,12 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
   };
 
   const handleConfirmEarlySettlement = async () => {
+    if (!isWaVerified) {
+      setShowRequestModal(false);
+      setResumeSettlementAfterVerify(true);
+      setShowVerifyModal(true);
+      return;
+    }
     if (!canRequestEarly || submittingRequest) return;
     const currentUid = auth.currentUser?.uid || shop?.ownerId || shopId;
     if (!currentUid) {
@@ -253,6 +284,60 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
 
   return (
     <div className="space-y-6">
+      <WhatsAppVerifyModal
+        open={showVerifyModal}
+        shop={shop}
+        shopId={shopId}
+        purpose="settlement"
+        onClose={() => {
+          setShowVerifyModal(false);
+          setResumeSettlementAfterVerify(false);
+        }}
+        onVerified={(phone) => {
+          setLocallyVerifiedPhone(phone || 'verified');
+          setShowVerifyModal(false);
+          if (resumeSettlementAfterVerify) {
+            setResumeSettlementAfterVerify(false);
+            if (shop?.upiId?.trim() && shop?.upiName?.trim() && summary.pendingAmount > EXPRESS_SETTLEMENT_FEE_INR && !activePendingRequest) {
+              setShowRequestModal(true);
+            }
+          }
+        }}
+      />
+
+      {/* WhatsApp Verification Status Strip */}
+      {!isWaVerified ? (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-950">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Verify your WhatsApp number for settlements</p>
+              <p className="text-amber-900/90 mt-0.5">
+                Send your shop verification message to <strong>9048639020</strong> on WhatsApp to unlock payouts and receive instant transfer alerts.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setResumeSettlementAfterVerify(false);
+              setShowVerifyModal(true);
+            }}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 cursor-pointer whitespace-nowrap"
+          >
+            Verify on WhatsApp
+          </button>
+        </div>
+      ) : (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-900">
+          <div className="flex items-center gap-2 font-semibold">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>WhatsApp Verified{verifiedWaDisplay && verifiedWaDisplay !== 'verified' ? ` (+${verifiedWaDisplay})` : ''}</span>
+          </div>
+          <span className="text-[11px] text-emerald-700">Ready for payouts &amp; reminders</span>
+        </div>
+      )}
+
       {/* Early Settlement Confirmation Modal (Free Next Sunday vs ₹5 Express Notice) */}
       {showRequestModal && (
         <div
@@ -459,6 +544,59 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
           </p>
         </div>
       </div>
+
+      {/* Exact Pending Orders Proof Breakdown */}
+      {summary.pendingOrders.length > 0 && (
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+          <div className="px-6 py-3.5 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Verified Orders in Pending Payout</h3>
+              <p className="text-xs text-slate-500">
+                Only online orders with a verified Razorpay payment ID are included.
+              </p>
+            </div>
+            <span className="text-xs font-bold text-slate-600 tabular-nums">
+              {summary.pendingOrders.length} {summary.pendingOrders.length === 1 ? 'order' : 'orders'}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[600px]">
+              <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
+                <tr>
+                  <th className="py-2.5 px-4">Token / Date</th>
+                  <th className="py-2.5 px-3">Payment ID</th>
+                  <th className="py-2.5 px-3 text-right">Customer Paid</th>
+                  <th className="py-2.5 px-3 text-right">Platform Fee</th>
+                  <th className="py-2.5 px-4 text-right">Your Payout</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 tabular-nums">
+                {summary.pendingOrders.map((row) => (
+                  <tr key={row.order.id || row.order.token} className="hover:bg-slate-50/50">
+                    <td className="py-2.5 px-4">
+                      <span className="font-bold text-slate-900">#{row.order.token || (row.order.id || '').slice(0, 6)}</span>
+                      <span className="block text-[11px] text-slate-500">
+                        {new Date(row.order.paidAt || row.order.createdAt).toLocaleString('en-IN', {
+                          day: 'numeric',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">
+                      {row.order.razorpayPaymentId || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-700">₹{row.customerPaid.toFixed(2)}</td>
+                    <td className="py-2.5 px-3 text-right text-slate-500">₹{row.platformFee.toFixed(2)}</td>
+                    <td className="py-2.5 px-4 text-right font-bold text-emerald-700">₹{row.shopNet.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Payout UPI ID Card */}
       <form

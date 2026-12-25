@@ -103,6 +103,8 @@ service cloud.firestore {
           'rejectionReason', 'isOpen', 'rating', 'testDemoUntil', 'settlementHistory',
           'adminVerificationRequest', 'adminRequestDismissedId', 'autoPrintEnabled',
           'bridgeOnline', 'lastBridgePing', 'paidOrderCount', 'paidOrderCountProof',
+          'shopCode', 'whatsappVerified', 'whatsappPhone', 'whatsappVerifiedAt', 'whatsappVerifyProof',
+          'lastExpiryReminderAt',
           // Legacy gateway fields kept read-only in schema so older shop docs are not locked out of updates
           'phonepeMerchantId', 'phonepeSaltKey', 'phonepeSaltIndex',
           'razorpayKeySecret', 'razorpayWebhookSecret', 'razorpayAccountId',
@@ -135,6 +137,12 @@ service cloud.firestore {
         (!('workingDays' in data) || (data.workingDays is list && data.workingDays.size() <= 7)) &&
         (!('paidOrderCount' in data) || (data.paidOrderCount is int && data.paidOrderCount >= 0 && data.paidOrderCount <= 10000000)) &&
         (!('paidOrderCountProof' in data) || (data.paidOrderCountProof is string && data.paidOrderCountProof.size() == 64)) &&
+        (!('shopCode' in data) || data.shopCode == null || (data.shopCode is string && data.shopCode.matches('^[A-Z0-9]{4,12}$'))) &&
+        (!('whatsappVerified' in data) || data.whatsappVerified is bool) &&
+        (!('whatsappPhone' in data) || data.whatsappPhone == null || (data.whatsappPhone is string && (data.whatsappPhone == '' || data.whatsappPhone.matches('^[0-9]{8,15}$')))) &&
+        (!('whatsappVerifiedAt' in data) || data.whatsappVerifiedAt is number) &&
+        (!('whatsappVerifyProof' in data) || (data.whatsappVerifyProof is string && data.whatsappVerifyProof.size() == 64)) &&
+        (!('lastExpiryReminderAt' in data) || data.lastExpiryReminderAt is number) &&
         (!('plan' in data) || (data.plan is string && data.plan in ['free', 'starter', 'business', 'business_annual', 'business_plus'])) &&
         (!('status' in data) || (data.status is string && data.status in ['pending', 'approved', 'rejected']));
     }
@@ -469,6 +477,7 @@ service cloud.firestore {
           'greetingEnabled', 'greetingText', 'awayEnabled', 'awayText', 'hoursStart', 'hoursEnd',
           'partnerFlowEnabled', 'partnerVideoUrl', 'partnerCommissionInfo', 'partnerAskDetailsText', 'partnerSuccessTemplate',
           'enquiryRepliesEnabled', 'enquiryRules', 'fallbackEnquiryEnabled', 'fallbackEnquiryText',
+          'expiryReminderEnabled', 'expiryReminderText', 'expiryReminderTemplateName', 'expiryReminderTemplateLang',
           'updatedAt'
         ]) &&
         (!('greetingEnabled' in data) || data.greetingEnabled is bool) &&
@@ -486,7 +495,28 @@ service cloud.firestore {
         (!('enquiryRules' in data) || (data.enquiryRules is list && data.enquiryRules.size() <= 25)) &&
         (!('fallbackEnquiryEnabled' in data) || data.fallbackEnquiryEnabled is bool) &&
         (!('fallbackEnquiryText' in data) || (data.fallbackEnquiryText is string && data.fallbackEnquiryText.size() <= 1500)) &&
+        (!('expiryReminderEnabled' in data) || data.expiryReminderEnabled is bool) &&
+        (!('expiryReminderText' in data) || (data.expiryReminderText is string && data.expiryReminderText.size() <= 1500)) &&
+        (!('expiryReminderTemplateName' in data) || (data.expiryReminderTemplateName is string && data.expiryReminderTemplateName.size() <= 160)) &&
+        (!('expiryReminderTemplateLang' in data) || (data.expiryReminderTemplateLang is string && data.expiryReminderTemplateLang.size() <= 20)) &&
         (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
+    function isValidWaShopVerificationPayload(data, shopCode) {
+      return data.keys().hasAll(['shopCode', 'shopId', 'status', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'shopCode', 'shopId', 'shopName', 'ownerUid', 'status',
+          'verifiedPhone', 'verifiedAt', 'serverProof', 'updatedAt'
+        ]) &&
+        data.shopCode is string && data.shopCode == shopCode && data.shopCode.matches('^[A-Z0-9]{4,12}$') &&
+        isValidId(data.shopId) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('ownerUid' in data) || isValidId(data.ownerUid)) &&
+        data.status is string && data.status in ['pending', 'verified'] &&
+        (!('verifiedPhone' in data) || (data.verifiedPhone is string && (data.verifiedPhone == '' || data.verifiedPhone.matches('^[0-9]{8,15}$')))) &&
+        (!('verifiedAt' in data) || data.verifiedAt is number) &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.updatedAt is number;
     }
 
     function isValidWaPartnerPayload(data, phone) {
@@ -582,7 +612,12 @@ service cloud.firestore {
           !('settlementHistory' in incoming()) &&
           !('businessPlusPrice' in incoming()) &&
           !('paidOrderCount' in incoming()) &&
-          !('paidOrderCountProof' in incoming())
+          !('paidOrderCountProof' in incoming()) &&
+          !('whatsappVerified' in incoming()) &&
+          !('whatsappPhone' in incoming()) &&
+          !('whatsappVerifiedAt' in incoming()) &&
+          !('whatsappVerifyProof' in incoming()) &&
+          !('lastExpiryReminderAt' in incoming())
         )
       );
 
@@ -597,7 +632,7 @@ service cloud.firestore {
             'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
             'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
             'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
-            'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'updatedAt'
+            'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'shopCode', 'updatedAt'
           ]) &&
           (
             !incoming().diff(existing()).affectedKeys().hasAny(['plan', 'subscription']) ||
@@ -626,6 +661,16 @@ service cloud.firestore {
           incoming().paidOrderCount <= 10000000 &&
           incoming().paidOrderCountProof is string &&
           incoming().paidOrderCountProof.size() == 64
+        ) || (
+          !isAuthenticated() &&
+          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'phone', 'whatsappPhone', 'whatsappVerified', 'whatsappVerifiedAt', 'whatsappVerifyProof', 'shopCode', 'updatedAt'
+          ]) &&
+          incoming().whatsappVerified == true &&
+          'whatsappPhone' in incoming() && incoming().whatsappPhone is string && incoming().whatsappPhone.matches('^[0-9]{8,15}$') &&
+          'whatsappVerifyProof' in incoming() && incoming().whatsappVerifyProof is string && incoming().whatsappVerifyProof.size() == 64
         )
       );
 
@@ -940,7 +985,8 @@ service cloud.firestore {
           (
             incoming().shopId == request.auth.uid ||
             get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerId == request.auth.uid
-          )
+          ) &&
+          get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.get('whatsappVerified', false) == true
         )
       );
       allow update: if isValidId(requestId) && isValidSettlementRequestPayload(incoming()) && isSuperAdmin();
@@ -1075,6 +1121,29 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidWaPhone(phone) && isSuperAdmin();
+    }
+
+    match /wa_shop_verifications/{shopCode} {
+      allow get: if shopCode.matches('^[A-Z0-9]{4,12}$') && (
+        isSuperAdmin() ||
+        (isAuthenticated() && resource != null && (existing().shopId == request.auth.uid || existing().ownerUid == request.auth.uid))
+      );
+      allow list: if isSuperAdmin();
+      allow create, update: if shopCode.matches('^[A-Z0-9]{4,12}$') &&
+        isValidWaShopVerificationPayload(incoming(), shopCode) && (
+          isSuperAdmin() || (
+            isAuthenticated() &&
+            incoming().status == 'pending' &&
+            incoming().get('verifiedPhone', '') == '' &&
+            (incoming().shopId == request.auth.uid || incoming().ownerUid == request.auth.uid)
+          ) || (
+            !isAuthenticated() &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow delete: if shopCode.matches('^[A-Z0-9]{4,12}$') && isSuperAdmin();
     }
 
     // =====================================================

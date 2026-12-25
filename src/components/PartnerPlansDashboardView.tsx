@@ -211,8 +211,8 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           <p className="text-xs text-slate-600 max-w-xl leading-relaxed">
             {currentPlanId === 'free'
               ? freeTrial.isExpired
-                ? `Your 15-day unlimited trial ended. Continue free with ${FREE_MONTHLY_ORDER_LIMIT} orders every month, or upgrade to Business Unlimited.`
-                : `15 days free with unlimited orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining), then ${FREE_MONTHLY_ORDER_LIMIT} free orders/month.`
+                ? `Your 7-day unlimited trial ended. Continue free with ${FREE_MONTHLY_ORDER_LIMIT} orders every month, or upgrade to Business Unlimited.`
+                : `7 days free with unlimited orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining), then ${FREE_MONTHLY_ORDER_LIMIT} free orders/month.`
               : `${currentPlan.description} Quota: ${currentPlan.orderLimitLabel}.`}
           </p>
         </div>

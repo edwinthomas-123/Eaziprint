@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
+  BellRing,
   Bot,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   Edit3,
@@ -41,6 +45,8 @@ import {
   normalizeWaPhoneClient,
   sanitizeHttpUrl,
 } from '../../utils/whatsappUtils';
+import { PARTNER_PLANS, Shop, SubscriptionPlanId } from '../../types';
+import { getFreeTrialStatus } from '../../utils/pricingAdjustment';
 
 interface Props {
   getAdminHeaders: () => Promise<Record<string, string>>;
@@ -83,6 +89,9 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
   const [innerView, setInnerView] = useState<InnerView>('directory');
   const [partners, setPartners] = useState<WaPartnerRecord[]>([]);
   const [shopRefCounts, setShopRefCounts] = useState<Record<string, number>>({});
+  const [referredShopsByCode, setReferredShopsByCode] = useState<Record<string, Shop[]>>({});
+  const [expandedPartnerPhone, setExpandedPartnerPhone] = useState<string | null>(null);
+  const [sendingAlertKey, setSendingAlertKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [config, setConfig] = useState<WaAutomationConfig | null>(null);
@@ -122,13 +131,23 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       setPartners(rows);
 
       const counts: Record<string, number> = {};
+      const byCode: Record<string, Shop[]> = {};
       if (shopSnap) {
         shopSnap.forEach((docSnap) => {
-          const code = String(docSnap.data()?.referralCode || '').trim().toUpperCase();
-          if (code) counts[code] = (counts[code] || 0) + 1;
+          const shopData = { id: docSnap.id, ...(docSnap.data() as any) } as Shop;
+          const code = String(shopData.referralCode || '').trim().toUpperCase();
+          if (code) {
+            counts[code] = (counts[code] || 0) + 1;
+            if (!byCode[code]) byCode[code] = [];
+            byCode[code].push(shopData);
+          }
         });
       }
+      Object.values(byCode).forEach((list) =>
+        list.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+      );
       setShopRefCounts(counts);
+      setReferredShopsByCode(byCode);
 
       // Push persisted partner codes & sessions into server memory so webhook stays 100% collision-free
       try {
@@ -181,12 +200,61 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     const total = partners.length;
     const completed = partners.filter((p) => p.step === 'completed' && p.partnerCode).length;
     const awaiting = partners.filter((p) => p.step !== 'completed' && p.status !== 'paused').length;
-    const totalShopsReferred = partners.reduce((sum, p) => {
+    let totalShopsReferred = 0;
+    let paidReferred = 0;
+    partners.forEach((p) => {
       const code = String(p.partnerCode || '').toUpperCase();
-      return sum + (code ? shopRefCounts[code] || 0 : 0);
-    }, 0);
-    return { total, completed, awaiting, totalShopsReferred };
-  }, [partners, shopRefCounts]);
+      if (!code) return;
+      const list = referredShopsByCode[code] || [];
+      totalShopsReferred += list.length;
+      paidReferred += list.filter((s) => {
+        const pid = String(s.plan || s.subscription?.plan || 'free').toLowerCase();
+        return pid !== 'free' && pid !== '';
+      }).length;
+    });
+    return { total, completed, awaiting, totalShopsReferred, paidReferred };
+  }, [partners, referredShopsByCode]);
+
+  const handleSendReferralAlert = async (
+    partner: WaPartnerRecord,
+    shop: Shop,
+    type: 'signup' | 'reminder' | 'approved'
+  ) => {
+    const key = `${partner.phone}_${shop.id}_${type}`;
+    setSendingAlertKey(key);
+    const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+    const planLabel = PARTNER_PLANS[pid]?.name || (pid === 'free' ? 'Free Plan' : pid.toUpperCase());
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/whatsapp/partners/send-referral-alert', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type,
+          partnerPhone: partner.phone,
+          partnerName: partner.name || 'Partner',
+          partnerCode: partner.partnerCode || '',
+          shopName: shop.name || 'Print Shop',
+          planLabel,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Could not deliver WhatsApp message');
+      }
+      toast.success(
+        type === 'approved'
+          ? `Sent ₹400 Approved message to ${partner.name || partner.phone}`
+          : type === 'signup'
+          ? `Sent referral signup alert to ${partner.name || partner.phone}`
+          : `Sent ₹400 reminder to ${partner.name || partner.phone}`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'WhatsApp send failed');
+    } finally {
+      setSendingAlertKey(null);
+    }
+  };
 
   const filteredPartners = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -477,7 +545,12 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs text-slate-500">Shops Referred via Codes</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{stats.totalShopsReferred}</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
+            {stats.totalShopsReferred}
+            <span className="text-xs font-semibold text-emerald-700 ml-2">
+              ({stats.paidReferred} paid • ₹{(stats.paidReferred * 400).toLocaleString('en-IN')})
+            </span>
+          </p>
         </div>
       </div>
 
@@ -609,144 +682,316 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {filteredPartners.map((p) => {
                     const code = String(p.partnerCode || '').toUpperCase();
-                    const shopCount = code ? shopRefCounts[code] || 0 : 0;
+                    const refShops = code ? referredShopsByCode[code] || [] : [];
+                    const shopCount = refShops.length;
+                    const paidCount = refShops.filter((s) => {
+                      const pid = String(s.plan || s.subscription?.plan || 'free').toLowerCase();
+                      return pid !== 'free' && pid !== '';
+                    }).length;
+                    const isExpanded = expandedPartnerPhone === p.phone;
                     const isDeleting = confirmDeletePhone === p.phone;
                     return (
-                      <tr key={p.phone} className="hover:bg-slate-50/70 transition">
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {code ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="font-mono font-bold text-sm tracking-wider text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
-                                {code}
+                      <React.Fragment key={p.phone}>
+                        <tr className={`hover:bg-slate-50/70 transition ${isExpanded ? 'bg-slate-50/60' : ''}`}>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {code ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="font-mono font-bold text-sm tracking-wider text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
+                                  {code}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(code, `code_${p.phone}`)}
+                                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                  title="Copy partner code"
+                                >
+                                  {copiedId === `code_${p.phone}` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400 italic">Pending</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            <p className="font-semibold text-slate-900">{p.name || '—'}</p>
+                            <p className="text-[11px] text-slate-500 font-mono">+{p.phone}</p>
+                            {p.source && (
+                              <p className="text-[10px] text-slate-400 mt-0.5">{SOURCE_LABELS[p.source] || p.source}</p>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-slate-700">{p.area || '—'}</td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {p.upiId ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="font-mono text-slate-800">{p.upiId}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(p.upiId!, `upi_${p.phone}`)}
+                                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                  title="Copy UPI ID"
+                                >
+                                  {copiedId === `upi_${p.phone}` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {p.status === 'paused' ? (
+                              <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
+                                Paused
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => copyText(code, `code_${p.phone}`)}
-                                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                                title="Copy partner code"
-                              >
-                                {copiedId === `code_${p.phone}` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-slate-400 italic">Pending</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-semibold text-slate-900">{p.name || '—'}</p>
-                          <p className="text-[11px] text-slate-500 font-mono">+{p.phone}</p>
-                          {p.source && (
-                            <p className="text-[10px] text-slate-400 mt-0.5">{SOURCE_LABELS[p.source] || p.source}</p>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-slate-700">{p.area || '—'}</td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {p.upiId ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="font-mono text-slate-800">{p.upiId}</span>
-                              <button
-                                type="button"
-                                onClick={() => copyText(p.upiId!, `upi_${p.phone}`)}
-                                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                                title="Copy UPI ID"
-                              >
-                                {copiedId === `upi_${p.phone}` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {p.status === 'paused' ? (
-                            <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
-                              Paused
-                            </span>
-                          ) : p.step === 'completed' ? (
-                            <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                              Code Issued
-                            </span>
-                          ) : (
-                            <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
-                              {STEP_LABELS[p.step] || p.step}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <span className={`font-bold tabular-nums ${shopCount > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>
-                            {shopCount}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {isDeleting ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleDeletePartner(p.phone)}
-                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer"
-                              >
-                                Delete
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeletePhone(null)}
-                                className="px-2 py-1 rounded border border-slate-200 text-slate-600 text-[11px] cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={resendingPhone === p.phone}
-                                onClick={() => handleResendCode(p)}
-                                title="Send / Resend Partner Code + Setup Video on WhatsApp"
-                                className="h-7 px-2 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                              >
-                                {resendingPhone === p.phone ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Send className="w-3 h-3" />
-                                )}
-                                <span>Send</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(p)}
-                                title="Edit partner"
-                                className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleStatus(p)}
-                                title={p.status === 'paused' ? 'Activate partner' : 'Pause partner'}
-                                className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
-                              >
-                                {p.status === 'paused' ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeletePhone(p.phone)}
-                                title="Remove partner"
-                                className="p-1.5 rounded-md border border-slate-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
+                            ) : p.step === 'completed' ? (
+                              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                Code Issued
+                              </span>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                                {STEP_LABELS[p.step] || p.step}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedPartnerPhone(isExpanded ? null : p.phone)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-bold tabular-nums cursor-pointer transition ${
+                                shopCount > 0
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                  : 'border-slate-200 bg-white text-slate-400 hover:text-slate-700'
+                              }`}
+                              title="Show referred shops & plans"
+                            >
+                              <span>{shopCount}</span>
+                              {paidCount > 0 && (
+                                <span className="text-[10px] font-semibold text-emerald-700">
+                                  ({paidCount} paid)
+                                </span>
+                              )}
+                              {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                            </button>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {isDeleting ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePartner(p.phone)}
+                                  className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeletePhone(null)}
+                                  className="px-2 py-1 rounded border border-slate-200 text-slate-600 text-[11px] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={resendingPhone === p.phone}
+                                  onClick={() => handleResendCode(p)}
+                                  title="Send / Resend Partner Code + Setup Video on WhatsApp"
+                                  className="h-7 px-2 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  {resendingPhone === p.phone ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Send className="w-3 h-3" />
+                                  )}
+                                  <span>Send</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(p)}
+                                  title="Edit partner"
+                                  className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleStatus(p)}
+                                  title={p.status === 'paused' ? 'Activate partner' : 'Pause partner'}
+                                  className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                                >
+                                  {p.status === 'paused' ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeletePhone(p.phone)}
+                                  title="Remove partner"
+                                  className="p-1.5 rounded-md border border-slate-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="bg-slate-50/80">
+                            <td colSpan={7} className="px-4 py-4">
+                              {refShops.length === 0 ? (
+                                <p className="text-xs text-slate-500 text-center py-3">
+                                  No shops have registered using code <strong className="font-mono">{code || '—'}</strong> yet.
+                                </p>
+                              ) : (
+                                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-bold text-slate-800">
+                                      Referred Shops for {p.name || p.phone} ({code})
+                                    </span>
+                                    <span className="text-slate-600 tabular-nums">
+                                      Approved: <strong className="text-emerald-700">₹{(paidCount * 400).toLocaleString('en-IN')}</strong>
+                                      {' · '}
+                                      Waiting: <strong className="text-amber-700">₹{((shopCount - paidCount) * 400).toLocaleString('en-IN')}</strong>
+                                    </span>
+                                  </div>
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-[11px] min-w-[680px]">
+                                      <thead className="bg-white text-slate-500 border-b border-slate-100">
+                                        <tr>
+                                          <th className="py-2 px-3">Shop Details</th>
+                                          <th className="py-2 px-3">Plan Used</th>
+                                          <th className="py-2 px-3">7-Day Trial Status</th>
+                                          <th className="py-2 px-3">₹400 Commission</th>
+                                          <th className="py-2 px-3 text-right">WhatsApp Alerts</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {refShops.map((shop) => {
+                                          const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+                                          const isPaid = String(pid) !== 'free' && String(pid) !== '';
+                                          const planName = PARTNER_PLANS[pid]?.name || pid.toUpperCase();
+                                          const trial = getFreeTrialStatus(shop);
+                                          const remKey = `${p.phone}_${shop.id}_reminder`;
+                                          const appKey = `${p.phone}_${shop.id}_approved`;
+                                          const sigKey = `${p.phone}_${shop.id}_signup`;
+                                          return (
+                                            <tr key={shop.id} className="hover:bg-slate-50/50">
+                                              <td className="py-2.5 px-3">
+                                                <p className="font-bold text-slate-900">{shop.name || 'Unnamed Shop'}</p>
+                                                <p className="text-[10px] text-slate-500">
+                                                  {[shop.city, shop.district].filter(Boolean).join(', ') || 'Location not set'}
+                                                  {shop.email ? ` • ${shop.email}` : ''}
+                                                </p>
+                                                <p className="text-[10px] text-slate-400">
+                                                  Joined{' '}
+                                                  {shop.createdAt
+                                                    ? new Date(shop.createdAt).toLocaleDateString('en-IN', {
+                                                        day: 'numeric',
+                                                        month: 'short',
+                                                        year: 'numeric',
+                                                      })
+                                                    : '—'}
+                                                </p>
+                                              </td>
+                                              <td className="py-2.5 px-3">
+                                                <span
+                                                  className={`inline-flex items-center px-2 py-0.5 rounded-md font-semibold border ${
+                                                    isPaid
+                                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                                                  }`}
+                                                >
+                                                  {planName}
+                                                </span>
+                                              </td>
+                                              <td className="py-2.5 px-3">
+                                                {isPaid ? (
+                                                  <span className="text-emerald-700 font-semibold">Converted to Paid</span>
+                                                ) : trial.isExpired ? (
+                                                  <span className="text-rose-700 font-semibold">7-Day Trial Ended (Still Free)</span>
+                                                ) : (
+                                                  <span className="text-amber-700 font-semibold tabular-nums">
+                                                    {trial.daysRemaining} {trial.daysRemaining === 1 ? 'day' : 'days'} left in trial
+                                                  </span>
+                                                )}
+                                              </td>
+                                              <td className="py-2.5 px-3">
+                                                {isPaid ? (
+                                                  <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                                    Approved (₹400)
+                                                  </span>
+                                                ) : (
+                                                  <span className="font-semibold text-amber-700">Waiting (Free plan)</span>
+                                                )}
+                                              </td>
+                                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                                <div className="inline-flex items-center gap-1.5">
+                                                  {!isPaid ? (
+                                                    <>
+                                                      <button
+                                                        type="button"
+                                                        disabled={sendingAlertKey === sigKey}
+                                                        onClick={() => void handleSendReferralAlert(p, shop, 'signup')}
+                                                        className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                      >
+                                                        {sendingAlertKey === sigKey ? (
+                                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                                        ) : (
+                                                          <Send className="w-3 h-3" />
+                                                        )}
+                                                        <span>Signup</span>
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        disabled={sendingAlertKey === remKey}
+                                                        onClick={() => void handleSendReferralAlert(p, shop, 'reminder')}
+                                                        className="px-2 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                      >
+                                                        {sendingAlertKey === remKey ? (
+                                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                                        ) : (
+                                                          <BellRing className="w-3 h-3" />
+                                                        )}
+                                                        <span>Remind ₹400</span>
+                                                      </button>
+                                                    </>
+                                                  ) : (
+                                                    <button
+                                                      type="button"
+                                                      disabled={sendingAlertKey === appKey}
+                                                      onClick={() => void handleSendReferralAlert(p, shop, 'approved')}
+                                                      className="px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                    >
+                                                      {sendingAlertKey === appKey ? (
+                                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                                      ) : (
+                                                        <CheckCircle2 className="w-3 h-3" />
+                                                      )}
+                                                      <span>Send ₹400 Approved</span>
+                                                    </button>
+                                                  )}
+                                                </div>
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>

@@ -198,15 +198,41 @@ export const adminService = {
     }
   },
 
-  // Fetch unsettled paid orders for a specific shop
-  async getPendingOrdersForShop(shopId: string, limitCount: number = 250): Promise<PrintOrder[]> {
+  // Fetch ALL verified PAID orders (avoids missing unsettled orders beyond the latest 100 global orders)
+  async getAllPaidOrders(limitCount: number = 1000): Promise<PrintOrder[]> {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'orders'), where('paymentStatus', '==', 'PAID'), limit(limitCount))
+      );
+      return snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as any) } as PrintOrder))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    } catch (err) {
+      console.warn('Could not fetch paid orders for settlement audit:', err);
+      return [];
+    }
+  },
+
+  // Fetch all orders for a specific shop (used in Admin Order Audit modal)
+  async getAllOrdersForShop(shopId: string, limitCount: number = 500): Promise<PrintOrder[]> {
     try {
       const snap = await getDocs(
         query(collection(db, 'orders'), where('shopId', '==', shopId), limit(limitCount))
       );
       return snap.docs
         .map((d) => ({ id: d.id, ...(d.data() as any) } as PrintOrder))
-        .filter((ord) => getOrderSettlementBreakdown(ord).isSettleable);
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    } catch (err) {
+      console.warn('Could not fetch orders for shop:', err);
+      return [];
+    }
+  },
+
+  // Fetch unsettled paid orders for a specific shop
+  async getPendingOrdersForShop(shopId: string, limitCount: number = 500): Promise<PrintOrder[]> {
+    try {
+      const orders = await this.getAllOrdersForShop(shopId, limitCount);
+      return orders.filter((ord) => getOrderSettlementBreakdown(ord).isSettleable);
     } catch (err) {
       console.warn('Could not fetch pending orders for shop:', err);
       return [];

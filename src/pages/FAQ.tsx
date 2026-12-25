@@ -46,7 +46,7 @@ const faqs = [
       { q: "Is there a subscription fee for shop owners?", a: "We offer a basic free tier. Advanced features like detailed analytics and multi-branch management may require a premium subscription." },
       { q: "What is included in the premium subscription?", a: "Premium subscriptions include advanced analytics, priority support, multi-staff access, and priority listing on the customer map." },
       { q: "How do I cancel my subscription?", a: "You can manage or cancel your active subscription at any time from your Shop Owner account settings." },
-      { q: "Do you offer a free trial for shop owners?", a: "Yes! Every new shop gets 15 days free with unlimited orders. After 15 days, you can continue free with 10 orders every month — or claim our Business Unlimited plan (₹499/mo) for just ₹199 for your first month with code WELCOME199 (auto-applied)." }
+      { q: "Do you offer a free trial for shop owners?", a: "Yes! Every new shop gets 7 days free with unlimited orders. After 7 days, you can continue free with 10 orders every month — or claim our Business Unlimited plan (₹499/mo) for just ₹199 for your first month with code WELCOME199 (auto-applied)." }
     ]
   },
   {

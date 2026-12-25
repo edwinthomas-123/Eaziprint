@@ -111,6 +111,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [settlementReferenceInput, setSettlementReferenceInput] = useState('');
   const [markingSettled, setMarkingSettled] = useState(false);
   const [copiedUpiId, setCopiedUpiId] = useState<string | null>(null);
+  const [settlementPaidOrders, setSettlementPaidOrders] = useState<PrintOrder[]>([]);
+  const [refreshingSettlements, setRefreshingSettlements] = useState(false);
+  const [openingSettleShopId, setOpeningSettleShopId] = useState<string | null>(null);
+  const [auditingShop, setAuditingShop] = useState<Shop | null>(null);
+  const [auditModalOrders, setAuditModalOrders] = useState<PrintOrder[]>([]);
+  const [loadingAuditOrders, setLoadingAuditOrders] = useState(false);
 
   useEffect(() => {
     const hasActiveDemo = shops.some((s) => Number(s.testDemoUntil || 0) > Date.now());
@@ -165,13 +171,14 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const loadDashboard = async () => {
     setLoading(true);
     try {
-      const [shopsPage, ordersPage, auditPage, admins, ann, reqList] = await Promise.all([
+      const [shopsPage, ordersPage, auditPage, admins, ann, reqList, allPaidOrders] = await Promise.all([
         adminService.getShopsPage(100),
         adminService.getPrintOrdersPage(100),
         adminService.getPaymentAuditLogsPage(50),
         adminService.getAdminEmails(),
         adminService.getAnnouncement(),
-        adminService.getSettlementRequests(100)
+        adminService.getSettlementRequests(100),
+        adminService.getAllPaidOrders(1000)
       ]);
 
       setShops(shopsPage.items);
@@ -181,6 +188,8 @@ export function MasterAdmin({ user }: { user: User | null }) {
       setPrintOrders(ordersPage.items);
       setOrdersCursor(ordersPage.lastDoc);
       setHasMoreOrders(ordersPage.hasMore);
+
+      setSettlementPaidOrders(allPaidOrders);
 
       setAuditLogs(auditPage.items);
       setAuditCursor(auditPage.lastDoc);
@@ -710,6 +719,20 @@ export function MasterAdmin({ user }: { user: User | null }) {
         )
       );
 
+      setSettlementPaidOrders((prev) =>
+        prev.map((o) =>
+          settledOrderIds.has(o.id || o.token)
+            ? {
+                ...o,
+                settlementStatus: 'SETTLED',
+                settledAt: record.settledAt,
+                settlementBatchId: record.id,
+                ...(record.reference ? { settlementReference: record.reference } : {}),
+              }
+            : o
+        )
+      );
+
       setShops((prev) =>
         prev.map((s) =>
           s.id === settlingTarget.shop.id
@@ -751,10 +774,93 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
-  // Exact weekly settlement summary per shop
+  const handleRefreshSettlements = async () => {
+    setRefreshingSettlements(true);
+    try {
+      const [allPaid, reqList, shopsPage] = await Promise.all([
+        adminService.getAllPaidOrders(1000),
+        adminService.getSettlementRequests(100),
+        adminService.getShopsPage(200),
+      ]);
+      setSettlementPaidOrders(allPaid);
+      setSettlementRequests(reqList);
+      setShops((prev) => {
+        const byId = new Map(prev.map((s) => [s.id, s]));
+        shopsPage.items.forEach((s) => byId.set(s.id, s));
+        return Array.from(byId.values());
+      });
+      toast.success(`Synced ${allPaid.length} verified paid order(s) from database.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to refresh settlements');
+    } finally {
+      setRefreshingSettlements(false);
+    }
+  };
+
+  const handleOpenAuditOrders = async (shop: Shop) => {
+    setAuditingShop(shop);
+    setLoadingAuditOrders(true);
+    setAuditModalOrders([]);
+    try {
+      const orders = await adminService.getAllOrdersForShop(shop.id, 500);
+      setAuditModalOrders(orders);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not load shop orders for audit');
+    } finally {
+      setLoadingAuditOrders(false);
+    }
+  };
+
+  const handleOpenVerifiedSettleModal = async (shop: Shop) => {
+    setOpeningSettleShopId(shop.id);
+    const toastId = toast.loading(`Verifying live pending orders for ${shop.name}...`);
+    try {
+      const freshPending = await adminService.getPendingOrdersForShop(shop.id, 500);
+      if (freshPending.length === 0) {
+        toast.success('No unsettled verified paid orders remain for this shop.', { id: toastId });
+        void handleRefreshSettlements();
+        return;
+      }
+      let customerCollected = 0;
+      let platformFee = 0;
+      let shopPayout = 0;
+      freshPending.forEach((ord) => {
+        const b = getOrderSettlementBreakdown(ord);
+        if (!b.isSettleable) return;
+        customerCollected += b.customerPaid;
+        platformFee += b.platformFee;
+        shopPayout += b.shopNet;
+      });
+      toast.dismiss(toastId);
+      setSettlingTarget({
+        shop,
+        pendingOrders: freshPending,
+        customerCollected: Number(customerCollected.toFixed(2)),
+        platformFee: Number(platformFee.toFixed(2)),
+        shopPayout: Number(shopPayout.toFixed(2)),
+      });
+      setSettlementReferenceInput('');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not verify pending orders', { id: toastId });
+    } finally {
+      setOpeningSettleShopId(null);
+    }
+  };
+
+  // Exact weekly settlement summary per shop (uses ALL verified PAID orders, never capped to latest 100 global)
   const settlementSummary = useMemo(() => {
-    const ordersByShop = new Map<string, PrintOrder[]>();
+    const mergedById = new Map<string, PrintOrder>();
     printOrders.forEach((ord) => {
+      const key = ord.id || `${ord.shopId}_${ord.token}_${ord.createdAt}`;
+      mergedById.set(key, ord);
+    });
+    settlementPaidOrders.forEach((ord) => {
+      const key = ord.id || `${ord.shopId}_${ord.token}_${ord.createdAt}`;
+      mergedById.set(key, ord);
+    });
+
+    const ordersByShop = new Map<string, PrintOrder[]>();
+    mergedById.forEach((ord) => {
       if (!ord.shopId) return;
       const list = ordersByShop.get(ord.shopId) || [];
       list.push(ord);
@@ -769,9 +875,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
       let pendingShopPayout = 0;
       let settledOrdersTotal = 0;
       let settledOrderCount = 0;
+      let needsReviewCount = 0;
 
       shopOrders.forEach((ord) => {
+        if (ord.shopId !== shop.id) return;
         const b = getOrderSettlementBreakdown(ord);
+        if (b.needsReview) {
+          needsReviewCount += 1;
+          return;
+        }
         if (!b.isPaid) return;
         if (b.isSettleable) {
           pendingOrders.push(ord);
@@ -786,7 +898,10 @@ export function MasterAdmin({ user }: { user: User | null }) {
 
       const history = shop.settlementHistory || [];
       const historySettledTotal = history.reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-      const totalSettled = Number(Math.max(historySettledTotal, settledOrdersTotal).toFixed(2));
+      // Use exact transferred payout history when available (avoids mixing net vs gross via Math.max)
+      const totalSettled = Number(
+        (history.length > 0 ? historySettledTotal : settledOrdersTotal).toFixed(2)
+      );
       const lastSettledAt = history[0]?.settledAt || null;
 
       return {
@@ -798,6 +913,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
         pendingShopPayout: Number(pendingShopPayout.toFixed(2)),
         totalSettled,
         settledOrderCount,
+        needsReviewCount,
         lastSettledAt,
       };
     });
@@ -805,6 +921,9 @@ export function MasterAdmin({ user }: { user: User | null }) {
     rows.sort((a, b) => {
       if (b.pendingShopPayout !== a.pendingShopPayout) {
         return b.pendingShopPayout - a.pendingShopPayout;
+      }
+      if (b.needsReviewCount !== a.needsReviewCount) {
+        return b.needsReviewCount - a.needsReviewCount;
       }
       if (b.totalSettled !== a.totalSettled) {
         return b.totalSettled - a.totalSettled;
@@ -849,7 +968,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
       shopsAwaitingCount,
       recentBatches,
     };
-  }, [shops, printOrders]);
+  }, [shops, printOrders, settlementPaidOrders]);
 
   const filteredSettlementRows = useMemo(() => {
     return settlementSummary.rows.filter((row) => {
@@ -1154,7 +1273,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
                   <span className="text-xs text-slate-500 font-semibold block">Free Trial</span>
                   <span className="text-2xl font-black text-slate-900">{stats.planBreakdown.free}</span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">15 days unlimited</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">7 days unlimited</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 text-center">
                   <span className="text-xs text-blue-800 font-semibold block">Starter (₹99)</span>
@@ -1854,6 +1973,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   <option value="all">All Shops ({settlementSummary.rows.length})</option>
                   <option value="pending">Pending Only ({settlementSummary.shopsAwaitingCount})</option>
                 </select>
+                <button
+                  type="button"
+                  disabled={refreshingSettlements}
+                  onClick={() => void handleRefreshSettlements()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingSettlements ? 'animate-spin' : ''}`} />
+                  <span>Sync DB</span>
+                </button>
               </div>
             </div>
 
@@ -1946,30 +2074,48 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             ₹{row.totalSettled.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
                           <td className="py-3.5 px-3 text-right whitespace-nowrap">
-                            {hasPending ? (
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {row.needsReviewCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenAuditOrders(row.shop)}
+                                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold hover:bg-amber-100 cursor-pointer"
+                                  title="Orders excluded pending manual review"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  <span>{row.needsReviewCount} review</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSettlingTarget({
-                                    shop: row.shop,
-                                    pendingOrders: row.pendingOrders,
-                                    customerCollected: row.pendingCustomerCollected,
-                                    platformFee: row.pendingPlatformFee,
-                                    shopPayout: row.pendingShopPayout,
-                                  });
-                                  setSettlementReferenceInput('');
-                                }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition cursor-pointer shadow-xs"
+                                onClick={() => void handleOpenAuditOrders(row.shop)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-[11px] transition cursor-pointer"
+                                title="Inspect exact orders behind this balance"
                               >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Mark as Settled</span>
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Inspect</span>
                               </button>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-400 bg-slate-100 px-2.5 py-1 rounded-lg">
-                                <Check className="w-3 h-3" />
-                                Settled
-                              </span>
-                            )}
+                              {hasPending ? (
+                                <button
+                                  type="button"
+                                  disabled={openingSettleShopId === row.shop.id}
+                                  onClick={() => void handleOpenVerifiedSettleModal(row.shop)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition cursor-pointer shadow-xs disabled:opacity-60"
+                                >
+                                  {openingSettleShopId === row.shop.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Mark as Settled</span>
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-400 bg-slate-100 px-2.5 py-1 rounded-lg">
+                                  <Check className="w-3 h-3" />
+                                  Settled
+                                </span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2937,6 +3083,198 @@ export function MasterAdmin({ user }: { user: User | null }) {
           );
         }}
       />
+      {/* SETTLEMENT ORDER AUDIT MODAL */}
+      {auditingShop && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl border border-slate-200 overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="font-black text-slate-900 text-base">
+                  Order Audit — {auditingShop.name || 'Unnamed Shop'}
+                </h3>
+                <p className="text-[11px] text-slate-500 font-mono">
+                  Shop ID: {auditingShop.id} · Signup:{' '}
+                  {auditingShop.createdAt
+                    ? new Date(auditingShop.createdAt).toLocaleString('en-IN')
+                    : 'Unknown'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuditingShop(null);
+                  setAuditModalOrders([]);
+                }}
+                className="text-slate-400 hover:text-slate-700 text-sm font-bold px-2 py-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5 text-xs">
+              {loadingAuditOrders ? (
+                <div className="py-12 flex items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
+                  <span>Loading all orders from database…</span>
+                </div>
+              ) : auditModalOrders.length === 0 ? (
+                <div className="py-10 text-center text-slate-500 bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                  Zero orders found in Firestore for this shop ID.
+                </div>
+              ) : (
+                (() => {
+                  const verifiedPending: Array<{ ord: PrintOrder; b: ReturnType<typeof getOrderSettlementBreakdown> }> = [];
+                  const excludedOrders: Array<{ ord: PrintOrder; b: ReturnType<typeof getOrderSettlementBreakdown> }> = [];
+                  const settledOrders: Array<{ ord: PrintOrder; b: ReturnType<typeof getOrderSettlementBreakdown> }> = [];
+                  auditModalOrders.forEach((ord) => {
+                    const b = getOrderSettlementBreakdown(ord);
+                    if (b.isSettleable) verifiedPending.push({ ord, b });
+                    else if (b.isSettled && b.isPaid) settledOrders.push({ ord, b });
+                    else excludedOrders.push({ ord, b });
+                  });
+                  const shopCreatedAt = Number(auditingShop.createdAt || 0);
+                  return (
+                    <>
+                      <div className="grid grid-cols-3 gap-3 tabular-nums">
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+                          <p className="text-[11px] font-semibold text-emerald-800">Included (Pending Payout)</p>
+                          <p className="text-lg font-black text-emerald-950">{verifiedPending.length}</p>
+                        </div>
+                        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
+                          <p className="text-[11px] font-semibold text-amber-800">Excluded / Non-Settleable</p>
+                          <p className="text-lg font-black text-amber-950">{excludedOrders.length}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          <p className="text-[11px] font-semibold text-slate-600">Already Settled</p>
+                          <p className="text-lg font-black text-slate-900">{settledOrders.length}</p>
+                        </div>
+                      </div>
+
+                      {verifiedPending.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="font-bold text-emerald-800">Verified Pending Orders (Counted in Payout)</h4>
+                          <div className="overflow-x-auto border border-emerald-200 rounded-xl">
+                            <table className="w-full text-left text-[11px] min-w-[640px]">
+                              <thead className="bg-emerald-50 text-emerald-900 font-bold">
+                                <tr>
+                                  <th className="py-2 px-3">Token / Date</th>
+                                  <th className="py-2 px-3">Razorpay Payment ID</th>
+                                  <th className="py-2 px-3">Status</th>
+                                  <th className="py-2 px-3 text-right">Paid</th>
+                                  <th className="py-2 px-3 text-right">Margin</th>
+                                  <th className="py-2 px-3 text-right">Shop Net</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-emerald-100 tabular-nums">
+                                {verifiedPending.map(({ ord, b }) => {
+                                  const preSignup = shopCreatedAt > 0 && Number(ord.createdAt || 0) < shopCreatedAt;
+                                  return (
+                                    <tr key={ord.id || ord.token}>
+                                      <td className="py-2 px-3">
+                                        <span className="font-bold text-slate-900">#{ord.token}</span>
+                                        {preSignup && (
+                                          <span className="ml-1.5 text-[9px] font-bold bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded">
+                                            Pre-signup
+                                          </span>
+                                        )}
+                                        <div className="text-[10px] text-slate-500">
+                                          {new Date(ord.paidAt || ord.createdAt).toLocaleString('en-IN')}
+                                        </div>
+                                      </td>
+                                      <td className="py-2 px-3 font-mono text-slate-700">{ord.razorpayPaymentId}</td>
+                                      <td className="py-2 px-3 text-slate-600">{ord.status}</td>
+                                      <td className="py-2 px-3 text-right">₹{b.customerPaid.toFixed(2)}</td>
+                                      <td className="py-2 px-3 text-right text-indigo-700">₹{b.platformFee.toFixed(2)}</td>
+                                      <td className="py-2 px-3 text-right font-bold text-emerald-700">₹{b.shopNet.toFixed(2)}</td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      {excludedOrders.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="font-bold text-amber-800">Excluded Orders (NOT Counted in Payout)</h4>
+                          <div className="overflow-x-auto border border-amber-200 rounded-xl">
+                            <table className="w-full text-left text-[11px] min-w-[640px]">
+                              <thead className="bg-amber-50 text-amber-900 font-bold">
+                                <tr>
+                                  <th className="py-2 px-3">Token / Date</th>
+                                  <th className="py-2 px-3">Payment / Mode</th>
+                                  <th className="py-2 px-3 text-right">Order Price</th>
+                                  <th className="py-2 px-3">Why Excluded</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-amber-100 tabular-nums">
+                                {excludedOrders.map(({ ord, b }) => (
+                                  <tr key={ord.id || ord.token}>
+                                    <td className="py-2 px-3">
+                                      <span className="font-bold text-slate-900">#{ord.token}</span>
+                                      <div className="text-[10px] text-slate-500">
+                                        {new Date(ord.createdAt).toLocaleString('en-IN')}
+                                      </div>
+                                    </td>
+                                    <td className="py-2 px-3 font-mono text-slate-600">
+                                      {ord.paymentStatus || 'UNPAID'} · {ord.paymentMode || 'online'}
+                                      {ord.razorpayPaymentId ? ` (${ord.razorpayPaymentId})` : ''}
+                                    </td>
+                                    <td className="py-2 px-3 text-right text-slate-600">
+                                      ₹{Number(ord.amountPaid ?? ord.price ?? 0).toFixed(2)}
+                                    </td>
+                                    <td className="py-2 px-3 font-semibold text-amber-800">
+                                      {b.excludeReason || 'Not eligible'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      {settledOrders.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="font-bold text-slate-700">Already Settled Orders</h4>
+                          <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                            <table className="w-full text-left text-[11px] min-w-[640px]">
+                              <thead className="bg-slate-50 text-slate-600 font-bold">
+                                <tr>
+                                  <th className="py-2 px-3">Token / Date</th>
+                                  <th className="py-2 px-3">Razorpay Payment ID</th>
+                                  <th className="py-2 px-3">Batch ID</th>
+                                  <th className="py-2 px-3 text-right">Shop Net</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 tabular-nums">
+                                {settledOrders.map(({ ord, b }) => (
+                                  <tr key={ord.id || ord.token}>
+                                    <td className="py-2 px-3">
+                                      <span className="font-bold text-slate-900">#{ord.token}</span>
+                                      <div className="text-[10px] text-slate-500">
+                                        {new Date(ord.paidAt || ord.createdAt).toLocaleString('en-IN')}
+                                      </div>
+                                    </td>
+                                    <td className="py-2 px-3 font-mono text-slate-600">{ord.razorpayPaymentId}</td>
+                                    <td className="py-2 px-3 font-mono text-slate-500">{ord.settlementBatchId || '—'}</td>
+                                    <td className="py-2 px-3 text-right font-bold text-slate-800">₹{b.shopNet.toFixed(2)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

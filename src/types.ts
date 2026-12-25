@@ -157,6 +157,11 @@ export type Shop = {
   termsAcceptedAt?: number;
   adminVerificationRequest?: AdminVerificationRequest | null;
   adminRequestDismissedId?: string;
+  shopCode?: string;
+  whatsappVerified?: boolean;
+  whatsappPhone?: string;
+  whatsappVerifiedAt?: number;
+  lastExpiryReminderAt?: number;
   createdAt?: number;
   updatedAt?: number;
   settlementHistory?: ShopSettlementRecord[];
@@ -387,20 +392,20 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
     id: 'free',
     name: 'Free Plan',
     price: 0,
-    priceLabel: '₹0 (15 Days Unlimited, then 10/mo)',
+    priceLabel: '₹0 (7 Days Unlimited, then 10/mo)',
     billingCycle: 'monthly',
-    badge: '15 Days Free • Then 10/mo',
+    badge: '7 Days Free • Then 10/mo',
     orderLimit: 10,
-    orderLimitLabel: '15 days unlimited, then 10 orders/month',
-    description: '15 days free with unlimited orders, then continue free with up to 10 orders every month.',
+    orderLimitLabel: '7 days unlimited, then 10 orders/month',
+    description: '7 days free with unlimited orders, then continue free with up to 10 orders every month.',
     features: [
-      '15 days FREE with UNLIMITED orders',
+      '7 days FREE with UNLIMITED orders',
       'Then 10 FREE orders every month forever',
       'Counter QR code order portal',
       'Windows 1-Click Auto-Print Connector',
       '100+ free PDF tools & live pickup queue'
     ],
-    upgradeMessage: 'After 15 days, continue with 10 free orders/month or claim Business Unlimited (₹499/mo) for just ₹199 first month with code WELCOME199.'
+    upgradeMessage: 'After 7 days, continue with 10 free orders/month or claim Business Unlimited (₹499/mo) for just ₹199 first month with code WELCOME199.'
   },
   starter: {
     id: 'starter',
@@ -509,5 +514,42 @@ export function isShopVerifiedForPricing(
   }
   return Boolean(shop && shop.status === 'approved');
 }
+
+export const OFFICIAL_WHATSAPP_DISPLAY = '9048639020';
+export const OFFICIAL_WHATSAPP_E164 = '919048639020';
+
+/**
+ * Returns the shop's 6-character uppercase verification code (e.g. EP4K92).
+ * Uses `existingCode` when stored on the shop document; otherwise derives a stable
+ * code from `shopId` so existing shops also get a consistent code immediately.
+ */
+export function getShopVerificationCode(shopId: string, existingCode?: string | null): string {
+  const clean = String(existingCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (/^[A-Z0-9]{4,12}$/.test(clean)) return clean;
+  const raw = String(shopId || 'SHOP').trim();
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  let n = hash >>> 0;
+  for (let i = 0; i < 4; i++) {
+    suffix += alphabet[n % alphabet.length];
+    n = Math.floor(n / alphabet.length) ^ (i * 7 + 3);
+  }
+  return `EP${suffix}`;
+}
+
+export function buildShopVerificationMessage(shopCode: string): string {
+  return `Hi EaziPrint\nVerify my number ${String(shopCode || '').trim().toUpperCase()}`;
+}
+
+export function buildShopVerificationWhatsAppUrl(shopCode: string): string {
+  const msg = buildShopVerificationMessage(shopCode);
+  return `https://wa.me/${OFFICIAL_WHATSAPP_E164}?text=${encodeURIComponent(msg)}`;
+}
+
 
 
