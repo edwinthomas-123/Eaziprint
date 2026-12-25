@@ -64,6 +64,24 @@ const DEFAULT_PRICING = {
   colorPage16Plus: 7,
 };
 
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export function ShopSetup({ user, authLoading }: { user: User | null; authLoading?: boolean }) {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
@@ -131,13 +149,14 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     }[]
   ) => {
     setPrinters(nextList);
+    const cleanList = stripUndefined(nextList);
     try {
-      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(nextList));
+      localStorage.setItem('eaziprints_saved_printers', JSON.stringify(cleanList));
     } catch (_) {}
     if (isExistingShop && user?.uid) {
       setDoc(
         doc(db, 'shops', user.uid),
-        { printers: nextList, paperSizes: ['A4'], updatedAt: Date.now() },
+        { printers: cleanList, paperSizes: ['A4'], updatedAt: Date.now() },
         { merge: true }
       ).catch(() => {});
     }
@@ -295,8 +314,8 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                     mappedServices: mappedServicesForColorMode('both'),
                     testPrinted: true,
                     isDefault: Boolean(p.isDefault),
-                    status: p.status,
-                    isReady: p.isReady,
+                    ...(p.status !== undefined ? { status: p.status } : {}),
+                    ...(p.isReady !== undefined ? { isReady: p.isReady } : {}),
                   }));
                 }
               }
@@ -697,9 +716,10 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
     }
 
     try {
-      await setDoc(doc(db, 'shops', user.uid), shopData, { merge: true });
+      const cleanShopData = stripUndefined(shopData);
+      await setDoc(doc(db, 'shops', user.uid), cleanShopData, { merge: true });
       try {
-        localStorage.setItem('eaziprints_saved_printers', JSON.stringify(finalPrinters));
+        localStorage.setItem('eaziprints_saved_printers', JSON.stringify(cleanShopData.printers || []));
         if (finalPrinters.length > 0) {
           const savedNames = new Set(finalPrinters.map((p: any) => String(p?.name || '').toLowerCase()));
           for (const scopeId of [user.uid, '']) {
