@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { 
-  Upload, LayoutGrid, ArrowLeft, Trash2, Plus, 
+  Upload, LayoutGrid, ArrowLeft, Trash2, Plus, Minus,
   RotateCw, Check, AlertCircle, FileText, Printer, 
   ChevronLeft, ChevronRight, Sparkles, Layers, Sliders,
   HelpCircle, Eye, RefreshCw
@@ -8,6 +8,7 @@ import {
 import { jsPDF } from 'jspdf';
 import { PrintSettings, Shop, getShopColorCapabilities } from '../types';
 import toast from 'react-hot-toast';
+import { PrintSettingsGrid } from './PrintSettingsUI';
 
 interface CollageImage {
   id: string;
@@ -47,6 +48,8 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
     getShopColorCapabilities(shop).supportsColor ? 'Color' : 'Black & White'
   );
   const [copies, setCopies] = useState<number>(1);
+  const [sides, setSides] = useState<'Single' | 'Double'>('Single');
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   useEffect(() => {
     if (colorMode === 'Color' && !colorCapabilities.supportsColor && colorCapabilities.supportsBw) {
@@ -465,7 +468,7 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
         paperSize: 'A4',
         paperType: 'Plain',
         orientation: orientation,
-        sides: 'Single',
+        sides: sides,
         copies: copies,
         pages: 'All',
         fitToPage: true,
@@ -792,284 +795,161 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
             </div>
           </div>
 
-          {/* Step 3: Layout & Spacing Controls */}
-          <div className="bg-white rounded-2xl border border-slate-200/90 p-5 shadow-xs space-y-4">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-xs">
-                3
-              </span>
-              <h3 className="font-extrabold text-sm text-slate-900">
-                Photo Fit &amp; Border Style
-              </h3>
-            </div>
+          {/* Step 3: Big Curvy Print Settings */}
+          <div className="bg-white rounded-3xl border border-slate-200/90 p-4 sm:p-5 shadow-xs space-y-4">
+            <PrintSettingsGrid
+              color={colorMode}
+              onColorChange={setColorMode}
+              supportsBw={colorCapabilities.supportsBw}
+              supportsColor={colorCapabilities.supportsColor}
+              copies={copies}
+              onCopiesStep={(delta) => setCopies((c) => Math.max(1, c + delta))}
+              onCopiesInputChange={(val) => {
+                const clean = val.replace(/[^0-9]/g, '');
+                const parsed = parseInt(clean, 10);
+                if (!isNaN(parsed) && parsed >= 1) setCopies(parsed);
+              }}
+              sides={sides}
+              onSidesChange={setSides}
+              orientation={orientation}
+              onOrientationChange={setOrientation}
+              scaleMode={fitMode}
+              onScaleModeChange={(mode) => {
+                if (mode === 'fit') setFitMode('fit');
+                else if (mode === 'fill' || mode === 'actual') setFitMode('fill');
+                else setFitMode('custom');
+              }}
+              scaleLabels={{ fit: 'Full', actual: 'Fill', custom: 'Custom' }}
+              actualValue="fill"
+              customPercentLabel={`${customPhotoScale}%`}
+              expanded={showAdvanced}
+              onToggleExpanded={() => setShowAdvanced((v) => !v)}
+              extraAdvanced={
+                <div className="space-y-3">
+                  {fitMode === 'custom' && (
+                    <div className="p-3.5 bg-indigo-50/70 border border-indigo-200/80 rounded-3xl space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <span className="text-xs font-bold text-indigo-950">Scale</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-extrabold text-indigo-700 bg-white border border-indigo-200 px-2.5 py-0.5 rounded-full tabular-nums">
+                            {customPhotoScale}%
+                          </span>
+                          {customPhotoScale !== 100 && (
+                            <button
+                              type="button"
+                              onClick={() => setCustomPhotoScale(100)}
+                              className="text-xs font-semibold text-slate-600 hover:text-indigo-700 cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCustomPhotoScale((s) => Math.max(50, s - 10))}
+                          className="w-10 h-10 rounded-2xl bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                          aria-label="Decrease size"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="range"
+                          min={50}
+                          max={200}
+                          step={5}
+                          value={customPhotoScale}
+                          onChange={(e) => setCustomPhotoScale(Number(e.target.value))}
+                          className="flex-1 accent-indigo-600 cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setCustomPhotoScale((s) => Math.min(200, s + 10))}
+                          className="w-10 h-10 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+                          aria-label="Increase size"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {[75, 100, 125, 150, 175, 200].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setCustomPhotoScale(preset)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer tabular-nums ${
+                              customPhotoScale === preset
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {/* Photo Fit Mode */}
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Image Fit &amp; Size
-                </label>
-                <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setFitMode('fit')}
-                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
-                      fitMode === 'fit' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
-                    }`}
-                    title="Show complete uncropped image inside its own equal area"
-                  >
-                    Full
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFitMode('fill')}
-                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
-                      fitMode === 'fill' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
-                    }`}
-                    title="Crop edges to fill the entire cell"
-                  >
-                    Fill
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFitMode('custom')}
-                    className={`py-1.5 text-[11px] font-bold rounded-lg transition cursor-pointer ${
-                      fitMode === 'custom' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600'
-                    }`}
-                    title="Increase or adjust custom photo size with live preview"
-                  >
-                    Custom
-                  </button>
-                </div>
-              </div>
-
-              {/* Sheet Orientation */}
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Orientation
-                </label>
-                <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setOrientation('Portrait')}
-                    className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
-                      orientation === 'Portrait' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
-                    }`}
-                  >
-                    Portrait
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrientation('Landscape')}
-                    className={`py-1.5 text-xs font-bold rounded-lg transition cursor-pointer ${
-                      orientation === 'Landscape' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'
-                    }`}
-                  >
-                    Landscape
-                  </button>
-                </div>
-              </div>
-
-              {/* Border Spacing */}
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Border / Margin
-                </label>
-                <select
-                  value={borderStyle}
-                  onChange={(e) => setBorderStyle(e.target.value as any)}
-                  className="w-full py-2 px-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-800 bg-white outline-none focus:border-indigo-600"
-                >
-                  <option value="neat">Neat White Margins</option>
-                  <option value="polaroid">Polaroid Photo Card Frame</option>
-                  <option value="none">Zero Gap (Edge-to-Edge)</option>
-                </select>
-              </div>
-            </div>
-
-            {fitMode === 'custom' && (
-              <div className="p-3.5 bg-indigo-50/60 border border-indigo-200/80 rounded-xl space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-indigo-950">
-                    Custom Photo Size (Live Preview)
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
-                      {customPhotoScale}%
+                  <div className="bg-slate-100/90 border border-slate-200/80 rounded-3xl p-2 space-y-1.5">
+                    <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 px-2">
+                      Border
                     </span>
-                    {customPhotoScale !== 100 && (
-                      <button
-                        type="button"
-                        onClick={() => setCustomPhotoScale(100)}
-                        className="text-[11px] font-semibold text-slate-500 hover:text-indigo-700 cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    )}
+                    <div className="grid grid-cols-3 gap-2">
+                      {([
+                        { id: 'neat', label: 'Margins' },
+                        { id: 'polaroid', label: 'Frame' },
+                        { id: 'none', label: 'No Gap' },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setBorderStyle(opt.id)}
+                          className={`min-h-[50px] rounded-2xl px-2 py-2 text-sm font-bold transition cursor-pointer ${
+                            borderStyle === opt.id
+                              ? 'bg-white text-slate-950 shadow-sm ring-2 ring-indigo-600'
+                              : 'text-slate-600 hover:bg-white/60'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setCustomPhotoScale((s) => Math.max(50, s - 10))}
-                    className="w-8 h-8 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 font-bold flex items-center justify-center transition cursor-pointer shrink-0"
-                    title="Decrease size"
-                  >
-                    -
-                  </button>
-                  <input
-                    type="range"
-                    min={50}
-                    max={200}
-                    step={5}
-                    value={customPhotoScale}
-                    onChange={(e) => setCustomPhotoScale(Number(e.target.value))}
-                    className="flex-1 accent-indigo-600 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setCustomPhotoScale((s) => Math.min(200, s + 10))}
-                    className="w-8 h-8 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center transition cursor-pointer shrink-0"
-                    title="Increase size"
-                  >
-                    +
-                  </button>
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {[75, 100, 125, 150, 175, 200].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setCustomPhotoScale(preset)}
-                      className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer tabular-nums ${
-                        customPhotoScale === preset
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
-                      }`}
-                    >
-                      {preset}%
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Step 4: Standard Print Settings (Color, Paper, Copies) */}
-          <div className="bg-white rounded-2xl border border-slate-200/90 p-5 shadow-xs space-y-4">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-xs">
-                4
-              </span>
-              <h3 className="font-extrabold text-sm text-slate-900">
-                Print Settings &amp; Copies
-              </h3>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {/* Color Mode */}
-              <div className="space-y-1">
-                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Color Mode
-                </span>
-                {colorCapabilities.supportsBw && colorCapabilities.supportsColor ? (
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setColorMode('Color')}
-                      className={`py-2 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
-                        colorMode === 'Color'
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
-                          : 'bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      Full Color
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setColorMode('Black & White')}
-                      className={`py-2 px-2 rounded-xl text-xs font-bold transition border cursor-pointer ${
-                        colorMode === 'Black & White'
-                          ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
-                          : 'bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      Black &amp; White
-                    </button>
-                  </div>
-                ) : (
-                  <div className="py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-between">
-                    <span>{colorCapabilities.supportsColor ? 'Full Color' : 'Black & White'}</span>
-                    <span className="text-[10px] font-semibold text-slate-500">Shop only</span>
-                  </div>
-                )}
-              </div>
-
-              {/* Copies Stepper */}
-              <div className="space-y-1">
-                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Copies
-                </span>
-                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setCopies(Math.max(1, copies - 1))}
-                    className="w-8 h-7 rounded-lg bg-white text-slate-700 font-bold hover:bg-slate-200 flex items-center justify-center transition cursor-pointer text-xs"
-                  >
-                    -
-                  </button>
-                  <span className="flex-1 text-center font-black text-xs text-slate-900">
-                    {copies}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setCopies(copies + 1)}
-                    className="w-8 h-7 rounded-lg bg-white text-slate-700 font-bold hover:bg-slate-200 flex items-center justify-center transition cursor-pointer text-xs"
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-            </div>
+              }
+            />
           </div>
 
         </div>
 
-        {/* Right Column: Live Sheet Preview & Final Order Summary (lg:col-span-5) */}
+        {/* Right Column: Large Live Sheet Preview & Order Summary (lg:col-span-5) */}
         <div className="lg:col-span-5 space-y-4 sticky top-20">
-          
-          {/* Live Sheet Visualizer Card */}
-          <div className="bg-white rounded-2xl border border-slate-200/90 p-4 sm:p-5 shadow-xs space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="font-extrabold text-sm text-slate-900">
-                  Live Print Sheet Preview
-                </h4>
-                <p className="text-[11px] text-slate-500">
-                  {images.length > 0 
-                    ? `Sheet ${currentSheetIndex + 1} of ${totalSheets || 1} (${effectivePerPage} per sheet)`
-                    : 'Upload photos to preview collage'}
-                </p>
-              </div>
+          <div className="bg-white rounded-3xl border border-slate-200/90 p-4 sm:p-5 shadow-xs space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-extrabold text-slate-900">
+                {images.length > 0
+                  ? `Sheet ${currentSheetIndex + 1} / ${totalSheets || 1}`
+                  : 'Preview'}
+              </span>
 
               {totalSheets > 1 && (
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     disabled={currentSheetIndex === 0}
                     onClick={() => setCurrentSheetIndex(Math.max(0, currentSheetIndex - 1))}
-                    className="p-1 rounded-lg border border-slate-200 text-slate-600 disabled:opacity-30 hover:bg-slate-100 transition cursor-pointer"
+                    className="w-9 h-9 rounded-2xl border border-slate-200 text-slate-700 disabled:opacity-30 hover:bg-slate-100 flex items-center justify-center transition cursor-pointer"
+                    aria-label="Previous sheet"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
-                  <span className="text-[11px] font-bold text-slate-700 px-1">
-                    {currentSheetIndex + 1}/{totalSheets}
-                  </span>
                   <button
                     type="button"
                     disabled={currentSheetIndex >= totalSheets - 1}
                     onClick={() => setCurrentSheetIndex(Math.min(totalSheets - 1, currentSheetIndex + 1))}
-                    className="p-1 rounded-lg border border-slate-200 text-slate-600 disabled:opacity-30 hover:bg-slate-100 transition cursor-pointer"
+                    className="w-9 h-9 rounded-2xl border border-slate-200 text-slate-700 disabled:opacity-30 hover:bg-slate-100 flex items-center justify-center transition cursor-pointer"
+                    aria-label="Next sheet"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </button>
@@ -1077,18 +957,17 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
               )}
             </div>
 
-            {/* The Sheet Canvas Container (Exact WYSIWYG preview matching the printed PDF) */}
-            <div className="bg-slate-100 rounded-xl p-3 flex items-center justify-center min-h-[300px] border border-slate-200/70">
+            {/* Large WYSIWYG Sheet Canvas Container */}
+            <div className="bg-slate-100 rounded-3xl p-4 flex items-center justify-center min-h-[380px] border border-slate-200/70">
               {images.length === 0 ? (
                 <div className="text-center text-slate-400 p-6">
-                  <LayoutGrid className="w-10 h-10 mx-auto mb-2 opacity-50" />
-                  <p className="text-xs font-semibold">No photos selected yet</p>
-                  <p className="text-[11px] mt-0.5">Upload photos above to preview layout</p>
+                  <LayoutGrid className="w-12 h-12 mx-auto mb-2 opacity-50" />
+                  <p className="text-sm font-semibold">Add photos</p>
                 </div>
               ) : (
                 <div
-                  className={`bg-white shadow-md border border-slate-200 rounded-sm overflow-hidden w-full ${
-                    orientation === 'Portrait' ? 'max-w-[300px]' : 'max-w-[360px]'
+                  className={`bg-white shadow-lg border border-slate-300 rounded-md overflow-hidden w-full ${
+                    orientation === 'Portrait' ? 'max-w-[420px]' : 'max-w-[480px]'
                   }`}
                 >
                   <canvas
@@ -1100,60 +979,39 @@ export function CollagePrintWorkflow({ shop, onComplete, onCancel }: CollagePrin
               )}
             </div>
 
-            {/* Print Summary & Action */}
-            <div className="space-y-3 pt-2">
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-100 space-y-1.5 text-xs">
-                <div className="flex justify-between items-center text-slate-600">
-                  <span>Total Photos:</span>
-                  <span className="font-bold text-slate-900">{images.length}</span>
+            {/* Compact Price & Action */}
+            <div className="space-y-3 pt-1">
+              {calculatedPrice > 0 && (
+                <div className="flex items-center justify-between px-4 py-3 bg-slate-50 rounded-2xl border border-slate-200/80">
+                  <span className="text-sm font-bold text-slate-600 tabular-nums">
+                    {totalSheets} {totalSheets === 1 ? 'sheet' : 'sheets'} × {copies}
+                  </span>
+                  <span className="text-xl font-black text-emerald-600 tabular-nums">
+                    ₹{calculatedPrice.toFixed(2)}
+                  </span>
                 </div>
-                <div className="flex justify-between items-center text-slate-600">
-                  <span>Layout:</span>
-                  <span className="font-bold text-indigo-700">{effectivePerPage} per sheet ({gridLayout.cols}x{gridLayout.rows})</span>
-                </div>
-                <div className="flex justify-between items-center text-slate-600">
-                  <span>Sheets to Print:</span>
-                  <span className="font-bold text-slate-900">{totalSheets} sheet{totalSheets > 1 ? 's' : ''} × {copies} copy</span>
-                </div>
-                <div className="flex justify-between items-center text-slate-600">
-                  <span>Color Mode:</span>
-                  <span className="font-bold text-slate-900">{colorMode}</span>
-                </div>
-                {calculatedPrice > 0 && (
-                  <div className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-900 font-bold">
-                    <span>Estimated Cost:</span>
-                    <span className="text-base text-emerald-600 font-black">₹{calculatedPrice.toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
+              )}
 
-              {/* Complete & Add to Order Button */}
               <button
                 type="button"
                 onClick={handleGenerateCollage}
                 disabled={images.length === 0 || isGenerating}
-                className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2 shadow-md shadow-indigo-600/20 disabled:bg-slate-300 disabled:cursor-not-allowed cursor-pointer"
+                className="w-full min-h-[56px] px-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white font-bold text-base transition flex items-center justify-center gap-2 shadow-md shadow-indigo-600/20 disabled:bg-slate-300 disabled:cursor-not-allowed cursor-pointer"
               >
                 {isGenerating ? (
                   <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Rendering Printable PDF...</span>
+                    <RefreshCw className="w-5 h-5 animate-spin" />
+                    <span>Creating PDF...</span>
                   </>
                 ) : (
                   <>
-                    <Printer className="w-4 h-4" />
-                    <span>Add Collage Sheets to Order ({totalSheets} Sheet{totalSheets > 1 ? 's' : ''})</span>
+                    <Printer className="w-5 h-5" />
+                    <span>Add to Order</span>
                   </>
                 )}
               </button>
-
-              <p className="text-[10px] text-slate-400 text-center">
-                High-resolution PDF will be created and added to your print queue.
-              </p>
             </div>
-
           </div>
-
         </div>
 
       </div>

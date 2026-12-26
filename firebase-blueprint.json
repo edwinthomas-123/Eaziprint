@@ -551,6 +551,22 @@
       },
       "required": ["phone", "step", "status", "createdAt", "updatedAt"]
     },
+    "WaPartnerLookup": {
+      "title": "WaPartnerLookup",
+      "description": "HMAC-keyed privacy-safe lookup doc so WhatsApp webhook detects already-registered partners across server restarts without exposing phone numbers or raw UPI IDs",
+      "type": "object",
+      "properties": {
+        "lookupId": { "type": "string", "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "partnerCode": { "type": "string", "maxLength": 5, "pattern": "^[A-Z]{2}[0-9]{3}$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "area": { "type": "string", "maxLength": 140 },
+        "upiMasked": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["active", "paused"] },
+        "serverProof": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["lookupId", "partnerCode", "status", "updatedAt"]
+    },
     "SiteAnalyticsDaily": {
       "title": "SiteAnalyticsDaily",
       "description": "Compact privacy-safe daily website analytics rollup document",
@@ -592,6 +608,53 @@
         "createdAt": { "type": "number" }
       },
       "required": ["id", "type", "visitorTag", "isNew", "device", "source", "dateKey", "createdAt"]
+    },
+    "PrinterFingerprint": {
+      "title": "PrinterFingerprint",
+      "description": "Server- and admin-only HMAC-hashed printer/host identifier bound to the first shop that registered it",
+      "type": "object",
+      "properties": {
+        "fpId": { "type": "string", "maxLength": 64, "pattern": "^fp_[a-z]{2}_[a-f0-9]{32}$" },
+        "signalType": { "type": "string", "enum": ["machine_guid", "bios_uuid", "board_serial", "usb_printer_serial"] },
+        "firstShopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "firstShopName": { "type": "string", "maxLength": 160 },
+        "firstOwnerEmail": { "type": "string", "maxLength": 200 },
+        "firstPhone": { "type": "string", "maxLength": 32 },
+        "firstReferralCode": { "type": "string", "maxLength": 32 },
+        "firstSeenAt": { "type": "number" },
+        "lastSeenAt": { "type": "number" },
+        "serverProof": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["fpId", "signalType", "firstShopId", "firstSeenAt", "lastSeenAt"]
+    },
+    "SpamAccountFlag": {
+      "title": "SpamAccountFlag",
+      "description": "Admin-only silent flag created when a shop shares a hashed printer/host identifier with a previously registered shop",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "referrerPartnerPhone": { "type": "string", "maxLength": 20 },
+        "referrerPartnerName": { "type": "string", "maxLength": 120 },
+        "matchedShopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchedShopName": { "type": "string", "maxLength": 160 },
+        "matchedOwnerEmail": { "type": "string", "maxLength": 200 },
+        "matchedPhone": { "type": "string", "maxLength": 32 },
+        "matchedReferralCode": { "type": "string", "maxLength": 32 },
+        "matchedSignals": { "type": "array" },
+        "status": { "type": "string", "enum": ["flagged", "locked_on_payment", "confirmed_spam", "cleared"] },
+        "notifiedPartnerLocked": { "type": "boolean" },
+        "paymentLockedAt": { "type": "number" },
+        "planAtLock": { "type": "string", "maxLength": 80 },
+        "adminNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "serverProof": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["shopId", "matchedShopId", "matchedSignals", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -711,6 +774,10 @@
       "schema": "WaPartner",
       "description": "Super-admin-only WhatsApp partner directory with unique 5-char referral codes (2 letters + 3 digits)"
     },
+    "wa_partner_lookup/{lookupId}": {
+      "schema": "WaPartnerLookup",
+      "description": "Server-HMAC-keyed non-listable partner code lookup used by WhatsApp webhook to avoid duplicate partner registrations"
+    },
     "wa_shop_verifications/{shopCode}": {
       "schema": "WaShopVerification",
       "description": "Short shop verification codes linking inbound WhatsApp sender numbers to shop accounts"
@@ -722,6 +789,14 @@
     "site_analytics_events/{eventId}": {
       "schema": "SiteAnalyticsEvent",
       "description": "Anonymous recent visit, QR scan, and tool usage events readable only by Super Admin"
+    },
+    "printer_fingerprints/{fpId}": {
+      "schema": "PrinterFingerprint",
+      "description": "Admin-only HMAC-hashed printer/host identifiers bound to their first registered shop"
+    },
+    "spam_account_flags/{shopId}": {
+      "schema": "SpamAccountFlag",
+      "description": "Admin-only stealth duplicate/spam account alerts used to lock referral payouts on payment"
     }
   }
 }

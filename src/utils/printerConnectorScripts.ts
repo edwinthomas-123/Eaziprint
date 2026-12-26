@@ -436,6 +436,73 @@ def mark_order_printed(order_id, printer_name):
     except Exception:
         pass
 
+_last_meta_sig = ""
+_last_meta_ts = 0.0
+
+def collect_host_meta():
+    m_id = ""
+    b_id = ""
+    p_ids = []
+    try:
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            out = subprocess.check_output(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], text=True, stderr=subprocess.DEVNULL)
+            m1 = re.search(r'"IOPlatformUUID"\\s*=\\s*"([^"]+)"', out)
+            if m1:
+                m_id = m1.group(1).strip()
+            m2 = re.search(r'"IOPlatformSerialNumber"\\s*=\\s*"([^"]+)"', out)
+            if m2:
+                b_id = m2.group(1).strip()
+        else:
+            for pth in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+                if os.path.exists(pth):
+                    with open(pth, "r", encoding="utf-8") as mf:
+                        val = mf.read().strip()
+                        if val:
+                            m_id = val
+                            break
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["lpstat", "-v"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            ms = re.search(r"serial=([A-Za-z0-9._:-]{6,80})", line, re.IGNORECASE)
+            if ms:
+                sv = ms.group(1).strip()
+                if sv not in p_ids:
+                    p_ids.append(sv)
+    except Exception:
+        pass
+    return {"mId": m_id, "bId": b_id, "sId": "", "pIds": p_ids}
+
+def send_host_meta(prn):
+    global _last_meta_sig, _last_meta_ts
+    try:
+        if not ALLOWED_ORIGIN or not SHOP_ID:
+            return
+        sig = "|".join(str(p.get("name", "")) for p in (prn or []))
+        now_ts = time.time()
+        if sig == _last_meta_sig and _last_meta_ts > 0 and (now_ts - _last_meta_ts) < 1800:
+            return
+        _last_meta_sig = sig
+        _last_meta_ts = now_ts
+        payload = json.dumps({
+            "shopId": SHOP_ID,
+            "hostName": socket.gethostname(),
+            "platform": platform.system().lower(),
+            "version": "${AGENT_VERSION}",
+            "meta": collect_host_meta(),
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            ALLOWED_ORIGIN.rstrip("/") + "/api/agent/sync-meta",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=6)
+    except Exception:
+        pass
+
 def sync_cloud(done_id="", done_msg="", order_done_id="", order_done_msg="", order_err=""):
     if not FS_DOC_URL or not FS_API_KEY:
         return
@@ -465,6 +532,7 @@ def sync_cloud(done_id="", done_msg="", order_done_id="", order_done_msg="", ord
         qs = "&".join(f"updateMask.fieldPaths={m}" for m in masks) + f"&key={FS_API_KEY}"
         req = urllib.request.Request(f"{FS_DOC_URL}?{qs}", data=json.dumps({"fields": fields}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="PATCH")
         urllib.request.urlopen(req, timeout=8)
+        send_host_meta(prn)
     except Exception:
         pass
 

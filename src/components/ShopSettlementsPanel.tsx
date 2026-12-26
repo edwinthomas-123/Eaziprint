@@ -91,8 +91,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
     let settledOrdersAmount = 0;
     const pendingOrders: Array<{
       order: PrintOrder;
-      customerPaid: number;
-      platformFee: number;
       shopNet: number;
     }> = [];
 
@@ -107,8 +105,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
         pendingCount += 1;
         pendingOrders.push({
           order,
-          customerPaid: b.customerPaid,
-          platformFee: b.platformFee,
           shopNet: b.shopNet,
         });
       }
@@ -545,12 +541,12 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
         </div>
       </div>
 
-      {/* Exact Pending Orders Proof Breakdown */}
+      {/* Exact Pending Orders Proof Breakdown (no fee / margin disclosure) */}
       {summary.pendingOrders.length > 0 && (
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
           <div className="px-6 py-3.5 border-b border-slate-100 flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Verified Orders in Pending Payout</h3>
+              <h3 className="text-sm font-bold text-slate-900">Verified Orders</h3>
               <p className="text-xs text-slate-500">
                 Only online orders with a verified Razorpay payment ID are included.
               </p>
@@ -560,14 +556,12 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs min-w-[600px]">
+            <table className="w-full text-left text-xs min-w-[460px]">
               <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
                 <tr>
                   <th className="py-2.5 px-4">Token / Date</th>
                   <th className="py-2.5 px-3">Payment ID</th>
-                  <th className="py-2.5 px-3 text-right">Customer Paid</th>
-                  <th className="py-2.5 px-3 text-right">Platform Fee</th>
-                  <th className="py-2.5 px-4 text-right">Your Payout</th>
+                  <th className="py-2.5 px-4 text-right">Amount</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
@@ -587,8 +581,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
                     <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">
                       {row.order.razorpayPaymentId || '—'}
                     </td>
-                    <td className="py-2.5 px-3 text-right text-slate-700">₹{row.customerPaid.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 text-right text-slate-500">₹{row.platformFee.toFixed(2)}</td>
                     <td className="py-2.5 px-4 text-right font-bold text-emerald-700">₹{row.shopNet.toFixed(2)}</td>
                   </tr>
                 ))}

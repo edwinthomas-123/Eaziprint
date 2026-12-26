@@ -241,6 +241,9 @@ function AppContent() {
   };
 
   const isWhatsAppInbox = location.pathname.startsWith('/admin/whatsapp');
+  const isCustomerPrintPage =
+    /^\/shop\/[^/]+(\/(upload|review))?\/?$/.test(location.pathname) ||
+    location.pathname.startsWith('/track/');
 
   return (
     <div className={isWhatsAppInbox ? 'h-[100dvh] w-full overflow-hidden flex flex-col font-sans text-slate-900 antialiased' : 'min-h-screen bg-[#f8f9fb] flex flex-col font-sans text-slate-900 antialiased w-full overflow-x-hidden'}>
@@ -252,94 +255,98 @@ function AppContent() {
             <span>EaziPrints</span>
           </Link>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <Link
-              to="/tools"
-              className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
-                location.pathname.startsWith('/tools') ? 'text-slate-950 font-semibold' : ''
-              }`}
-            >
-              Tools
-            </Link>
-            {user && (
+          {!isCustomerPrintPage && (
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
               <Link
-                to="/dashboard"
+                to="/tools"
                 className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
-                  location.pathname.startsWith('/dashboard') ? 'text-slate-950 font-semibold' : ''
+                  location.pathname.startsWith('/tools') ? 'text-slate-950 font-semibold' : ''
                 }`}
               >
-                Dashboard
+                Tools
               </Link>
-            )}
-            {isAdminUser && (
-              <Link
-                to="/store"
-                className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
-                  location.pathname.startsWith('/store') ? 'text-slate-950 font-semibold' : ''
-                }`}
-              >
-                Store
-              </Link>
-            )}
-            {isAdminUser && (
-              <Link
-                to="/admin"
-                className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
-                  location.pathname.startsWith('/admin') ? 'text-slate-950 font-semibold' : ''
-                }`}
-              >
-                Admin
-              </Link>
-            )}
-          </nav>
+              {user && (
+                <Link
+                  to="/dashboard"
+                  className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
+                    location.pathname.startsWith('/dashboard') ? 'text-slate-950 font-semibold' : ''
+                  }`}
+                >
+                  Dashboard
+                </Link>
+              )}
+              {isAdminUser && (
+                <Link
+                  to="/store"
+                  className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
+                    location.pathname.startsWith('/store') ? 'text-slate-950 font-semibold' : ''
+                  }`}
+                >
+                  Store
+                </Link>
+              )}
+              {isAdminUser && (
+                <Link
+                  to="/admin"
+                  className={`hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 ${
+                    location.pathname.startsWith('/admin') ? 'text-slate-950 font-semibold' : ''
+                  }`}
+                >
+                  Admin
+                </Link>
+              )}
+            </nav>
+          )}
 
           <div className="flex items-center gap-2 shrink-0">
             <LanguageSwitcher />
 
-            {user ? (
-              <div className="flex items-center gap-1.5">
-                <Link
-                  to="/dashboard"
-                  className="md:hidden text-xs font-semibold bg-slate-100 text-slate-800 px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0"
-                >
-                  Dashboard
-                </Link>
+            {!isCustomerPrintPage && (
+              user ? (
+                <div className="flex items-center gap-1.5">
+                  <Link
+                    to="/dashboard"
+                    className="md:hidden text-xs font-semibold bg-slate-100 text-slate-800 px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Dashboard
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      localStorage.removeItem('eaziprints_partner_session');
+                      await logOut();
+                      setUser(null);
+                      navigate('/');
+                      toast.success('Signed out');
+                    }}
+                    title="Sign Out"
+                    className="text-xs font-medium text-slate-600 hover:text-slate-950 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Sign Out</span>
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={async () => {
-                    localStorage.removeItem('eaziprints_partner_session');
-                    await logOut();
-                    setUser(null);
-                    navigate('/');
-                    toast.success('Signed out');
-                  }}
-                  title="Sign Out"
-                  className="text-xs font-medium text-slate-600 hover:text-slate-950 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
+                  onClick={handlePartnerLogin}
+                  disabled={signingIn}
+                  aria-busy={signingIn}
+                  className="text-xs font-semibold px-3.5 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Sign Out</span>
+                  {signingIn ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Signing in...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Store className="w-3.5 h-3.5 shrink-0" />
+                      <span>Partner Login</span>
+                    </>
+                  )}
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={handlePartnerLogin}
-                disabled={signingIn}
-                aria-busy={signingIn}
-                className="text-xs font-semibold px-3.5 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                {signingIn ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>Signing in...</span>
-                  </>
-                ) : (
-                  <>
-                    <Store className="w-3.5 h-3.5 shrink-0" />
-                    <span>Partner Login</span>
-                  </>
-                )}
-              </button>
+              )
             )}
           </div>
         </div>

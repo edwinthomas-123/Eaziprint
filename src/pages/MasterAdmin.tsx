@@ -5,7 +5,7 @@ import {
   Settings, RefreshCw, Search, CheckCircle2, XCircle, AlertTriangle, 
   ExternalLink, Eye, Edit, Trash2, Plus, ArrowRight, Printer, 
   CreditCard, Sparkles, Megaphone, Lock, ChevronRight, Check, Ban, ShoppingCart, MapPin, Clock,
-  Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning, MessageCircle
+  Play, Square, Copy, Wallet, Calendar, AlertCircle, Loader2, MessageSquareWarning, MessageCircle, ShieldAlert
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
@@ -17,6 +17,7 @@ import { lockAdminVault } from '../components/admin/AdminProtectedGuard';
 import { AdminShopDetailsModal, AdminRequestDetailsModal } from '../components/admin/AdminShopModals';
 import { AdminWhatsAppCenter } from '../components/admin/AdminWhatsAppCenter';
 import { AdminAnalyticsPanel } from '../components/admin/AdminAnalyticsPanel';
+import { AdminSpamAlertsPanel, SpamFlagRecordClient } from '../components/admin/AdminSpamAlertsPanel';
 import {
   TEST_DEMO_DURATION_MS,
   getTestDemoRemainingMs,
@@ -35,7 +36,8 @@ export function MasterAdmin({ user }: { user: User | null }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [updatingPin, setUpdatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'whatsapp' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'shops' | 'settlements' | 'orders' | 'store' | 'audit' | 'whatsapp' | 'spam' | 'settings'>('overview');
+  const [spamFlags, setSpamFlags] = useState<SpamFlagRecordClient[]>([]);
 
   // Data states
   const [stats, setStats] = useState<GlobalPlatformStats | null>(null);
@@ -163,6 +165,40 @@ export function MasterAdmin({ user }: { user: User | null }) {
       },
       (err) => {
         console.warn('Could not subscribe to settlement requests:', err?.message);
+      }
+    );
+    return () => unsub();
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let initialLoadDone = false;
+    const seenIds = new Set<string>();
+    const spamQuery = query(
+      collection(db, 'spam_account_flags'),
+      orderBy('updatedAt', 'desc'),
+      limit(200)
+    );
+    const unsub = onSnapshot(
+      spamQuery,
+      (snap) => {
+        const rows: SpamFlagRecordClient[] = snap.docs.map((d) => ({
+          ...(d.data() as any),
+          shopId: d.id,
+        }));
+        if (initialLoadDone) {
+          rows.forEach((r) => {
+            if (!seenIds.has(r.shopId) && r.status !== 'cleared') {
+              toast.error(`Spam account detected: ${r.shopName || r.shopId}`, { duration: 7000 });
+            }
+          });
+        }
+        rows.forEach((r) => seenIds.add(r.shopId));
+        initialLoadDone = true;
+        setSpamFlags(rows);
+      },
+      (err) => {
+        console.warn('Could not subscribe to spam account flags:', err?.message);
       }
     );
     return () => unsub();
@@ -847,6 +883,51 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
+  // Duplicate mobile number check across all shops (surfaces at payout / settlement time)
+  const duplicatePhoneMatchesByShopId = useMemo(() => {
+    const normalizePhoneKey = (raw: unknown): string => {
+      const digits = String(raw || '').replace(/\D+/g, '');
+      if (digits.length < 10) return '';
+      return digits.slice(-10);
+    };
+    const shopsByPhone = new Map<string, Shop[]>();
+    shops.forEach((s) => {
+      const keys = new Set<string>();
+      const k1 = normalizePhoneKey(s.phone);
+      const k2 = normalizePhoneKey(s.whatsappPhone);
+      if (k1) keys.add(k1);
+      if (k2) keys.add(k2);
+      keys.forEach((k) => {
+        const list = shopsByPhone.get(k);
+        if (list) list.push(s);
+        else shopsByPhone.set(k, [s]);
+      });
+    });
+
+    const result: Record<string, Array<{ shop: Shop; matchedPhone: string }>> = {};
+    shops.forEach((s) => {
+      const seenIds = new Set<string>();
+      const matches: Array<{ shop: Shop; matchedPhone: string }> = [];
+      const keys = new Set<string>();
+      const k1 = normalizePhoneKey(s.phone);
+      const k2 = normalizePhoneKey(s.whatsappPhone);
+      if (k1) keys.add(k1);
+      if (k2) keys.add(k2);
+      keys.forEach((k) => {
+        (shopsByPhone.get(k) || []).forEach((other) => {
+          if (other.id === s.id || seenIds.has(other.id)) return;
+          seenIds.add(other.id);
+          matches.push({ shop: other, matchedPhone: k });
+        });
+      });
+      if (matches.length > 0) {
+        matches.sort((a, b) => Number(a.shop.createdAt || 0) - Number(b.shop.createdAt || 0));
+        result[s.id] = matches;
+      }
+    });
+    return result;
+  }, [shops]);
+
   // Exact weekly settlement summary per shop (uses ALL verified PAID orders, never capped to latest 100 global)
   const settlementSummary = useMemo(() => {
     const mergedById = new Map<string, PrintOrder>();
@@ -1142,6 +1223,36 @@ export function MasterAdmin({ user }: { user: User | null }) {
         </div>
       )}
 
+      {/* INSTANT SPAM ACCOUNT ALERT BANNER */}
+      {(() => {
+        const activeSpamCount = spamFlags.filter((f) => f.status !== 'cleared').length;
+        if (activeSpamCount === 0 || activeTab === 'spam') return null;
+        return (
+          <div className="bg-rose-50 border border-rose-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-sm font-bold text-rose-950">
+                  {activeSpamCount} Spam / Duplicate {activeSpamCount === 1 ? 'Account' : 'Accounts'} Detected
+                </p>
+                <p className="text-xs text-rose-800 mt-0.5">
+                  These accounts remain unrestricted. Their referral commission is automatically locked on payment.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('spam')}
+              className="h-9 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+            >
+              Review Spam Alerts
+            </button>
+          </div>
+        );
+      })()}
+
       {/* MASTER ADMIN TABS */}
       <div className="flex items-center gap-2 border-b border-slate-200/80 pb-2 overflow-x-auto">
         {[
@@ -1162,20 +1273,37 @@ export function MasterAdmin({ user }: { user: User | null }) {
           { id: 'store', label: 'B2B Store Controls' },
           { id: 'audit', label: `Payment Audit Trail (${auditLogs.length})` },
           { id: 'whatsapp', label: 'WhatsApp Campaigns' },
+          {
+            id: 'spam',
+            label: 'Spam Alerts',
+            badge: (() => {
+              const c = spamFlags.filter((f) => f.status !== 'cleared').length;
+              return c > 0 ? `${c} New` : undefined;
+            })(),
+            danger: spamFlags.some((f) => f.status !== 'cleared'),
+          },
           { id: 'settings', label: 'System & Super Admins' },
-        ].map((tab) => (
+        ].map((tab: any) => (
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as any)}
             className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap flex items-center gap-2 ${
               activeTab === tab.id
-                ? 'bg-slate-900 text-white shadow-xs'
+                ? tab.danger
+                  ? 'bg-rose-700 text-white shadow-xs'
+                  : 'bg-slate-900 text-white shadow-xs'
+                : tab.danger
+                ? 'bg-rose-50 border border-rose-200 text-rose-800 hover:bg-rose-100'
                 : 'bg-white border border-slate-200/80 text-slate-600 hover:bg-slate-50'
             }`}
           >
             <span>{tab.label}</span>
             {tab.badge && (
-              <span className="bg-amber-500 text-slate-950 font-bold text-[10px] px-2 py-0.5 rounded-md">
+              <span
+                className={`font-bold text-[10px] px-2 py-0.5 rounded-md ${
+                  tab.danger ? 'bg-rose-600 text-white' : 'bg-amber-500 text-slate-950'
+                }`}
+              >
                 {tab.badge}
               </span>
             )}
@@ -1797,7 +1925,16 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             </div>
                           </td>
                           <td className="py-3 px-3 font-bold text-slate-900">
-                            {req.shopName || req.shopId}
+                            <div>{req.shopName || req.shopId}</div>
+                            {(duplicatePhoneMatchesByShopId[req.shopId]?.length || 0) > 0 && (
+                              <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>
+                                  Duplicate # ({duplicatePhoneMatchesByShopId[req.shopId][0].matchedPhone}) with{' '}
+                                  {duplicatePhoneMatchesByShopId[req.shopId][0].shop.name || 'another shop'}
+                                </span>
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-3">
                             <div className="inline-flex items-center gap-1.5">
@@ -1919,7 +2056,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
 
             <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl p-4 space-y-1">
               <span className="text-[11px] font-bold text-indigo-800 uppercase tracking-wider">
-                Platform Margin Kept (3.5% Ceiled)
+                Platform Margin Kept (&gt;₹25, 3.5% Rounded)
               </span>
               <div className="text-2xl font-black text-indigo-950 tabular-nums">
                 ₹{settlementSummary.totalPendingPlatformFee.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -2014,14 +2151,31 @@ export function MasterAdmin({ user }: { user: User | null }) {
                         <tr key={row.shop.id} className={hasPending ? 'bg-emerald-50/30 hover:bg-emerald-50/60' : 'hover:bg-slate-50/50'}>
                           <td className="py-3.5 px-3">
                             <p className="font-bold text-slate-900 text-sm">{row.shop.name || 'Unnamed Shop'}</p>
-                            <div className="flex items-center gap-1.5 mt-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                               <span className="font-mono text-[10px] text-slate-400">ID: {row.shop.id.slice(0, 10)}</span>
+                              {row.shop.referralCode && (
+                                <span className="font-mono text-[10px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded">
+                                  Ref: {row.shop.referralCode}
+                                </span>
+                              )}
                               {row.lastSettledAt && (
                                 <span className="text-[10px] text-slate-500">
                                   • Last paid {new Date(row.lastSettledAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
                                 </span>
                               )}
                             </div>
+                            {(duplicatePhoneMatchesByShopId[row.shop.id]?.length || 0) > 0 && (
+                              <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>
+                                  Duplicate mobile # ({duplicatePhoneMatchesByShopId[row.shop.id][0].matchedPhone}) with{' '}
+                                  {duplicatePhoneMatchesByShopId[row.shop.id][0].shop.name || 'another shop'}
+                                  {duplicatePhoneMatchesByShopId[row.shop.id][0].shop.referralCode
+                                    ? ` [${duplicatePhoneMatchesByShopId[row.shop.id][0].shop.referralCode}]`
+                                    : ''}
+                                </span>
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-3">
                             {upi ? (
@@ -2536,6 +2690,14 @@ export function MasterAdmin({ user }: { user: User | null }) {
         />
       )}
 
+      {/* TAB 6C: STEALTH SPAM ACCOUNT ALERTS (ADMIN ONLY) */}
+      {activeTab === 'spam' && (
+        <AdminSpamAlertsPanel
+          flags={spamFlags}
+          getAdminHeaders={getAdminHeaders}
+        />
+      )}
+
       {/* TAB 1B: WEBSITE ANALYTICS & TOOL USAGE */}
       {activeTab === 'analytics' && <AdminAnalyticsPanel />}
 
@@ -2827,6 +2989,35 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   {settlingTarget.pendingOrders.length} order(s)
                 </span>
               </div>
+
+              {(duplicatePhoneMatchesByShopId[settlingTarget.shop.id]?.length || 0) > 0 && (
+                <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-rose-800 font-bold text-xs">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Duplicate Mobile Number Shop Detected</span>
+                  </div>
+                  <p className="text-[11px] text-rose-700 leading-relaxed">
+                    This shop shares a mobile number with another registered shop. Verify before transferring payout.
+                  </p>
+                  <div className="space-y-1 pt-0.5">
+                    {duplicatePhoneMatchesByShopId[settlingTarget.shop.id].map(({ shop: m, matchedPhone }) => (
+                      <div key={m.id} className="bg-white/90 border border-rose-200 rounded-lg px-2.5 py-1.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{m.name || 'Unnamed Shop'}</span>
+                          <span className="font-mono font-bold text-rose-700">{matchedPhone}</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500">
+                          {m.referralCode ? `Ref: ${m.referralCode} • ` : ''}
+                          {m.email || 'No email'}
+                          {m.createdAt
+                            ? ` • Joined ${new Date(m.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`
+                            : ''}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between">

@@ -237,8 +237,8 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
       .then((page: any) => {
         if (cancelled) return;
         const baseVp = page.getViewport({ scale: 1 });
-        const targetWidth = 260;
-        const scale = Math.min(1.5, Math.max(0.5, targetWidth / Math.max(baseVp.width, 1)));
+        const targetWidth = 420;
+        const scale = Math.min(2, Math.max(0.75, targetWidth / Math.max(baseVp.width, 1)));
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement('canvas');
@@ -293,9 +293,9 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
     else if (size === '7x5 Photo') ratio = 5 / 7;
     else if (size === '8x6 Photo') ratio = 6 / 8;
     const effectiveRatio = isLandscape ? 1 / ratio : ratio;
-    const w = isLandscape ? 148 : 108;
+    const w = isLandscape ? 268 : 204;
     const h = Math.round(w / effectiveRatio);
-    return { width: `${w}px`, height: `${Math.min(168, Math.max(76, h))}px` };
+    return { width: `${w}px`, height: `${Math.min(296, Math.max(120, h))}px` };
   })();
 
   return (
@@ -303,12 +303,12 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
       <button
         type="button"
         onClick={onOpenFullPreview}
-        className="group relative bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer"
+        className="group relative bg-white border border-slate-300 rounded-md shadow-sm overflow-hidden flex items-center justify-center transition-all cursor-pointer"
         style={{
           ...paperBoxStyle,
           filter: isBw ? 'grayscale(100%)' : 'none',
         }}
-        title="Click to zoom PDF preview"
+        aria-label="Zoom preview"
       >
         {pageImageUrl ? (
           <img
@@ -317,7 +317,7 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
             className={
               scaleMode === 'actual'
                 ? 'w-full h-full object-cover transition-transform duration-150'
-                : 'max-w-full max-h-full object-contain p-1 transition-transform duration-150'
+                : 'max-w-full max-h-full object-contain p-1.5 transition-transform duration-150'
             }
             style={
               scaleMode === 'custom'
@@ -330,20 +330,17 @@ export const PdfSheetPreview: React.FC<PdfSheetPreviewProps> = React.memo(({
           />
         ) : loadError ? (
           <div className="flex flex-col items-center justify-center text-slate-400 p-2 text-center">
-            <FileText className="w-5 h-5 mb-1" />
-            <span className="text-[10px]">PDF</span>
+            <FileText className="w-6 h-6 mb-1" />
+            <span className="text-xs font-semibold">PDF</span>
           </div>
         ) : (
-          <Loader2 className="w-4 h-4 text-indigo-500 animate-spin" />
+          <Loader2 className="w-5 h-5 text-indigo-500 animate-spin" />
         )}
 
         {onOpenFullPreview && pageImageUrl && (
-          <div className="absolute inset-0 bg-slate-900/0 group-hover:bg-slate-900/25 transition flex items-center justify-center">
-            <span className="opacity-0 group-hover:opacity-100 transition bg-white/95 text-slate-900 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-xs flex items-center gap-1">
-              <Eye className="w-3 h-3" />
-              View
-            </span>
-          </div>
+          <span className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-slate-900/75 text-white flex items-center justify-center shadow-sm transition group-hover:bg-slate-900">
+            <Eye className="w-4 h-4" />
+          </span>
         )}
       </button>
 

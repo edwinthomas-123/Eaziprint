@@ -20,6 +20,7 @@ interface PerspectiveCropProps {
   imageSrc: string;
   cardSideTitle?: string;
   scanMode?: ScanMode;
+  roiFocused?: boolean;
   onImageChange?: (rotatedDataUrl: string) => void;
   onComplete: (croppedDataUrl: string) => void;
   onCancel: () => void;
@@ -31,6 +32,7 @@ export function PerspectiveCrop({
   imageSrc,
   cardSideTitle = 'ID Card',
   scanMode = 'idcard',
+  roiFocused = false,
   onImageChange,
   onComplete,
   onCancel,
@@ -111,6 +113,7 @@ export function PerspectiveCrop({
         const result = await detectDocumentQuad(imgEl, {
           mode: scanMode,
           maxDetectDim: 640,
+          roiFocused,
         });
 
         // Ignore stale async results if image changed/rotated mid-detection
@@ -140,7 +143,7 @@ export function PerspectiveCrop({
         }
       }
     },
-    [scanMode]
+    [scanMode, roiFocused]
   );
 
   const handleImageLoad = () => {

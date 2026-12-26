@@ -32,6 +32,7 @@ export interface WaFirestoreHelpers {
   apiKey: string;
   getDoc: (collection: string, docId: string, authToken?: string) => Promise<any | null>;
   updateDoc: (collection: string, docId: string, fields: Record<string, any>, authToken?: string) => Promise<any | null>;
+  deleteDoc?: (collection: string, docId: string, authToken?: string) => Promise<boolean>;
   encodeValue: (val: any) => any;
   decodeDoc: (doc: any) => any;
   generateProof: (payload: string) => string;
@@ -1436,6 +1437,8 @@ export const DEFAULT_PARTNER_ASK_DETAILS_TEXT =
 export const DEFAULT_PARTNER_SUCCESS_TEMPLATE =
   '🎉 *Welcome to EaziPrints Partners, {{NAME}}!*\n\nYour unique *Partner Code* is:\n*{{CODE}}*\n_(Area: {{AREA}} | UPI: {{UPI}})_\n\n📺 *Shop Setup Video (Share with shops):*\n{{VIDEO_URL}}\n\n💼 *What Partners Do:*\n1. Introduce EaziPrints to Print Shops, Xerox / Photostat & DTP centers you visit.\n2. Help them register using the setup video above.\n3. {{COMMISSION_INFO}}\n\n📝 *Where Shops Enter Your Code:*\nVisit https://eaziprints.com -> *Register Shop* -> enter *{{CODE}}* in the *Referral Code (Optional)* box.\n\nSave this message and reply *SUPPORT* anytime if you need help!';
 
+export const DEFAULT_SETUP_VIDEO_URL = 'https://youtu.be/ouVW9A6F_J8';
+
 const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
   greetingEnabled: false,
   greetingText:
@@ -1446,7 +1449,7 @@ const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
   hoursStart: '09:00',
   hoursEnd: '20:00',
   partnerFlowEnabled: true,
-  partnerVideoUrl: 'https://eaziprints.com',
+  partnerVideoUrl: DEFAULT_SETUP_VIDEO_URL,
   partnerCommissionInfo:
     'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.',
   partnerAskDetailsText: DEFAULT_PARTNER_ASK_DETAILS_TEXT,
@@ -1637,6 +1640,116 @@ export function findPartnerByCode(code: string): WaPartnerRecord | null {
   return null;
 }
 
+export function getPartnerLookupId(fs: WaFirestoreHelpers, phone: string): string {
+  const normalized = normalizeWaPhone(phone);
+  if (!normalized) return '';
+  return fs.generateProof(`wa_partner_lookup:${normalized}`);
+}
+
+export function maskUpiForLookup(upiId: string): string {
+  const raw = String(upiId || '').trim();
+  if (!raw) return '';
+  const atIdx = raw.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = raw.slice(0, atIdx);
+  const domain = raw.slice(atIdx);
+  if (local.length <= 2) return `${local[0] || '*'}***${domain}`;
+  return `${local.slice(0, 2)}***${domain}`;
+}
+
+export async function upsertPartnerLookupDoc(
+  fs: WaFirestoreHelpers,
+  record: {
+    phone: string;
+    partnerCode: string;
+    name?: string;
+    area?: string;
+    upiId?: string;
+    upiMasked?: string;
+    status?: 'active' | 'paused';
+    updatedAt?: number;
+  },
+  authToken?: string
+): Promise<boolean> {
+  const normalized = normalizeWaPhone(record.phone);
+  const code = String(record.partnerCode || '').trim().toUpperCase();
+  if (!normalized || !isValidPartnerCode(code)) return false;
+  const lookupId = getPartnerLookupId(fs, normalized);
+  if (!lookupId) return false;
+  const updatedAt = Number(record.updatedAt) || Date.now();
+  const status = record.status === 'paused' ? 'paused' : 'active';
+  const upiMasked = (
+    record.upiMasked !== undefined
+      ? String(record.upiMasked || '')
+      : maskUpiForLookup(String(record.upiId || ''))
+  ).slice(0, 160);
+  const serverProof = fs.generateProof(`wa_partner_lookup_rec:${lookupId}:${code}:${status}:${updatedAt}`);
+  const ok = await fs.updateDoc(
+    'wa_partner_lookup',
+    lookupId,
+    {
+      lookupId,
+      partnerCode: code,
+      name: String(record.name || '').trim().slice(0, 120),
+      area: String(record.area || '').trim().slice(0, 140),
+      upiMasked,
+      status,
+      serverProof,
+      updatedAt,
+    },
+    authToken
+  );
+  return Boolean(ok);
+}
+
+export async function fetchPartnerLookupByPhone(
+  fs: WaFirestoreHelpers,
+  phone: string
+): Promise<{
+  lookupId: string;
+  partnerCode: string;
+  name: string;
+  area: string;
+  upiMasked: string;
+  status: 'active' | 'paused';
+  updatedAt: number;
+} | null> {
+  const lookupId = getPartnerLookupId(fs, phone);
+  if (!lookupId) return null;
+  try {
+    const docData = await fs.getDoc('wa_partner_lookup', lookupId);
+    if (!docData) return null;
+    const code = String(docData.partnerCode || '').trim().toUpperCase();
+    if (!isValidPartnerCode(code)) return null;
+    return {
+      lookupId,
+      partnerCode: code,
+      name: String(docData.name || '').trim().slice(0, 120),
+      area: String(docData.area || '').trim().slice(0, 140),
+      upiMasked: String(docData.upiMasked || '').trim().slice(0, 160),
+      status: docData.status === 'paused' ? 'paused' : 'active',
+      updatedAt: Number(docData.updatedAt) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function deletePartnerLookupDoc(
+  fs: WaFirestoreHelpers,
+  phone: string,
+  authToken?: string
+): Promise<boolean> {
+  if (!fs.deleteDoc) return false;
+  const lookupId = getPartnerLookupId(fs, phone);
+  if (!lookupId) return false;
+  try {
+    return await fs.deleteDoc('wa_partner_lookup', lookupId, authToken);
+  } catch {
+    return false;
+  }
+}
+
 export function buildReferralSignupMessage(shopName: string, code: string): string {
   const cleanName = String(shopName || 'a new print shop').trim().slice(0, 120);
   const cleanCode = String(code || '').trim().toUpperCase();
@@ -1672,6 +1785,20 @@ export function buildReferralApprovedMessage(
   ].join('\n\n');
 }
 
+export function buildReferralSpamLockedMessage(
+  shopName: string,
+  code: string
+): string {
+  const cleanName = String(shopName || 'your referred shop').trim().slice(0, 120);
+  const cleanCode = String(code || '').trim().toUpperCase();
+  return [
+    `⚠️ *Referral Amount Locked*`,
+    `Regarding your referred shop *${cleanName}*${cleanCode ? ` (Code: *${cleanCode}*)` : ''}:`,
+    `Spam account creation has been detected for this shop, so the *referral amount is locked* for this shop.`,
+    `If you believe this is a mistake, please contact EaziPrints support.`,
+  ].join('\n\n');
+}
+
 /**
  * Generates a unique 5-character Partner/Referral Code:
  * strictly 2 uppercase alphabets (A-Z) + 3 digits (0-9), e.g. KL482, EZ109.
@@ -1703,11 +1830,19 @@ export function generateUniquePartnerCode(extraExisting?: Set<string>): string {
   throw new Error('Exhausted all unique 5-character partner codes');
 }
 
+function resolveEffectiveVideoUrl(cfg: WaAutoReplyConfig): string {
+  const raw = sanitizeHttpUrl(cfg.partnerVideoUrl);
+  if (!raw || raw.replace(/\/+$/, '').toLowerCase() === 'https://eaziprints.com') {
+    return DEFAULT_SETUP_VIDEO_URL;
+  }
+  return raw;
+}
+
 export function buildPartnerWelcomeMessage(
   cfg: WaAutoReplyConfig,
   partner: { name?: string; area?: string; upiId?: string; partnerCode: string }
 ): string {
-  const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://eaziprints.com';
+  const videoUrl = resolveEffectiveVideoUrl(cfg);
   const commissionInfo =
     (cfg.partnerCommissionInfo || '').trim() ||
     'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
@@ -1719,6 +1854,30 @@ export function buildPartnerWelcomeMessage(
     .replace(/\{\{\s*CODE\s*\}\}/gi, (partner.partnerCode || '').trim().toUpperCase())
     .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
     .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, commissionInfo)
+    .slice(0, 4096);
+}
+
+export function buildPartnerExistingMessage(
+  cfg: WaAutoReplyConfig,
+  partner: { name?: string; area?: string; upiId?: string; partnerCode: string }
+): string {
+  const videoUrl = resolveEffectiveVideoUrl(cfg);
+  const name = (partner.name || 'Partner').trim();
+  const area = (partner.area || '').trim();
+  const upi = (partner.upiId || '').trim();
+  const code = (partner.partnerCode || '').trim().toUpperCase();
+  const metaParts: string[] = [];
+  if (area) metaParts.push(`Area: ${area}`);
+  if (upi) metaParts.push(`UPI: ${upi}`);
+  const metaLine = metaParts.length ? `\n_(${metaParts.join(' | ')})_` : '';
+  return [
+    `👋 *You're already registered, ${name}!*`,
+    `Your existing *Partner Code* is:\n*${code}*${metaLine}`,
+    `📺 *Shop Setup Video (Share with shops):*\n${videoUrl}`,
+    `📝 *Where Shops Enter Your Code:*\nhttps://eaziprints.com -> *Register Shop* -> enter *${code}* in *Referral Code*.`,
+    `Need to update your UPI or Area? Reply *SUPPORT* and our team will update it for you.`,
+  ]
+    .join('\n\n')
     .slice(0, 4096);
 }
 
@@ -1917,10 +2076,16 @@ export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoR
       typeof partial.partnerFlowEnabled === 'boolean'
         ? partial.partnerFlowEnabled
         : autoReplyConfigCache.partnerFlowEnabled,
-    partnerVideoUrl:
-      typeof partial.partnerVideoUrl === 'string'
-        ? sanitizeHttpUrl(partial.partnerVideoUrl, autoReplyConfigCache.partnerVideoUrl)
-        : autoReplyConfigCache.partnerVideoUrl,
+    partnerVideoUrl: (() => {
+      const candidate =
+        typeof partial.partnerVideoUrl === 'string'
+          ? sanitizeHttpUrl(partial.partnerVideoUrl, autoReplyConfigCache.partnerVideoUrl)
+          : autoReplyConfigCache.partnerVideoUrl;
+      if (!candidate || candidate.replace(/\/+$/, '').toLowerCase() === 'https://eaziprints.com') {
+        return DEFAULT_SETUP_VIDEO_URL;
+      }
+      return candidate;
+    })(),
     partnerCommissionInfo:
       typeof partial.partnerCommissionInfo === 'string'
         ? partial.partnerCommissionInfo.trim().slice(0, 500)
@@ -2692,6 +2857,9 @@ export async function handleMetaWebhookEvents(params: {
           if (!ok) {
             errors.push(`partner_write_failed:${rec.phone}`);
           }
+          if (rec.step === 'completed' && isValidPartnerCode(rec.partnerCode)) {
+            await upsertPartnerLookupDoc(fs, rec);
+          }
         };
 
         const ar = autoReplyConfigCache;
@@ -2767,10 +2935,53 @@ export async function handleMetaWebhookEvents(params: {
 
           if (isPartnerTrigger) {
             if (existingSession && existingSession.step === 'completed' && isValidPartnerCode(existingSession.partnerCode)) {
-              const welcomeMsg = buildPartnerWelcomeMessage(ar, existingSession);
-              await sendAndMirrorAutoReply(welcomeMsg, 'Partner Bot');
+              if (existingSession.status === 'paused') {
+                await sendAndMirrorAutoReply(
+                  `Your partner account (*${existingSession.partnerCode}*) is currently paused. Reply *SUPPORT* if you'd like us to reactivate it.`,
+                  'Partner Bot'
+                );
+                continue;
+              }
+              const existingMsg = buildPartnerExistingMessage(ar, existingSession);
+              await sendAndMirrorAutoReply(existingMsg, 'Partner Bot');
               continue;
             }
+
+            // Always check persistent HMAC-keyed Firestore lookup so restarts never issue a second partner code
+            const persistedLookup = await fetchPartnerLookupByPhone(fs, fromPhone);
+            if (persistedLookup && isValidPartnerCode(persistedLookup.partnerCode)) {
+              knownPartnerCodes.add(persistedLookup.partnerCode);
+              const hydrated: WaPartnerRecord = {
+                phone: fromPhone,
+                name: persistedLookup.name || existingSession?.name || '',
+                area: persistedLookup.area || existingSession?.area || '',
+                upiId: existingSession?.upiId || persistedLookup.upiMasked || '',
+                partnerCode: persistedLookup.partnerCode,
+                step: 'completed',
+                status: persistedLookup.status,
+                source: existingSession?.source || 'whatsapp_reply',
+                createdAt: existingSession?.createdAt || persistedLookup.updatedAt || now,
+                updatedAt: persistedLookup.updatedAt || now,
+                completedAt: persistedLookup.updatedAt || now,
+              };
+              partnerSessions.set(fromPhone, hydrated);
+              if (persistedLookup.status === 'paused') {
+                await sendAndMirrorAutoReply(
+                  `Your partner account (*${persistedLookup.partnerCode}*) is currently paused. Reply *SUPPORT* if you'd like us to reactivate it.`,
+                  'Partner Bot'
+                );
+                continue;
+              }
+              const existingMsg = buildPartnerExistingMessage(ar, {
+                name: hydrated.name,
+                area: hydrated.area,
+                upiId: persistedLookup.upiMasked || hydrated.upiId,
+                partnerCode: hydrated.partnerCode,
+              });
+              await sendAndMirrorAutoReply(existingMsg, 'Partner Bot');
+              continue;
+            }
+
             const source: 'whatsapp_button' | 'whatsapp_reply' =
               reason === 'quick_reply_button' ? 'whatsapp_button' : 'whatsapp_reply';
             const started: WaPartnerRecord = {
@@ -2803,6 +3014,29 @@ export async function handleMetaWebhookEvents(params: {
             };
 
             if (updatedRec.area && updatedRec.name && updatedRec.upiId && isValidUpiId(updatedRec.upiId)) {
+              // Final safeguard before issuing a new code: verify no code already exists in Firestore lookup
+              const existingLookup = await fetchPartnerLookupByPhone(fs, fromPhone);
+              if (existingLookup && isValidPartnerCode(existingLookup.partnerCode)) {
+                knownPartnerCodes.add(existingLookup.partnerCode);
+                const reusedRec: WaPartnerRecord = {
+                  ...updatedRec,
+                  name: existingLookup.name || updatedRec.name,
+                  area: existingLookup.area || updatedRec.area,
+                  partnerCode: existingLookup.partnerCode,
+                  step: 'completed',
+                  status: existingLookup.status,
+                  completedAt: existingLookup.updatedAt || Date.now(),
+                };
+                partnerSessions.set(fromPhone, reusedRec);
+                const existingMsg = buildPartnerExistingMessage(ar, {
+                  name: reusedRec.name,
+                  area: reusedRec.area,
+                  upiId: existingLookup.upiMasked || reusedRec.upiId,
+                  partnerCode: existingLookup.partnerCode,
+                });
+                await sendAndMirrorAutoReply(existingMsg, 'Partner Bot');
+                continue;
+              }
               const newCode = generateUniquePartnerCode();
               const completedRec: WaPartnerRecord = {
                 ...updatedRec,
@@ -2883,7 +3117,7 @@ export async function handleMetaWebhookEvents(params: {
             const ruleKey = `${fromPhone}:${matchedRule.id}`;
             const lastRuleAt = lastRuleReplySentAt.get(ruleKey) || 0;
             if (now - lastRuleAt > 10 * 60 * 1000) {
-              const videoUrl = sanitizeHttpUrl(ar.partnerVideoUrl) || 'https://eaziprints.com';
+              const videoUrl = resolveEffectiveVideoUrl(ar);
               const rendered = matchedRule.reply
                 .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
                 .trim();

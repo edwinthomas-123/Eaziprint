@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
+  AlertTriangle,
   BellRing,
   Bot,
   Check,
@@ -30,11 +31,13 @@ import {
   doc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   updateDoc,
 } from 'firebase/firestore';
 import { db } from '../../firebase';
+import type { SpamFlagRecordClient } from './AdminSpamAlertsPanel';
 import {
   WaAutomationConfig,
   WaEnquiryRule,
@@ -72,7 +75,7 @@ function renderPreviewTemplate(
   cfg: WaAutomationConfig,
   sample: { name: string; area: string; upi: string; code: string }
 ): string {
-  const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://eaziprints.com';
+  const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://youtu.be/ouVW9A6F_J8';
   const comm =
     (cfg.partnerCommissionInfo || '').trim() ||
     'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
@@ -89,9 +92,16 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
   const [innerView, setInnerView] = useState<InnerView>('directory');
   const [partners, setPartners] = useState<WaPartnerRecord[]>([]);
   const [shopRefCounts, setShopRefCounts] = useState<Record<string, number>>({});
+  const [allShops, setAllShops] = useState<Shop[]>([]);
   const [referredShopsByCode, setReferredShopsByCode] = useState<Record<string, Shop[]>>({});
   const [expandedPartnerPhone, setExpandedPartnerPhone] = useState<string | null>(null);
   const [sendingAlertKey, setSendingAlertKey] = useState<string | null>(null);
+  const [duplicatePayoutModal, setDuplicatePayoutModal] = useState<{
+    partner: WaPartnerRecord;
+    shop: Shop;
+    matches: Array<{ shop: Shop; matchedPhone: string }>;
+  } | null>(null);
+  const [spamFlagsByShopId, setSpamFlagsByShopId] = useState<Record<string, SpamFlagRecordClient>>({});
   const [loading, setLoading] = useState(true);
 
   const [config, setConfig] = useState<WaAutomationConfig | null>(null);
@@ -132,9 +142,11 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
 
       const counts: Record<string, number> = {};
       const byCode: Record<string, Shop[]> = {};
+      const shopsList: Shop[] = [];
       if (shopSnap) {
         shopSnap.forEach((docSnap) => {
           const shopData = { id: docSnap.id, ...(docSnap.data() as any) } as Shop;
+          shopsList.push(shopData);
           const code = String(shopData.referralCode || '').trim().toUpperCase();
           if (code) {
             counts[code] = (counts[code] || 0) + 1;
@@ -146,6 +158,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       Object.values(byCode).forEach((list) =>
         list.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
       );
+      setAllShops(shopsList);
       setShopRefCounts(counts);
       setReferredShopsByCode(byCode);
 
@@ -188,6 +201,25 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     loadAutomationConfig();
   }, [loadPartnersAndShops, loadAutomationConfig]);
 
+  useEffect(() => {
+    const q = query(collection(db, 'spam_account_flags'), limit(300));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const map: Record<string, SpamFlagRecordClient> = {};
+        snap.forEach((d) => {
+          const rec = { ...(d.data() as any), shopId: d.id } as SpamFlagRecordClient;
+          if (rec.status !== 'cleared') {
+            map[d.id] = rec;
+          }
+        });
+        setSpamFlagsByShopId(map);
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, []);
+
   const copyText = (text: string, id: string) => {
     navigator.clipboard.writeText(text).then(() => {
       setCopiedId(id);
@@ -215,10 +247,55 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     return { total, completed, awaiting, totalShopsReferred, paidReferred };
   }, [partners, referredShopsByCode]);
 
+  const duplicateMatchesByShopId = useMemo(() => {
+    const normalizePhoneKey = (raw: unknown): string => {
+      const digits = String(raw || '').replace(/\D+/g, '');
+      if (digits.length < 10) return '';
+      return digits.slice(-10);
+    };
+    const shopsByPhone = new Map<string, Shop[]>();
+    allShops.forEach((s) => {
+      const keys = new Set<string>();
+      const k1 = normalizePhoneKey(s.phone);
+      const k2 = normalizePhoneKey(s.whatsappPhone);
+      if (k1) keys.add(k1);
+      if (k2) keys.add(k2);
+      keys.forEach((k) => {
+        const list = shopsByPhone.get(k);
+        if (list) list.push(s);
+        else shopsByPhone.set(k, [s]);
+      });
+    });
+
+    const result: Record<string, Array<{ shop: Shop; matchedPhone: string }>> = {};
+    allShops.forEach((s) => {
+      const seenIds = new Set<string>();
+      const matches: Array<{ shop: Shop; matchedPhone: string }> = [];
+      const keys = new Set<string>();
+      const k1 = normalizePhoneKey(s.phone);
+      const k2 = normalizePhoneKey(s.whatsappPhone);
+      if (k1) keys.add(k1);
+      if (k2) keys.add(k2);
+      keys.forEach((k) => {
+        const group = shopsByPhone.get(k) || [];
+        group.forEach((other) => {
+          if (other.id === s.id || seenIds.has(other.id)) return;
+          seenIds.add(other.id);
+          matches.push({ shop: other, matchedPhone: k });
+        });
+      });
+      if (matches.length > 0) {
+        matches.sort((a, b) => Number(a.shop.createdAt || 0) - Number(b.shop.createdAt || 0));
+        result[s.id] = matches;
+      }
+    });
+    return result;
+  }, [allShops]);
+
   const handleSendReferralAlert = async (
     partner: WaPartnerRecord,
     shop: Shop,
-    type: 'signup' | 'reminder' | 'approved'
+    type: 'signup' | 'reminder' | 'approved' | 'spam_locked'
   ) => {
     const key = `${partner.phone}_${shop.id}_${type}`;
     setSendingAlertKey(key);
@@ -231,6 +308,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type,
+          shopId: shop.id,
           partnerPhone: partner.phone,
           partnerName: partner.name || 'Partner',
           partnerCode: partner.partnerCode || '',
@@ -245,6 +323,8 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       toast.success(
         type === 'approved'
           ? `Sent ₹400 Approved message to ${partner.name || partner.phone}`
+          : type === 'spam_locked'
+          ? `Sent locked referral notice to ${partner.name || partner.phone}`
           : type === 'signup'
           ? `Sent referral signup alert to ${partner.name || partner.phone}`
           : `Sent ₹400 reminder to ${partner.name || partner.phone}`
@@ -686,8 +766,10 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                     const shopCount = refShops.length;
                     const paidCount = refShops.filter((s) => {
                       const pid = String(s.plan || s.subscription?.plan || 'free').toLowerCase();
-                      return pid !== 'free' && pid !== '';
+                      return pid !== 'free' && pid !== '' && !spamFlagsByShopId[s.id];
                     }).length;
+                    const lockedCount = refShops.filter((s) => Boolean(spamFlagsByShopId[s.id])).length;
+                    const dupCount = refShops.filter((s) => (duplicateMatchesByShopId[s.id]?.length || 0) > 0).length;
                     const isExpanded = expandedPartnerPhone === p.phone;
                     const isDeleting = confirmDeletePhone === p.phone;
                     return (
@@ -777,6 +859,15 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                   ({paidCount} paid)
                                 </span>
                               )}
+                              {dupCount > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-1 py-0.5 rounded"
+                                  title={`${dupCount} referred shop(s) share a duplicate phone number`}
+                                >
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  {dupCount}
+                                </span>
+                              )}
                               {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                             </button>
                           </td>
@@ -858,7 +949,25 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                     <span className="text-slate-600 tabular-nums">
                                       Approved: <strong className="text-emerald-700">₹{(paidCount * 400).toLocaleString('en-IN')}</strong>
                                       {' · '}
-                                      Waiting: <strong className="text-amber-700">₹{((shopCount - paidCount) * 400).toLocaleString('en-IN')}</strong>
+                                      Waiting: <strong className="text-amber-700">₹{Math.max(0, (shopCount - paidCount - lockedCount) * 400).toLocaleString('en-IN')}</strong>
+                                      {lockedCount > 0 && (
+                                        <>
+                                          {' · '}
+                                          <strong className="text-rose-700 inline-flex items-center gap-1">
+                                            <AlertTriangle className="w-3 h-3" />
+                                            {lockedCount} Spam Locked
+                                          </strong>
+                                        </>
+                                      )}
+                                      {dupCount > 0 && (
+                                        <>
+                                          {' · '}
+                                          <strong className="text-rose-700 inline-flex items-center gap-1">
+                                            <AlertTriangle className="w-3 h-3" />
+                                            {dupCount} Duplicate {dupCount === 1 ? 'Number' : 'Numbers'}
+                                          </strong>
+                                        </>
+                                      )}
                                     </span>
                                   </div>
                                   <div className="overflow-x-auto">
@@ -881,13 +990,20 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                           const remKey = `${p.phone}_${shop.id}_reminder`;
                                           const appKey = `${p.phone}_${shop.id}_approved`;
                                           const sigKey = `${p.phone}_${shop.id}_signup`;
+                                          const spamFlag = spamFlagsByShopId[shop.id];
+                                          const isSpamFlagged = Boolean(spamFlag);
+                                          const lockKey = `${p.phone}_${shop.id}_spam_locked`;
+                                          const dupMatches = duplicateMatchesByShopId[shop.id] || [];
+                                          const isDupNumber = dupMatches.length > 0;
+                                          const displayShopPhone = shop.whatsappPhone || shop.phone || '';
                                           return (
-                                            <tr key={shop.id} className="hover:bg-slate-50/50">
+                                            <tr key={shop.id} className={isSpamFlagged || isDupNumber ? 'bg-rose-50/45 hover:bg-rose-50/70' : 'hover:bg-slate-50/50'}>
                                               <td className="py-2.5 px-3">
                                                 <p className="font-bold text-slate-900">{shop.name || 'Unnamed Shop'}</p>
                                                 <p className="text-[10px] text-slate-500">
                                                   {[shop.city, shop.district].filter(Boolean).join(', ') || 'Location not set'}
                                                   {shop.email ? ` • ${shop.email}` : ''}
+                                                  {displayShopPhone ? ` • ${displayShopPhone}` : ''}
                                                 </p>
                                                 <p className="text-[10px] text-slate-400">
                                                   Joined{' '}
@@ -899,6 +1015,26 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                       })
                                                     : '—'}
                                                 </p>
+                                                {isSpamFlagged && (
+                                                  <div className="mt-1 inline-flex items-start gap-1 text-[10px] font-bold text-rose-900 bg-rose-100 border border-rose-300 rounded px-1.5 py-0.5">
+                                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                                    <span>
+                                                      Spam Detected (matches {spamFlag.matchedShopName || spamFlag.matchedShopId}
+                                                      {spamFlag.matchedOwnerEmail ? ` • ${spamFlag.matchedOwnerEmail}` : ''})
+                                                    </span>
+                                                  </div>
+                                                )}
+                                                {isDupNumber && (
+                                                  <div className="mt-1 inline-flex items-start gap-1 text-[10px] font-semibold text-rose-800 bg-rose-100/80 border border-rose-200 rounded px-1.5 py-0.5">
+                                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                                    <span>
+                                                      Duplicate number ({dupMatches[0].matchedPhone}) with{' '}
+                                                      <strong>{dupMatches[0].shop.name || 'another shop'}</strong>
+                                                      {dupMatches[0].shop.referralCode ? ` [${dupMatches[0].shop.referralCode}]` : ''}
+                                                      {dupMatches.length > 1 ? ` +${dupMatches.length - 1} more` : ''}
+                                                    </span>
+                                                  </div>
+                                                )}
                                               </td>
                                               <td className="py-2.5 px-3">
                                                 <span
@@ -923,11 +1059,24 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                 )}
                                               </td>
                                               <td className="py-2.5 px-3">
-                                                {isPaid ? (
-                                                  <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                                    Approved (₹400)
+                                                {isSpamFlagged ? (
+                                                  <span className="inline-flex items-center gap-1 font-bold text-rose-700">
+                                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                                    Locked (Spam)
                                                   </span>
+                                                ) : isPaid ? (
+                                                  <div className="space-y-0.5">
+                                                    <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                                      Approved (₹400)
+                                                    </span>
+                                                    {isDupNumber && (
+                                                      <p className="text-[10px] font-bold text-rose-700 flex items-center gap-1">
+                                                        <AlertTriangle className="w-3 h-3" />
+                                                        Verify duplicate # before payout
+                                                      </p>
+                                                    )}
+                                                  </div>
                                                 ) : (
                                                   <span className="font-semibold text-amber-700">Waiting (Free plan)</span>
                                                 )}
@@ -963,19 +1112,45 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                         <span>Remind ₹400</span>
                                                       </button>
                                                     </>
+                                                  ) : isSpamFlagged ? (
+                                                    <button
+                                                      type="button"
+                                                      disabled={sendingAlertKey === lockKey}
+                                                      onClick={() => void handleSendReferralAlert(p, shop, 'spam_locked')}
+                                                      className="px-2.5 py-1 rounded-md border font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 bg-rose-600 hover:bg-rose-700 border-rose-700 text-white"
+                                                    >
+                                                      {sendingAlertKey === lockKey ? (
+                                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                                      ) : (
+                                                        <AlertTriangle className="w-3 h-3" />
+                                                      )}
+                                                      <span>{spamFlag.notifiedPartnerLocked ? 'Resend Locked Notice' : 'Send Locked Notice'}</span>
+                                                    </button>
                                                   ) : (
                                                     <button
                                                       type="button"
                                                       disabled={sendingAlertKey === appKey}
-                                                      onClick={() => void handleSendReferralAlert(p, shop, 'approved')}
-                                                      className="px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                      onClick={() => {
+                                                        if (isDupNumber) {
+                                                          setDuplicatePayoutModal({ partner: p, shop, matches: dupMatches });
+                                                        } else {
+                                                          void handleSendReferralAlert(p, shop, 'approved');
+                                                        }
+                                                      }}
+                                                      className={`px-2.5 py-1 rounded-md border font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                                        isDupNumber
+                                                          ? 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-800'
+                                                          : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
+                                                      }`}
                                                     >
                                                       {sendingAlertKey === appKey ? (
                                                         <Loader2 className="w-3 h-3 animate-spin" />
+                                                      ) : isDupNumber ? (
+                                                        <AlertTriangle className="w-3 h-3" />
                                                       ) : (
                                                         <CheckCircle2 className="w-3 h-3" />
                                                       )}
-                                                      <span>Send ₹400 Approved</span>
+                                                      <span>{isDupNumber ? 'Check & Approve ₹400' : 'Send ₹400 Approved'}</span>
                                                     </button>
                                                   )}
                                                 </div>
@@ -1037,7 +1212,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                       type="url"
                       value={config.partnerVideoUrl}
                       onChange={(e) => setConfig({ ...config, partnerVideoUrl: e.target.value })}
-                      placeholder="https://youtu.be/your-setup-video"
+                      placeholder="https://youtu.be/ouVW9A6F_J8"
                       className="flex-1 h-10 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-emerald-600"
                     />
                     {sanitizeHttpUrl(config.partnerVideoUrl) && (
@@ -1389,6 +1564,101 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* ================= DUPLICATE NUMBER PAYOUT CHECK MODAL ================= */}
+      {duplicatePayoutModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-2xl shadow-xl border border-rose-200 overflow-hidden">
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-bold text-rose-900">Duplicate Phone Number Detected</h3>
+                  <p className="text-xs text-rose-800/80 mt-0.5">
+                    Review before approving the ₹400 payout to <strong>{duplicatePayoutModal.partner.name || duplicatePayoutModal.partner.phone}</strong>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDuplicatePayoutModal(null)}
+                className="p-1 text-rose-600 hover:bg-rose-100 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Shop Requesting Payout</p>
+                <p className="font-bold text-slate-900 mt-1">{duplicatePayoutModal.shop.name || 'Unnamed Shop'}</p>
+                <p className="text-slate-600 mt-0.5">
+                  Phone: <span className="font-mono font-semibold">{duplicatePayoutModal.shop.whatsappPhone || duplicatePayoutModal.shop.phone || '—'}</span>
+                  {duplicatePayoutModal.shop.referralCode ? ` · Code: ${duplicatePayoutModal.shop.referralCode}` : ''}
+                </p>
+                {duplicatePayoutModal.shop.email && (
+                  <p className="text-slate-500 mt-0.5">{duplicatePayoutModal.shop.email}</p>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700">
+                  Matching Registered Shop{duplicatePayoutModal.matches.length > 1 ? 's' : ''} ({duplicatePayoutModal.matches.length})
+                </p>
+                <div className="max-h-48 overflow-y-auto space-y-2">
+                  {duplicatePayoutModal.matches.map(({ shop: m, matchedPhone }) => {
+                    const mPid = String(m.plan || m.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+                    const mPlan = PARTNER_PLANS[mPid]?.name || mPid.toUpperCase();
+                    return (
+                      <div key={m.id} className="p-3 rounded-xl bg-rose-50/60 border border-rose-200">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{m.name || 'Unnamed Shop'}</span>
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                            {mPlan}
+                          </span>
+                        </div>
+                        <p className="text-slate-700 mt-0.5">
+                          Matched #: <span className="font-mono font-bold text-rose-800">{matchedPhone}</span>
+                          {' · '}
+                          Code: <span className="font-mono font-semibold">{m.referralCode || 'None'}</span>
+                        </p>
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          {[m.city, m.district].filter(Boolean).join(', ') || 'Location not set'}
+                          {m.email ? ` • ${m.email}` : ''}
+                          {m.createdAt
+                            ? ` • Joined ${new Date(m.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`
+                            : ''}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setDuplicatePayoutModal(null)}
+                  className="h-9 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold cursor-pointer"
+                >
+                  Hold Payout
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = duplicatePayoutModal;
+                    setDuplicatePayoutModal(null);
+                    void handleSendReferralAlert(target.partner, target.shop, 'approved');
+                  }}
+                  className="h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Approve &amp; Send Anyway</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

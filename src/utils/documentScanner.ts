@@ -26,6 +26,8 @@ export interface DetectQuadResult {
 export interface DetectQuadOptions {
   mode?: ScanMode;
   maxDetectDim?: number;
+  /** True when source image is already cropped tightly around a card guide box + margin. */
+  roiFocused?: boolean;
 }
 
 export interface WarpEnhanceOptions {
@@ -312,7 +314,8 @@ function scoreQuad(
   w: number,
   h: number,
   mode: ScanMode,
-  edgeData: Uint8Array | null
+  edgeData: Uint8Array | null,
+  roiFocused = false
 ): number {
   if (!isConvexQuad(q)) return -1;
 
@@ -320,9 +323,10 @@ function scoreQuad(
   const area = polygonArea(q);
   const areaRatio = area / imgArea;
 
-  // Reject tiny specks
-  const minArea = mode === 'idcard' ? 0.06 : 0.1;
-  if (areaRatio < minArea || areaRatio > 0.97) return -1;
+  // Reject tiny specks (and small inner printed boxes when scanning a tight card ROI)
+  const minArea = mode === 'idcard' ? (roiFocused ? 0.22 : 0.06) : 0.1;
+  const maxArea = roiFocused ? 0.96 : 0.97;
+  if (areaRatio < minArea || areaRatio > maxArea) return -1;
 
   // Reject accidental full-image frame border touching all 4 edges
   const margin = Math.max(4, Math.min(w, h) * 0.015);
@@ -332,7 +336,7 @@ function scoreQuad(
       borderTouches++;
     }
   }
-  if (borderTouches >= 4 && areaRatio > 0.90) return -1;
+  if (borderTouches >= 4 && areaRatio > (roiFocused ? 0.92 : 0.90)) return -1;
 
   // Interior angle regularity (cards & documents have ~90 deg corners)
   let maxAbsCos = 0;
@@ -378,13 +382,18 @@ function scoreQuad(
     ratioScore = Math.max(0.1, 1 - diff / 1.1);
   }
 
-  // Slight preference for well-sized cards filling 20%-82% of the frame
-  const areaScore =
-    areaRatio < 0.2
-      ? areaRatio / 0.2
-      : areaRatio > 0.85
-      ? Math.max(0.25, 1 - (areaRatio - 0.85) / 0.2)
-      : 0.75 + 0.25 * Math.min(1, (areaRatio - 0.2) / 0.45);
+  // Slight preference for well-sized cards (stronger inside a guide-cropped ROI)
+  const areaScore = roiFocused
+    ? areaRatio < 0.38
+      ? Math.max(0.1, areaRatio / 0.38) * 0.65
+      : areaRatio > 0.88
+      ? Math.max(0.25, 1 - (areaRatio - 0.88) / 0.12)
+      : 0.72 + 0.28 * Math.min(1, (areaRatio - 0.38) / 0.36)
+    : areaRatio < 0.2
+    ? areaRatio / 0.2
+    : areaRatio > 0.85
+    ? Math.max(0.25, 1 - (areaRatio - 0.85) / 0.2)
+    : 0.75 + 0.25 * Math.min(1, (areaRatio - 0.2) / 0.45);
 
   // Center proximity bonus
   const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
@@ -396,6 +405,16 @@ function scoreQuad(
   const edgeScore = edgeData ? computeEdgeSupport(edgeData, w, h, q) : 0.5;
 
   if (mode === 'idcard') {
+    if (roiFocused) {
+      return (
+        areaScore * 0.26 +
+        rectScore * 0.22 +
+        ratioScore * 0.22 +
+        edgeScore * 0.18 +
+        symScore * 0.06 +
+        centerScore * 0.06
+      );
+    }
     return (
       rectScore * 0.24 +
       ratioScore * 0.24 +
@@ -420,10 +439,17 @@ function scoreQuad(
  * Extracts a quad candidate from a single OpenCV contour, handling rounded ID
  * card corners via approxPolyDP + convexHull + minAreaRect fallback.
  */
-function extractQuadFromContour(cv: any, contour: any, imgArea: number): Quad[] {
+function extractQuadFromContour(
+  cv: any,
+  contour: any,
+  imgArea: number,
+  roiFocused = false
+): Quad[] {
   const results: Quad[] = [];
   const area = cv.contourArea(contour);
-  if (area < imgArea * 0.055 || area > imgArea * 0.97) return results;
+  const minContourArea = imgArea * (roiFocused ? 0.20 : 0.055);
+  const maxContourArea = imgArea * (roiFocused ? 0.96 : 0.97);
+  if (area < minContourArea || area > maxContourArea) return results;
 
   const hull = new cv.Mat();
   try {
@@ -453,11 +479,11 @@ function extractQuadFromContour(cv: any, contour: any, imgArea: number): Quad[] 
     }
 
     // Rounded-corner ID card fallback: fit minimum-area rotated rectangle if
-    // the contour fills >= 82% of that rotated bounding box.
+    // the contour fills >= 80% of that rotated bounding box.
     if (results.length === 0) {
       const rotRect = cv.minAreaRect(hull);
       const boxArea = rotRect.size.width * rotRect.size.height;
-      if (boxArea > imgArea * 0.06 && area / boxArea >= 0.80) {
+      if (boxArea > minContourArea && area / boxArea >= 0.80) {
         const vertices = cv.RotatedRect.points(rotRect);
         if (vertices && vertices.length === 4) {
           results.push(
@@ -481,23 +507,26 @@ function collectQuadsFromBinaryMask(
   mode: ScanMode,
   edgeData: Uint8Array | null,
   strategyName: string,
-  best: { score: number; points: Quad | null; strategy: string }
+  best: { score: number; points: Quad | null; strategy: string },
+  roiFocused = false
 ): void {
   const contours = new cv.MatVector();
   const hierarchy = new cv.Mat();
   const imgArea = w * h;
+  const minContourArea = imgArea * (roiFocused ? 0.20 : 0.055);
+  const maxContourArea = imgArea * (roiFocused ? 0.96 : 0.97);
 
   try {
     cv.findContours(mask, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
-    // Keep only top 12 largest contours for speed
+    // Keep only top 10 largest contours for speed
     const ranked: Array<{ idx: number; area: number }> = [];
     const total = contours.size();
     for (let i = 0; i < total; i++) {
       const c = contours.get(i);
       const a = cv.contourArea(c);
       c.delete();
-      if (a >= imgArea * 0.055 && a <= imgArea * 0.97) {
+      if (a >= minContourArea && a <= maxContourArea) {
         ranked.push({ idx: i, area: a });
       }
     }
@@ -508,9 +537,9 @@ function collectQuadsFromBinaryMask(
     for (let r = 0; r < limit; r++) {
       const c = contours.get(ranked[r].idx);
       try {
-        const quads = extractQuadFromContour(cv, c, imgArea);
+        const quads = extractQuadFromContour(cv, c, imgArea, roiFocused);
         for (const q of quads) {
-          const score = scoreQuad(q, w, h, mode, edgeData);
+          const score = scoreQuad(q, w, h, mode, edgeData, roiFocused);
           if (score > best.score) {
             best.score = score;
             best.points = q;
@@ -533,7 +562,8 @@ function collectQuadsFromBinaryMask(
 function runOpenCvDetection(
   runtime: ScannerRuntime,
   workCanvas: HTMLCanvasElement,
-  mode: ScanMode
+  mode: ScanMode,
+  roiFocused = false
 ): { points: Quad | null; confidence: number; strategy: string } {
   const { cv, jscanify } = runtime;
   const w = workCanvas.width;
@@ -585,7 +615,7 @@ function runOpenCvDetection(
     // Strategy A: Adaptive Canny + Morph Close (closes rounded corners / glare breaks)
     cv.dilate(cannyMain, closed, dilateKernel);
     cv.morphologyEx(closed, closed, cv.MORPH_CLOSE, closeKernel);
-    collectQuadsFromBinaryMask(cv, closed, w, h, mode, edgeData, 'adaptive_canny', best);
+    collectQuadsFromBinaryMask(cv, closed, w, h, mode, edgeData, 'adaptive_canny', best, roiFocused);
 
     // Strategy B: Multi-channel max-edge Canny (handles glossy laminated cards)
     const channels = new cv.MatVector();
@@ -603,7 +633,7 @@ function runOpenCvDetection(
         ch.delete();
       }
       cv.morphologyEx(chMax, chClosed, cv.MORPH_CLOSE, closeKernel);
-      collectQuadsFromBinaryMask(cv, chClosed, w, h, mode, edgeData, 'rgb_edges', best);
+      collectQuadsFromBinaryMask(cv, chClosed, w, h, mode, edgeData, 'rgb_edges', best, roiFocused);
     } finally {
       channels.delete();
       chEdge.delete();
@@ -619,11 +649,11 @@ function runOpenCvDetection(
       try {
         cv.threshold(blurred, otsu, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
         cv.morphologyEx(otsu, otsuClean, cv.MORPH_CLOSE, closeKernel);
-        collectQuadsFromBinaryMask(cv, otsuClean, w, h, mode, edgeData, 'otsu_bright', best);
+        collectQuadsFromBinaryMask(cv, otsuClean, w, h, mode, edgeData, 'otsu_bright', best, roiFocused);
 
         cv.bitwise_not(otsu, otsu);
         cv.morphologyEx(otsu, otsuClean, cv.MORPH_CLOSE, closeKernel);
-        collectQuadsFromBinaryMask(cv, otsuClean, w, h, mode, edgeData, 'otsu_dark', best);
+        collectQuadsFromBinaryMask(cv, otsuClean, w, h, mode, edgeData, 'otsu_dark', best, roiFocused);
       } finally {
         otsu.delete();
         otsuClean.delete();
@@ -645,7 +675,7 @@ function runOpenCvDetection(
           7
         );
         cv.morphologyEx(adapt, adaptClean, cv.MORPH_CLOSE, closeKernel);
-        collectQuadsFromBinaryMask(cv, adaptClean, w, h, mode, edgeData, 'adaptive_thresh', best);
+        collectQuadsFromBinaryMask(cv, adaptClean, w, h, mode, edgeData, 'adaptive_thresh', best, roiFocused);
       } finally {
         adapt.delete();
         adaptClean.delete();
@@ -666,7 +696,7 @@ function runOpenCvDetection(
         cv.GaussianBlur(sat, sat, new cv.Size(5, 5), 0);
         cv.threshold(sat, satThresh, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);
         cv.morphologyEx(satThresh, satThresh, cv.MORPH_CLOSE, closeKernel);
-        collectQuadsFromBinaryMask(cv, satThresh, w, h, mode, edgeData, 'hsv_saturation', best);
+        collectQuadsFromBinaryMask(cv, satThresh, w, h, mode, edgeData, 'hsv_saturation', best, roiFocused);
         sat.delete();
       } catch {
         // Ignore if HSV conversion unavailable
@@ -697,7 +727,7 @@ function runOpenCvDetection(
               pts.bottomRightCorner,
               pts.bottomLeftCorner,
             ]);
-            const sc = scoreQuad(q, w, h, mode, edgeData);
+            const sc = scoreQuad(q, w, h, mode, edgeData, roiFocused);
             if (sc > best.score) {
               best.score = sc;
               best.points = q;
@@ -774,11 +804,12 @@ export function detectDocumentQuadSync(
   if (!cachedRuntime) return null;
   const mode = options.mode ?? 'idcard';
   const maxDim = options.maxDetectDim ?? 480;
+  const roiFocused = Boolean(options.roiFocused);
 
   const scaled = createScaledWorkCanvas(source, maxDim);
   if (!scaled) return null;
 
-  const res = runOpenCvDetection(cachedRuntime, scaled.canvas, mode);
+  const res = runOpenCvDetection(cachedRuntime, scaled.canvas, mode, roiFocused);
   if (!res.points) {
     return {
       points: getStandardCardQuad(scaled.srcW, scaled.srcH, mode),
@@ -814,6 +845,7 @@ export async function detectDocumentQuad(
 ): Promise<DetectQuadResult> {
   const mode = options.mode ?? 'idcard';
   const maxDim = options.maxDetectDim ?? 640;
+  const roiFocused = Boolean(options.roiFocused);
 
   const srcW =
     source instanceof HTMLVideoElement
@@ -830,7 +862,7 @@ export async function detectDocumentQuad(
 
   const runtime = await loadDocumentScanner();
   if (runtime) {
-    const syncRes = detectDocumentQuadSync(source, { mode, maxDetectDim: maxDim });
+    const syncRes = detectDocumentQuadSync(source, { mode, maxDetectDim: maxDim, roiFocused });
     if (syncRes) return syncRes;
   }
 

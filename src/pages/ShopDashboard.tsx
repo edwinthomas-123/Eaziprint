@@ -544,7 +544,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         title: `Order #${order.token} Dispatched`,
         body: `Sent to ${dispatch.printerName || displayPrinter}`,
         orderNumber: order.token,
-        amount: order.price ?? order.amount ?? 0
+        amount: order.shopNetAmount ?? order.price ?? 0
       });
 
       if (dispatch.channel === 'local' || !dispatch.ok) {

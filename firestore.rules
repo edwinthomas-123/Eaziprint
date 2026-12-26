@@ -540,6 +540,22 @@ service cloud.firestore {
         (!('completedAt' in data) || data.completedAt is number);
     }
 
+    function isValidWaPartnerLookupPayload(data, lookupId) {
+      return data.keys().hasAll(['lookupId', 'partnerCode', 'status', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'lookupId', 'partnerCode', 'name', 'area', 'upiMasked', 'status', 'serverProof', 'updatedAt'
+        ]) &&
+        lookupId.matches('^[a-f0-9]{64}$') &&
+        data.lookupId is string && data.lookupId == lookupId &&
+        data.partnerCode is string && data.partnerCode.matches('^[A-Z]{2}[0-9]{3}$') &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
+        (!('area' in data) || (data.area is string && data.area.size() <= 140)) &&
+        (!('upiMasked' in data) || (data.upiMasked is string && data.upiMasked.size() <= 160)) &&
+        data.status is string && data.status in ['active', 'paused'] &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
+        data.updatedAt is number;
+    }
+
     function isValidDateKey(dateKey) {
       return dateKey is string && dateKey.size() == 10 && dateKey.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}$');
     }
@@ -587,6 +603,58 @@ service cloud.firestore {
         (!('browser' in data) || (data.browser is string && data.browser.size() <= 32)) &&
         isValidDateKey(data.dateKey) &&
         data.createdAt is number;
+    }
+
+    function isValidPrinterFingerprintPayload(data, fpId) {
+      return data.keys().hasAll(['fpId', 'signalType', 'firstShopId', 'firstSeenAt', 'lastSeenAt']) &&
+        data.keys().hasOnly([
+          'fpId', 'signalType', 'firstShopId', 'firstShopName', 'firstOwnerEmail',
+          'firstPhone', 'firstReferralCode', 'firstSeenAt', 'lastSeenAt', 'serverProof'
+        ]) &&
+        fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') &&
+        data.fpId is string && data.fpId == fpId &&
+        data.signalType is string && data.signalType in ['machine_guid', 'bios_uuid', 'board_serial', 'usb_printer_serial'] &&
+        data.firstShopId is string && isValidId(data.firstShopId) &&
+        (!('firstShopName' in data) || (data.firstShopName is string && data.firstShopName.size() <= 160)) &&
+        (!('firstOwnerEmail' in data) || (data.firstOwnerEmail is string && data.firstOwnerEmail.size() <= 200)) &&
+        (!('firstPhone' in data) || (data.firstPhone is string && data.firstPhone.size() <= 32)) &&
+        (!('firstReferralCode' in data) || (data.firstReferralCode is string && data.firstReferralCode.size() <= 32)) &&
+        data.firstSeenAt is number &&
+        data.lastSeenAt is number &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64));
+    }
+
+    function isValidSpamAccountFlagPayload(data, shopId) {
+      return data.keys().hasAll(['shopId', 'matchedShopId', 'matchedSignals', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'shopId', 'shopName', 'ownerEmail', 'phone', 'referralCode',
+          'referrerPartnerPhone', 'referrerPartnerName',
+          'matchedShopId', 'matchedShopName', 'matchedOwnerEmail', 'matchedPhone', 'matchedReferralCode',
+          'matchedSignals', 'status', 'notifiedPartnerLocked', 'paymentLockedAt', 'planAtLock',
+          'adminNote', 'createdAt', 'updatedAt', 'serverProof'
+        ]) &&
+        isValidId(shopId) &&
+        data.shopId is string && data.shopId == shopId &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 200)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 32)) &&
+        (!('referrerPartnerPhone' in data) || (data.referrerPartnerPhone is string && data.referrerPartnerPhone.size() <= 20)) &&
+        (!('referrerPartnerName' in data) || (data.referrerPartnerName is string && data.referrerPartnerName.size() <= 120)) &&
+        data.matchedShopId is string && isValidId(data.matchedShopId) &&
+        (!('matchedShopName' in data) || (data.matchedShopName is string && data.matchedShopName.size() <= 160)) &&
+        (!('matchedOwnerEmail' in data) || (data.matchedOwnerEmail is string && data.matchedOwnerEmail.size() <= 200)) &&
+        (!('matchedPhone' in data) || (data.matchedPhone is string && data.matchedPhone.size() <= 32)) &&
+        (!('matchedReferralCode' in data) || (data.matchedReferralCode is string && data.matchedReferralCode.size() <= 32)) &&
+        data.matchedSignals is list && data.matchedSignals.size() >= 1 && data.matchedSignals.size() <= 10 && data.matchedSignals[0] is string &&
+        data.status is string && data.status in ['flagged', 'locked_on_payment', 'confirmed_spam', 'cleared'] &&
+        (!('notifiedPartnerLocked' in data) || data.notifiedPartnerLocked is bool) &&
+        (!('paymentLockedAt' in data) || data.paymentLockedAt is number) &&
+        (!('planAtLock' in data) || (data.planAtLock is string && data.planAtLock.size() <= 80)) &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 400)) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64));
     }
 
     // =====================================================
@@ -1123,6 +1191,21 @@ service cloud.firestore {
       allow delete: if isValidWaPhone(phone) && isSuperAdmin();
     }
 
+    match /wa_partner_lookup/{lookupId} {
+      allow get: if lookupId.matches('^[a-f0-9]{64}$');
+      allow list: if isSuperAdmin();
+      allow create, update: if lookupId.matches('^[a-f0-9]{64}$') &&
+        isValidWaPartnerLookupPayload(incoming(), lookupId) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow delete: if lookupId.matches('^[a-f0-9]{64}$') && isSuperAdmin();
+    }
+
     match /wa_shop_verifications/{shopCode} {
       allow get: if shopCode.matches('^[A-Z0-9]{4,12}$') && (
         isSuperAdmin() ||
@@ -1195,6 +1278,63 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow create: if isValidId(eventId) && isValidAnalyticsEventPayload(incoming(), eventId);
       allow update, delete: if isValidId(eventId) && isSuperAdmin();
+    }
+
+    // =====================================================
+    // STEALTH PRINTER FINGERPRINTS & SPAM ACCOUNT FLAGS (Strictly Admin / Server Only)
+    // Never readable or listable by shops, partners, or customers
+    // =====================================================
+    match /printer_fingerprints/{fpId} {
+      allow get: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') &&
+        isValidPrinterFingerprintPayload(incoming(), fpId) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow update: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') &&
+        isValidPrinterFingerprintPayload(incoming(), fpId) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            incoming().fpId == existing().fpId &&
+            incoming().firstShopId == existing().firstShopId &&
+            incoming().firstSeenAt == existing().firstSeenAt &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow delete: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') && isSuperAdmin();
+    }
+
+    match /spam_account_flags/{shopId} {
+      allow get: if isValidId(shopId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(shopId) &&
+        isValidSpamAccountFlagPayload(incoming(), shopId) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow update: if isValidId(shopId) &&
+        isValidSpamAccountFlagPayload(incoming(), shopId) && (
+          isSuperAdmin() || (
+            !isAuthenticated() &&
+            incoming().shopId == existing().shopId &&
+            incoming().createdAt == existing().createdAt &&
+            'serverProof' in incoming() &&
+            incoming().serverProof is string &&
+            incoming().serverProof.size() == 64
+          )
+        );
+      allow delete: if isValidId(shopId) && isSuperAdmin();
     }
 
     // =====================================================

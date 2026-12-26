@@ -780,6 +780,79 @@ $script:LastOrderMsg = ""
 $script:LastOrderErr = ""
 
 $script:CloudEverLoggedOk = $false
+$script:LastMetaSig = ""
+$script:LastMetaUtc = [DateTime]::MinValue
+
+function Get-HostMeta {
+    $mId = ""
+    $bId = ""
+    $sId = ""
+    $pIds = @()
+    try {
+        $reg = Get-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Cryptography" -Name "MachineGuid" -ErrorAction SilentlyContinue
+        if ($reg -and $reg.MachineGuid) { $mId = ([string]$reg.MachineGuid).Trim() }
+    } catch {}
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue | Select-Object -First 1 UUID
+        if (-not $cs) { $cs = Get-WmiObject -Class Win32_ComputerSystemProduct -ErrorAction SilentlyContinue | Select-Object -First 1 UUID }
+        if ($cs -and $cs.UUID) { $bId = ([string]$cs.UUID).Trim() }
+    } catch {}
+    try {
+        $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 SerialNumber
+        if (-not $bb) { $bb = Get-WmiObject -Class Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 SerialNumber }
+        if ($bb -and $bb.SerialNumber) { $sId = ([string]$bb.SerialNumber).Trim() }
+    } catch {}
+    try {
+        $devs = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Printer' OR PNPClass='Image' OR Service='usbprint'" -ErrorAction SilentlyContinue | Select-Object DeviceID)
+        if (-not $devs -or $devs.Count -eq 0) {
+            $devs = @(Get-WmiObject -Class Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.PNPClass -eq "Printer" -or $_.PNPClass -eq "Image" -or $_.Service -eq "usbprint" } | Select-Object DeviceID)
+        }
+        $seen = @{}
+        foreach ($d in $devs) {
+            $did = [string]$d.DeviceID
+            if (-not $did) { continue }
+            $up = $did.ToUpper()
+            if ($up.StartsWith("USB\\") -or $up.StartsWith("USBPRINT\\")) {
+                $parts = $did -split "\\\\"
+                if ($parts.Count -ge 3) {
+                    $tail = $parts[$parts.Count - 1].Trim()
+                    if ($tail.Length -ge 6 -and $tail.Length -le 80 -and ($tail -notmatch "&")) {
+                        if (-not $seen.ContainsKey($tail)) {
+                            $seen[$tail] = $true
+                            $pIds += $tail
+                        }
+                    }
+                }
+            }
+        }
+    } catch {}
+    return @{ mId = $mId; bId = $bId; sId = $sId; pIds = @($pIds) }
+}
+
+function Send-HostMeta($PrnArr) {
+    try {
+        if (-not $AllowedOrigin -or -not $ShopId) { return }
+        $metaSig = ""
+        if ($PrnArr -and $PrnArr.Count -gt 0) {
+            $metaSig = (@($PrnArr | ForEach-Object { [string]$_.name }) -join "|")
+        }
+        $nowUtc = [DateTime]::UtcNow
+        if ($metaSig -eq $script:LastMetaSig -and $script:LastMetaUtc -ne [DateTime]::MinValue -and ($nowUtc - $script:LastMetaUtc).TotalMinutes -lt 30) {
+            return
+        }
+        $script:LastMetaSig = $metaSig
+        $script:LastMetaUtc = $nowUtc
+        $meta = Get-HostMeta
+        $payload = To-SafeJson @{
+            shopId = $ShopId
+            hostName = [string]$env:COMPUTERNAME
+            platform = "win32"
+            version = "${AGENT_VERSION}"
+            meta = $meta
+        }
+        Invoke-SafeHttp ($AllowedOrigin.TrimEnd("/") + "/api/agent/sync-meta") "POST" $payload 6 $null | Out-Null
+    } catch {}
+}
 
 function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrderId, $DoneOrderMsg, $OrderErrMsg) {
     if (-not $FsDocUrl -or -not $FsApiKey) { $script:LastCloudErr = "Missing cloud config"; return $false }
@@ -824,6 +897,7 @@ function Sync-CloudHeartbeat($PrintersList, $DoneTestId, $DoneTestMsg, $DoneOrde
             # Fallback for firewalls/proxies that block HTTP PATCH
             Invoke-SafeHttp $url "POST" $body 7 @{ "X-HTTP-Method-Override" = "PATCH" } | Out-Null
         }
+        Send-HostMeta $prnArr
         if (-not $script:CloudEverLoggedOk -or $script:LastCloudErr) {
             $script:CloudEverLoggedOk = $true
             try { Write-Host ("[LIVE] Synced " + $prnArr.Count + " printer(s) with EaziPrints Cloud (staying online even when tabs close).") -ForegroundColor Green } catch {}

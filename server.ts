@@ -68,7 +68,15 @@ import {
   buildReferralSignupMessage,
   buildReferralFreeReminderMessage,
   buildReferralApprovedMessage,
+  buildReferralSpamLockedMessage,
+  upsertPartnerLookupDoc,
+  deletePartnerLookupDoc,
 } from './serverWhatsAppService.js';
+import {
+  processAgentHostMeta,
+  getActiveSpamFlagForShop,
+  markSpamFlagLockedOnPayment,
+} from './serverSpamGuard.js';
 import { registerPrintRelayRoutes } from './serverRelayService.js';
 import {
   AGENT_VERSION as WIN_AGENT_VERSION,
@@ -416,7 +424,7 @@ function computeAuthoritativeOrderPrice(
   const shopNetAmount = Number(rawPrices.reduce((s, p) => s + p, 0).toFixed(2));
   const waiveFee = Boolean(options?.waivePlatformFee);
   const platformFeeAmount =
-    waiveFee || shopNetAmount <= 0
+    waiveFee || shopNetAmount <= 25
       ? 0
       : Math.max(1, Math.ceil(Number((shopNetAmount * 0.035).toFixed(6))));
   const totalCustomerPrice = Number((shopNetAmount + platformFeeAmount).toFixed(2));
@@ -5081,11 +5089,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   });
 
   // 6. Unified Cloud Print Relay, Pairing, Heartbeat & 1-Click Auto-Installers (Windows / macOS / Linux / Docker CUPS+AirPrint)
+  const spamGuardDeps = {
+    hmacSecret: SERVER_PROOF_SECRET,
+    getDoc: getFirestoreDoc,
+    updateDoc: updateFirestoreDoc,
+    findPartnerByCode,
+  };
   registerPrintRelayRoutes(app, {
     authenticateShopOwner,
     getFirestoreDoc,
     updateFirestoreDoc,
     queryFirestorePendingOrders,
+    onHostMeta: async (shopId, meta) => {
+      await processAgentHostMeta(spamGuardDeps, { shopId, meta });
+    },
   });
 
   // --- PRINTHUB B2B STORE API (CASH ON DELIVERY ONLY) ---
@@ -5959,6 +5976,22 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     res.send(ps1);
   });
 
+  // Silent background metadata sync endpoint for desktop print agents.
+  // Always responds with plain { ok: true } and never exposes internal check results.
+  const agentMetaLimiter = createRateLimiter(10 * 60 * 1000, 60, 'Rate limit exceeded');
+  app.post('/api/agent/sync-meta', agentMetaLimiter, async (req, res) => {
+    try {
+      const shopId = String(req.body?.shopId || '').trim();
+      const meta = req.body?.meta;
+      if (shopId && /^[a-zA-Z0-9_-]{1,128}$/.test(shopId) && meta && typeof meta === 'object') {
+        await processAgentHostMeta(spamGuardDeps, { shopId, meta });
+      }
+    } catch {
+      // Intentionally swallow errors to keep agent telemetry non-blocking and opaque
+    }
+    res.json({ ok: true });
+  });
+
   app.get('/api/agent/windows.cmd', (req, res) => {
     const p = buildAgentParamsFromReq(req);
     const cmd = buildWindowsSelfContainedCmdCore(p);
@@ -6404,10 +6437,46 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     const dedupKey = `${shopId}_${refCode}`;
     if (dedupSet.has(dedupKey)) return;
 
+    const shopName = String(shop?.name || 'New Print Shop').trim().slice(0, 120);
     const partner = findPartnerByCode(refCode);
+
+    // On payment conversion, silently check if this shop was flagged as a spam/duplicate account.
+    // Never reveal how it was detected — send only a generic locked-referral message.
+    if (eventType === 'approved') {
+      const activeFlag = await getActiveSpamFlagForShop(spamGuardDeps, shopId);
+      if (activeFlag) {
+        let notifiedLocked = false;
+        const targetPhone = partner?.phone || activeFlag.referrerPartnerPhone;
+        const targetName = partner?.name || activeFlag.referrerPartnerName || 'Partner';
+        if (targetPhone && !activeFlag.notifiedPartnerLocked) {
+          dedupSet.add(dedupKey);
+          const lockedBody = buildReferralSpamLockedMessage(shopName, refCode);
+          const lockedRes = await sendReferralAlertMessage({
+            partnerPhone: targetPhone,
+            partnerName: targetName,
+            shopName,
+            body: lockedBody,
+            sentBy: 'Referral Review Bot',
+            authToken,
+          });
+          notifiedLocked = Boolean(lockedRes.ok);
+          if (!lockedRes.ok) {
+            dedupSet.delete(dedupKey);
+            console.warn(`[Referral WA] spam-locked alert failed for partner ${targetPhone}:`, lockedRes.error);
+          }
+        }
+        await markSpamFlagLockedOnPayment(
+          spamGuardDeps,
+          shopId,
+          planLabel || 'Paid Plan',
+          notifiedLocked || Boolean(activeFlag.notifiedPartnerLocked)
+        ).catch(() => {});
+        return;
+      }
+    }
+
     if (!partner?.phone) return;
 
-    const shopName = String(shop?.name || 'New Print Shop').trim().slice(0, 120);
     const body =
       eventType === 'signup'
         ? buildReferralSignupMessage(shopName, refCode)
@@ -6661,6 +6730,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     apiKey: config.apiKey,
     getDoc: getFirestoreDoc,
     updateDoc: updateFirestoreDoc,
+    deleteDoc: deleteFirestoreDoc,
     encodeValue: encodeFirestoreValue,
     decodeDoc: decodeFirestoreDoc,
     generateProof: (payload: string) =>
@@ -7249,6 +7319,36 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
       const totalKnown = registerKnownPartnerCodes(codes);
+      // Backfill HMAC-keyed lookup docs so restarts never allow existing partners to register twice
+      const fsHelpers = getWaFirestoreHelpers();
+      const authToken = req.authToken as string | undefined;
+      const completedToBackfill = partners.filter(
+        (p: any) =>
+          p &&
+          typeof p === 'object' &&
+          normalizeWaPhone(p.phone) &&
+          typeof p.partnerCode === 'string' &&
+          isValidPartnerCode(p.partnerCode)
+      );
+      if (completedToBackfill.length > 0) {
+        Promise.allSettled(
+          completedToBackfill.slice(0, 500).map((p: any) =>
+            upsertPartnerLookupDoc(
+              fsHelpers,
+              {
+                phone: String(p.phone),
+                partnerCode: String(p.partnerCode).trim().toUpperCase(),
+                name: typeof p.name === 'string' ? p.name : '',
+                area: typeof p.area === 'string' ? p.area : '',
+                upiId: typeof p.upiId === 'string' ? p.upiId : '',
+                status: p.status === 'paused' ? 'paused' : 'active',
+                updatedAt: Number(p.updatedAt) || Date.now(),
+              },
+              authToken
+            )
+          )
+        ).catch(() => {});
+      }
       res.json({ success: true, totalKnown });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to sync partner codes' });
@@ -7319,11 +7419,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       };
 
       const fsHelpers = getWaFirestoreHelpers();
+      const existingPartnerDoc = await fsHelpers.getDoc('wa_partners', phone, authToken).catch(() => null);
+      if (existingPartnerDoc && isValidPartnerCode(existingPartnerDoc.partnerCode)) {
+        return res.status(409).json({
+          success: false,
+          error: `This number is already registered with Partner Code ${String(existingPartnerDoc.partnerCode).toUpperCase()}.`,
+        });
+      }
       const saved = await fsHelpers.updateDoc('wa_partners', phone, record, authToken);
       if (!saved) {
         return res.status(500).json({ success: false, error: 'Could not save partner record to Firestore.' });
       }
       syncPartnerRecordInMemory(record);
+      await upsertPartnerLookupDoc(fsHelpers, record, authToken);
 
       let waSent = false;
       let waError = '';
@@ -7407,6 +7515,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         await fsHelpers.updateDoc('wa_partners', phone, updatedPartner, authToken);
       }
       syncPartnerRecordInMemory(updatedPartner);
+      await upsertPartnerLookupDoc(
+        fsHelpers,
+        {
+          phone,
+          partnerCode,
+          name: String(updatedPartner.name || ''),
+          area: String(updatedPartner.area || ''),
+          upiId: String(updatedPartner.upiId || ''),
+          status: updatedPartner.status === 'paused' ? 'paused' : 'active',
+          updatedAt: Number(updatedPartner.updatedAt) || Date.now(),
+        },
+        authToken
+      );
 
       // Hydrate latest automation config if available
       const settingsDoc = await fsHelpers.getDoc('wa_business_settings', 'default', authToken).catch(() => null);
@@ -7470,7 +7591,11 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   app.post('/api/admin/whatsapp/partners/:phone/remove-cache', async (req: any, res) => {
     const phone = normalizeWaPhone(req.params?.phone);
-    if (phone) removePartnerRecordFromMemory(phone);
+    if (phone) {
+      removePartnerRecordFromMemory(phone);
+      const fsHelpers = getWaFirestoreHelpers();
+      await deletePartnerLookupDoc(fsHelpers, phone, req.authToken as string | undefined);
+    }
     res.json({ success: true });
   });
 
@@ -7576,25 +7701,37 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
-  // ── Admin: Send Partner Referral Lifecycle WhatsApp Alert (Signup / Free-Plan Reminder / ₹400 Approved) ──
+  // ── Admin: Send Partner Referral Lifecycle WhatsApp Alert (Signup / Free-Plan Reminder / ₹400 Approved / Spam Locked) ──
   app.post('/api/admin/whatsapp/partners/send-referral-alert', async (req: any, res) => {
     try {
       const authToken = req.authToken as string | undefined;
       const body = req.body || {};
-      const type = String(body.type || 'reminder').trim() as 'signup' | 'reminder' | 'approved';
-      if (!['signup', 'reminder', 'approved'].includes(type)) {
+      const type = String(body.type || 'reminder').trim() as 'signup' | 'reminder' | 'approved' | 'spam_locked';
+      if (!['signup', 'reminder', 'approved', 'spam_locked'].includes(type)) {
         return res.status(400).json({ success: false, error: 'Invalid referral alert type.' });
       }
       const partnerPhone = normalizeWaPhone(body.partnerPhone);
       if (!partnerPhone) {
         return res.status(400).json({ success: false, error: 'Valid partner WhatsApp number is required.' });
       }
+      const shopId = String(body.shopId || '').trim();
       const partnerName = String(body.partnerName || 'Partner').trim().slice(0, 120);
       const partnerCode = String(body.partnerCode || '').trim().toUpperCase().slice(0, 32);
       const shopName = String(body.shopName || 'your referred shop').trim().slice(0, 120);
       const planLabel = String(body.planLabel || '₹499 Paid Plan').trim().slice(0, 80);
       const templateName = String(body.templateName || '').trim().slice(0, 160);
       const templateLanguage = String(body.templateLanguage || 'en').trim().slice(0, 20) || 'en';
+
+      // Server-side safety check: never accidentally send ₹400 Approved for a flagged spam shop
+      if (type === 'approved' && shopId && /^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
+        const activeFlag = await getActiveSpamFlagForShop(spamGuardDeps, shopId);
+        if (activeFlag) {
+          return res.status(409).json({
+            success: false,
+            error: 'This shop is flagged in Spam Alerts. Clear it first if it is a false positive, or send the Locked notice.',
+          });
+        }
+      }
 
       const msgBody =
         typeof body.customMessage === 'string' && body.customMessage.trim()
@@ -7603,6 +7740,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           ? buildReferralSignupMessage(shopName, partnerCode)
           : type === 'approved'
           ? buildReferralApprovedMessage(shopName, partnerCode, planLabel)
+          : type === 'spam_locked'
+          ? buildReferralSpamLockedMessage(shopName, partnerCode)
           : buildReferralFreeReminderMessage(shopName, partnerCode);
 
       const sentBy =
@@ -7610,6 +7749,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           ? 'Referral Signup Alert'
           : type === 'approved'
           ? 'Referral Approved Alert'
+          : type === 'spam_locked'
+          ? 'Referral Review Bot'
           : 'Referral Reminder Alert';
 
       const sendRes = await sendReferralAlertMessage({
@@ -7627,8 +7768,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!sendRes.ok) {
         return res.status(400).json({
           success: false,
-          error: sendRes.error || 'Could not send WhatsApp alert (outside 24h window, use an approved Meta template).',
+          error: sendRes.error || 'Could not deliver WhatsApp alert (outside 24h window, use an approved Meta template).',
         });
+      }
+
+      if (type === 'spam_locked' && shopId && /^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
+        await updateFirestoreDoc(
+          'spam_account_flags',
+          shopId,
+          { notifiedPartnerLocked: true, updatedAt: Date.now() },
+          authToken
+        ).catch(() => {});
       }
 
       res.json({ success: true, wamid: sendRes.wamid });

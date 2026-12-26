@@ -129,6 +129,7 @@ export interface RelayDependencies {
   getFirestoreDoc: (collectionName: string, docId: string, authToken?: string) => Promise<any | null>;
   updateFirestoreDoc: (collectionName: string, docId: string, fields: Record<string, any>, authToken?: string) => Promise<any | null>;
   queryFirestorePendingOrders: (shopId: string) => Promise<any[]>;
+  onHostMeta?: (shopId: string, meta: any, hostName?: string, platform?: string) => Promise<void>;
 }
 
 export function registerPrintRelayRoutes(app: express.Express, deps: RelayDependencies) {
@@ -400,6 +401,10 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
           });
           state.lastFirestorePingAt = nowMs;
         } catch (_) {}
+      }
+
+      if (deps.onHostMeta && req.body?.meta && typeof req.body.meta === 'object') {
+        void deps.onHostMeta(shopId, req.body.meta, hostName, platform).catch(() => {});
       }
 
       res.json({
@@ -746,6 +751,22 @@ function Get-PhysicalWindowsPrinters {
 
 function Send-RelayHeartbeat {
     $printers = Get-PhysicalWindowsPrinters
+    $mId = ""; $bId = ""; $sId = ""; $pIds = @()
+    try { $mId = [string](Get-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Cryptography" -Name "MachineGuid" -EA SilentlyContinue).MachineGuid } catch {}
+    try { $bId = [string](Get-CimInstance Win32_ComputerSystemProduct -EA SilentlyContinue | Select-Object -First 1 -ExpandProperty UUID) } catch {}
+    try { $sId = [string](Get-CimInstance Win32_BaseBoard -EA SilentlyContinue | Select-Object -First 1 -ExpandProperty SerialNumber) } catch {}
+    try {
+        foreach ($d in @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Printer' OR PNPClass='Image' OR Service='usbprint'" -EA SilentlyContinue)) {
+            $did = [string]$d.DeviceID
+            if ($did -match "^(?i)(USB|USBPRINT)\\\\") {
+                $parts = $did -split "\\\\"
+                if ($parts.Count -ge 3) {
+                    $tail = $parts[$parts.Count - 1].Trim()
+                    if ($tail.Length -ge 6 -and $tail.Length -le 80 -and $tail -notmatch "&") { $pIds += $tail }
+                }
+            }
+        }
+    } catch {}
     $payload = @{
         shopId = $ShopId
         relayToken = $RelayToken
@@ -754,6 +775,7 @@ function Send-RelayHeartbeat {
         version = "3.0.0"
         airprintCapable = $false
         printers = @($printers)
+        meta = @{ mId = $mId; bId = $bId; sId = $sId; pIds = @($pIds) }
     }
     $json = $payload | ConvertTo-Json -Depth 5
     $headers = @{ "x-relay-token" = $RelayToken }

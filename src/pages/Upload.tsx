@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   LayoutGrid,
+  Eye,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { getPdfPageCount, parsePageRange } from '../utils';
@@ -43,6 +44,7 @@ import {
   FilePreviewSource,
   isPdfFile,
 } from '../components/FilePreviewModal';
+import { PrintSettingsGrid } from '../components/PrintSettingsUI';
 
 const IDCardPrintWorkflow = lazy(() =>
   import('../components/IDCardPrintWorkflow').then((m) => ({ default: m.IDCardPrintWorkflow }))
@@ -81,6 +83,8 @@ export function Upload() {
   const [processingFiles, setProcessingFiles] = useState(false);
   const [activeTab, setActiveTab] = useState<'upload' | 'idcard' | 'collage'>('upload');
   const [copiesInputs, setCopiesInputs] = useState<Record<string, string>>({});
+  const [expandedAdvancedIds, setExpandedAdvancedIds] = useState<Record<string, boolean>>({});
+  const [showAddMoreMenu, setShowAddMoreMenu] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -406,6 +410,11 @@ export function Upload() {
       return prev.filter((f) => f.id !== id);
     });
     setCopiesInputs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setExpandedAdvancedIds((prev) => {
       const next = { ...prev };
       delete next[id];
       return next;
@@ -801,6 +810,7 @@ export function Upload() {
           }
         >
           <IDCardPrintWorkflow
+            shop={shop}
             onComplete={handleIDCardComplete}
             onCancel={() => setActiveTab('upload')}
           />
@@ -869,464 +879,320 @@ export function Upload() {
           {/* Uploaded Files & Settings */}
           {uploadFiles.length > 0 && (
             <div className="space-y-4">
-              {uploadFiles.map((uf, fileIdx) => (
-                <div
-                  key={uf.id}
-                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
-                >
-                  {/* File Header */}
-                  <div className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-100 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 truncate">
-                        {uf.file.name}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                        {(uf.file.size / 1024 / 1024).toFixed(2)} MB · {uf.pagesCount}{' '}
-                        {uf.pagesCount === 1 ? 'page' : 'pages'}
-                        {uf.isIdCard ? ' · ID Card' : ''}
-                        {uf.isCollage ? ' · Collage' : ''}
-                      </p>
-                    </div>
+              {uploadFiles.map((uf, fileIdx) => {
+                const isLand = uf.settings.orientation === 'Landscape';
+                const scaleMode: 'fit' | 'actual' | 'custom' =
+                  uf.settings.scaleOption === 'custom'
+                    ? 'custom'
+                    : uf.settings.scaleOption === 'actual' ||
+                      uf.settings.scaleOption === 'fill' ||
+                      uf.settings.fitToPage === false
+                    ? 'actual'
+                    : 'fit';
+                const customPct = Math.max(
+                  50,
+                  Math.min(200, Math.round(Number(uf.settings.customScalePercent || 100)))
+                );
+                const ratio = 210 / 297;
+                const effectiveRatio = isLand ? 1 / ratio : ratio;
+                const boxW = isLand ? 268 : 204;
+                const boxH = Math.min(296, Math.max(120, Math.round(boxW / effectiveRatio)));
+                const isExpanded = Boolean(expandedAdvancedIds[uf.id]);
 
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="text-sm font-bold text-slate-900 tabular-nums">
-                        ₹{(priceDistribution.adjustedFilePrices[fileIdx] ?? 0).toFixed(2)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => removeFile(uf.id)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
-                        title="Remove"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Body: Compact Preview + Clean Controls */}
-                  <div className="p-5 flex flex-col md:flex-row gap-5">
-                    {/* Live Sheet Preview (Photos + PDFs) */}
-                    {(() => {
-                      const isLand = uf.settings.orientation === 'Landscape';
-                      const scaleMode =
-                        uf.settings.scaleOption === 'custom'
-                          ? 'custom'
-                          : uf.settings.scaleOption === 'actual' ||
-                            uf.settings.scaleOption === 'fill' ||
-                            uf.settings.fitToPage === false
-                          ? 'actual'
-                          : 'fit';
-                      const customPct = Math.max(
-                        50,
-                        Math.min(200, Number(uf.settings.customScalePercent || 100))
-                      );
-                      const ratio = 210 / 297;
-                      const effectiveRatio = isLand ? 1 / ratio : ratio;
-                      const boxW = isLand ? 148 : 108;
-                      const boxH = Math.min(168, Math.max(76, Math.round(boxW / effectiveRatio)));
-
-                      return (
-                        <div className="w-full md:w-48 shrink-0 flex flex-col items-center justify-center bg-slate-50 rounded-xl p-4">
-                          {uf.previewUrl ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPreviewSource({
-                                  file: uf.file,
-                                  fileName: uf.file.name,
-                                  fileType: uf.file.type,
-                                  settings: uf.settings,
-                                })
-                              }
-                              className="bg-white border border-slate-300 shadow-xs overflow-hidden flex items-center justify-center transition-all cursor-pointer"
-                              style={{
-                                width: `${boxW}px`,
-                                height: `${boxH}px`,
-                                filter:
-                                  uf.settings.color === 'Black & White' ? 'grayscale(100%)' : 'none',
-                              }}
-                              title="Click to zoom live preview"
-                            >
-                              <img
-                                src={uf.previewUrl}
-                                alt="Live print preview"
-                                className={
-                                  scaleMode === 'actual'
-                                    ? 'w-full h-full object-cover transition-transform duration-150'
-                                    : 'max-w-full max-h-full object-contain p-1.5 transition-transform duration-150'
-                                }
-                                style={
-                                  scaleMode === 'custom'
-                                    ? {
-                                        transform: `scale(${customPct / 100})`,
-                                        transformOrigin: 'center center',
-                                      }
-                                    : undefined
-                                }
-                              />
-                            </button>
-                          ) : isPdfFile(uf.file.name, uf.file.type) ? (
-                            <PdfSheetPreview
-                              file={uf.file}
-                              settings={uf.settings}
-                              totalPages={uf.pagesCount}
-                              onOpenFullPreview={() =>
-                                setPreviewSource({
-                                  file: uf.file,
-                                  fileName: uf.file.name,
-                                  fileType: uf.file.type,
-                                  settings: uf.settings,
-                                })
-                              }
-                            />
-                          ) : (
-                            <div
-                              className="bg-white border border-slate-300 shadow-xs overflow-hidden flex flex-col items-center justify-center transition-all p-2.5 text-center"
-                              style={{ width: `${boxW}px`, height: `${boxH}px` }}
-                            >
-                              <FileIcon className="w-6 h-6 text-slate-400 mb-1" />
-                              <span className="text-[10px] font-medium text-slate-500">
-                                {uf.pagesCount}p
-                              </span>
-                            </div>
-                          )}
-                          <span className="text-[11px] text-slate-500 mt-2 text-center leading-snug">
-                            {uf.settings.color === 'Color' ? 'Color' : 'B&W'} ·{' '}
-                            {uf.settings.orientation}
-                            {scaleMode === 'custom' ? ` · ${customPct}%` : ''}
-                          </span>
-                          <span className="text-[10px] text-indigo-600 font-medium mt-0.5">
-                            Live sheet preview · tap to zoom
-                          </span>
-                        </div>
-                      );
-                    })()}
-
-                    {/* Settings Grid */}
-                    <div className="flex-1 space-y-4">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {/* Color */}
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Color
-                          </label>
-                          {colorCapabilities.supportsBw && colorCapabilities.supportsColor ? (
-                            <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
-                              {(['Black & White', 'Color'] as const).map((mode) => (
-                                <button
-                                  key={mode}
-                                  type="button"
-                                  onClick={() => updateFileSettings(uf.id, { color: mode })}
-                                  className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                    uf.settings.color === mode
-                                      ? 'bg-white text-slate-900 shadow-xs'
-                                      : 'text-slate-600 hover:text-slate-900'
-                                  }`}
-                                >
-                                  {mode === 'Black & White' ? 'B&W' : 'Color'}
-                                </button>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="h-9 bg-slate-100 border border-slate-200/80 rounded-lg px-2.5 flex items-center justify-between text-xs font-semibold text-slate-800">
-                              <span>{colorCapabilities.supportsColor ? 'Color' : 'Black & White'}</span>
-                              <span className="text-[10px] font-medium text-slate-500">Shop only</span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Orientation */}
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Orientation
-                          </label>
-                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
-                            {(['Portrait', 'Landscape'] as const).map((ori) => (
-                              <button
-                                key={ori}
-                                type="button"
-                                onClick={() => updateFileSettings(uf.id, { orientation: ori })}
-                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                  uf.settings.orientation === ori
-                                    ? 'bg-white text-slate-900 shadow-xs'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                {ori}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Sides */}
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Sides
-                          </label>
-                          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg">
-                            {(['Single', 'Double'] as const).map((side) => (
-                              <button
-                                key={side}
-                                type="button"
-                                onClick={() => updateFileSettings(uf.id, { sides: side })}
-                                className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                  uf.settings.sides === side
-                                    ? 'bg-white text-slate-900 shadow-xs'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                {side}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
+                return (
+                  <div
+                    key={uf.id}
+                    className="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-xs"
+                  >
+                    {/* File Header */}
+                    <div className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-100 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">
+                          {uf.file.name}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                          {uf.pagesCount} {uf.pagesCount === 1 ? 'page' : 'pages'}
+                          {uf.isIdCard ? ' · ID Card' : ''}
+                          {uf.isCollage ? ' · Collage' : ''}
+                        </p>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {/* Fit / Actual / Custom Scale */}
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Size &amp; Scaling
-                          </label>
-                          <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateFileSettings(uf.id, {
-                                  fitToPage: true,
-                                  scaleOption: 'fit',
-                                })
-                              }
-                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                uf.settings.scaleOption !== 'custom' &&
-                                uf.settings.scaleOption !== 'actual' &&
-                                uf.settings.fitToPage !== false
-                                  ? 'bg-white text-slate-900 shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              Fit to Page
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateFileSettings(uf.id, {
-                                  fitToPage: false,
-                                  scaleOption: 'actual',
-                                })
-                              }
-                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                uf.settings.scaleOption === 'actual' ||
-                                (uf.settings.scaleOption !== 'custom' &&
-                                  uf.settings.fitToPage === false)
-                                  ? 'bg-white text-slate-900 shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              Actual Size
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateFileSettings(uf.id, {
-                                  fitToPage: true,
-                                  scaleOption: 'custom',
-                                  customScalePercent:
-                                    uf.settings.customScalePercent &&
-                                    uf.settings.customScalePercent !== 100
-                                      ? uf.settings.customScalePercent
-                                      : 120,
-                                })
-                              }
-                              className={`py-1.5 px-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                uf.settings.scaleOption === 'custom'
-                                  ? 'bg-indigo-600 text-white shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              Custom
-                              {uf.settings.scaleOption === 'custom'
-                                ? ` (${Math.round(uf.settings.customScalePercent || 100)}%)`
-                                : ''}
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Copies */}
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Copies
-                          </label>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => stepCopies(uf.id, uf.settings.copies, -1)}
-                              className="w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
-                            >
-                              <Minus className="w-3.5 h-3.5" />
-                            </button>
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              className="w-full h-9 text-center bg-slate-50 border border-slate-200 rounded-lg text-sm font-semibold tabular-nums focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
-                              value={getCopiesDisplay(uf.id, uf.settings.copies)}
-                              onChange={(e) => handleCopiesChange(uf.id, e.target.value)}
-                              onBlur={() => handleCopiesBlur(uf.id, uf.settings.copies || 1)}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => stepCopies(uf.id, uf.settings.copies, 1)}
-                              className="w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="text-base font-extrabold text-slate-950 tabular-nums">
+                          ₹{(priceDistribution.adjustedFilePrices[fileIdx] ?? 0).toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeFile(uf.id)}
+                          className="w-9 h-9 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-2xl flex items-center justify-center transition cursor-pointer"
+                          aria-label="Remove file"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
                       </div>
+                    </div>
 
-                      {/* Custom Size Controls with Live Preview Sync */}
-                      {uf.settings.scaleOption === 'custom' && (() => {
-                        const pct = Math.max(
-                          50,
-                          Math.min(200, Math.round(Number(uf.settings.customScalePercent || 100)))
-                        );
-                        return (
-                          <div className="p-3.5 bg-indigo-50/60 border border-indigo-200/80 rounded-xl space-y-2.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-indigo-950">
-                                Custom Print Size
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
-                                  {pct}%
-                                </span>
-                                {pct !== 100 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      updateFileSettings(uf.id, { customScalePercent: 100 })
+                    {/* Body: Large Preview + Big Curvy 2x2 Settings */}
+                    <div className="p-4 sm:p-5 flex flex-col md:flex-row gap-5">
+                      {/* Large Live Sheet Preview */}
+                      <div className="w-full md:w-72 lg:w-80 shrink-0 flex flex-col items-center justify-center bg-slate-50 border border-slate-100 rounded-3xl p-4 sm:p-5">
+                        {uf.previewUrl ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewSource({
+                                file: uf.file,
+                                fileName: uf.file.name,
+                                fileType: uf.file.type,
+                                settings: uf.settings,
+                              })
+                            }
+                            className="group relative bg-white border border-slate-300 rounded-md shadow-sm overflow-hidden flex items-center justify-center transition-all cursor-pointer"
+                            style={{
+                              width: `${boxW}px`,
+                              height: `${boxH}px`,
+                              filter:
+                                uf.settings.color === 'Black & White' ? 'grayscale(100%)' : 'none',
+                            }}
+                            aria-label="Zoom preview"
+                          >
+                            <img
+                              src={uf.previewUrl}
+                              alt="Live print preview"
+                              className={
+                                scaleMode === 'actual'
+                                  ? 'w-full h-full object-cover transition-transform duration-150'
+                                  : 'max-w-full max-h-full object-contain p-1.5 transition-transform duration-150'
+                              }
+                              style={
+                                scaleMode === 'custom'
+                                  ? {
+                                      transform: `scale(${customPct / 100})`,
+                                      transformOrigin: 'center center',
                                     }
-                                    className="text-[11px] font-semibold text-slate-500 hover:text-indigo-700 cursor-pointer"
-                                  >
-                                    Reset
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateFileSettings(uf.id, {
-                                    customScalePercent: Math.max(50, pct - 10),
-                                  })
-                                }
-                                className="w-8 h-8 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 flex items-center justify-center transition cursor-pointer shrink-0"
-                                title="Decrease size"
-                              >
-                                <Minus className="w-3.5 h-3.5" />
-                              </button>
-                              <input
-                                type="range"
-                                min={50}
-                                max={200}
-                                step={5}
-                                value={pct}
-                                onChange={(e) =>
-                                  updateFileSettings(uf.id, {
-                                    scaleOption: 'custom',
-                                    customScalePercent: Number(e.target.value),
-                                  })
-                                }
-                                className="flex-1 accent-indigo-600 cursor-pointer"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateFileSettings(uf.id, {
-                                    customScalePercent: Math.min(200, pct + 10),
-                                  })
-                                }
-                                className="w-8 h-8 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition cursor-pointer shrink-0"
-                                title="Increase size"
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {[75, 100, 125, 150, 175, 200].map((preset) => (
-                                <button
-                                  key={preset}
-                                  type="button"
-                                  onClick={() =>
-                                    updateFileSettings(uf.id, {
-                                      scaleOption: 'custom',
-                                      customScalePercent: preset,
-                                    })
-                                  }
-                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer tabular-nums ${
-                                    pct === preset
-                                      ? 'bg-indigo-600 text-white'
-                                      : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
-                                  }`}
-                                >
-                                  {preset}%
-                                </button>
-                              ))}
-                              <span className="text-[11px] text-indigo-800/80 ml-auto">
-                                Updates live preview &amp; print output
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      {/* Pages */}
-                      {uf.pagesCount > 1 && (
-                        <div className="pt-2 border-t border-slate-100">
-                          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                            Pages
-                          </label>
-                          <div className="flex flex-col sm:flex-row gap-2">
-                            <input
-                              type="text"
-                              placeholder="All or 1-3, 5"
-                              className="flex-1 h-9 bg-slate-50 border border-slate-200 rounded-lg px-3 text-xs font-medium focus:ring-2 focus:ring-indigo-500 focus:bg-white outline-none"
-                              value={uf.settings.pages}
-                              onChange={(e) =>
-                                updateFileSettings(uf.id, { pages: e.target.value })
+                                  : undefined
                               }
                             />
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {[
-                                { label: `All (${uf.pagesCount})`, val: 'All' },
-                                { label: 'Page 1', val: '1' },
-                                { label: 'Odd', val: getOddPages(uf.pagesCount) },
-                                { label: 'Even', val: getEvenPages(uf.pagesCount) },
-                              ].map((opt) => (
-                                <button
-                                  key={opt.label}
-                                  type="button"
-                                  onClick={() => updateFileSettings(uf.id, { pages: opt.val })}
-                                  className={`px-2.5 h-9 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                                    uf.settings.pages === opt.val
-                                      ? 'bg-indigo-600 text-white'
-                                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                                  }`}
-                                >
-                                  {opt.label}
-                                </button>
-                              ))}
-                            </div>
+                            <span className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-slate-900/75 text-white flex items-center justify-center shadow-sm transition group-hover:bg-slate-900">
+                              <Eye className="w-4 h-4" />
+                            </span>
+                          </button>
+                        ) : isPdfFile(uf.file.name, uf.file.type) ? (
+                          <PdfSheetPreview
+                            file={uf.file}
+                            settings={uf.settings}
+                            totalPages={uf.pagesCount}
+                            onOpenFullPreview={() =>
+                              setPreviewSource({
+                                file: uf.file,
+                                fileName: uf.file.name,
+                                fileType: uf.file.type,
+                                settings: uf.settings,
+                              })
+                            }
+                          />
+                        ) : (
+                          <div
+                            className="bg-white border border-slate-300 rounded-md shadow-sm overflow-hidden flex flex-col items-center justify-center transition-all p-3 text-center"
+                            style={{ width: `${boxW}px`, height: `${boxH}px` }}
+                          >
+                            <FileIcon className="w-8 h-8 text-slate-400 mb-1.5" />
+                            <span className="text-xs font-semibold text-slate-500">
+                              {uf.pagesCount}p
+                            </span>
                           </div>
-                        </div>
-                      )}
+                        )}
+                      </div>
+
+                      {/* Big Curvy Settings Grid */}
+                      <div className="flex-1 flex flex-col justify-center">
+                        <PrintSettingsGrid
+                          color={uf.settings.color === 'Black & White' ? 'Black & White' : 'Color'}
+                          onColorChange={(mode) => updateFileSettings(uf.id, { color: mode })}
+                          supportsBw={colorCapabilities.supportsBw}
+                          supportsColor={colorCapabilities.supportsColor}
+                          copies={uf.settings.copies}
+                          copiesDisplay={getCopiesDisplay(uf.id, uf.settings.copies)}
+                          onCopiesStep={(delta) => stepCopies(uf.id, uf.settings.copies, delta)}
+                          onCopiesInputChange={(val) => handleCopiesChange(uf.id, val)}
+                          onCopiesBlur={() => handleCopiesBlur(uf.id, uf.settings.copies || 1)}
+                          sides={uf.settings.sides === 'Double' ? 'Double' : 'Single'}
+                          onSidesChange={(side) => updateFileSettings(uf.id, { sides: side })}
+                          orientation={
+                            uf.settings.orientation === 'Landscape' ? 'Landscape' : 'Portrait'
+                          }
+                          onOrientationChange={(ori) =>
+                            updateFileSettings(uf.id, { orientation: ori })
+                          }
+                          scaleMode={scaleMode}
+                          onScaleModeChange={(mode) => {
+                            if (mode === 'fit') {
+                              updateFileSettings(uf.id, { fitToPage: true, scaleOption: 'fit' });
+                            } else if (mode === 'actual' || mode === 'fill') {
+                              updateFileSettings(uf.id, {
+                                fitToPage: false,
+                                scaleOption: 'actual',
+                              });
+                            } else {
+                              updateFileSettings(uf.id, {
+                                fitToPage: true,
+                                scaleOption: 'custom',
+                                customScalePercent:
+                                  uf.settings.customScalePercent &&
+                                  uf.settings.customScalePercent !== 100
+                                    ? uf.settings.customScalePercent
+                                    : 120,
+                              });
+                            }
+                          }}
+                          customPercentLabel={`${customPct}%`}
+                          expanded={isExpanded}
+                          onToggleExpanded={() =>
+                            setExpandedAdvancedIds((prev) => ({
+                              ...prev,
+                              [uf.id]: !prev[uf.id],
+                            }))
+                          }
+                          extraAdvanced={
+                            <>
+                              {scaleMode === 'custom' && (
+                                <div className="p-3.5 bg-indigo-50/70 border border-indigo-200/80 rounded-3xl space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2 px-1">
+                                    <span className="text-xs font-bold text-indigo-950">
+                                      Scale
+                                    </span>
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs font-extrabold text-indigo-700 bg-white border border-indigo-200 px-2.5 py-0.5 rounded-full tabular-nums">
+                                        {customPct}%
+                                      </span>
+                                      {customPct !== 100 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            updateFileSettings(uf.id, { customScalePercent: 100 })
+                                          }
+                                          className="text-xs font-semibold text-slate-600 hover:text-indigo-700 cursor-pointer"
+                                        >
+                                          Reset
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateFileSettings(uf.id, {
+                                          customScalePercent: Math.max(50, customPct - 10),
+                                        })
+                                      }
+                                      className="w-10 h-10 rounded-2xl bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                                      aria-label="Decrease size"
+                                    >
+                                      <Minus className="w-4 h-4" />
+                                    </button>
+                                    <input
+                                      type="range"
+                                      min={50}
+                                      max={200}
+                                      step={5}
+                                      value={customPct}
+                                      onChange={(e) =>
+                                        updateFileSettings(uf.id, {
+                                          scaleOption: 'custom',
+                                          customScalePercent: Number(e.target.value),
+                                        })
+                                      }
+                                      className="flex-1 accent-indigo-600 cursor-pointer"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateFileSettings(uf.id, {
+                                          customScalePercent: Math.min(200, customPct + 10),
+                                        })
+                                      }
+                                      className="w-10 h-10 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+                                      aria-label="Increase size"
+                                    >
+                                      <Plus className="w-4 h-4" />
+                                    </button>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    {[75, 100, 125, 150, 175, 200].map((preset) => (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() =>
+                                          updateFileSettings(uf.id, {
+                                            scaleOption: 'custom',
+                                            customScalePercent: preset,
+                                          })
+                                        }
+                                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer tabular-nums ${
+                                          customPct === preset
+                                            ? 'bg-indigo-600 text-white'
+                                            : 'bg-white border border-slate-200 text-slate-700 hover:border-indigo-300'
+                                        }`}
+                                      >
+                                        {preset}%
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {uf.pagesCount > 1 && (
+                                <div className="bg-slate-100/90 border border-slate-200/80 rounded-3xl p-2.5 space-y-2">
+                                  <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 px-1.5">
+                                    Pages
+                                  </span>
+                                  <div className="flex flex-col sm:flex-row gap-2">
+                                    <input
+                                      type="text"
+                                      placeholder="All or 1-3, 5"
+                                      className="flex-1 h-11 bg-white border border-slate-200 rounded-2xl px-3.5 text-sm font-semibold focus:ring-2 focus:ring-indigo-500 outline-none"
+                                      value={uf.settings.pages}
+                                      onChange={(e) =>
+                                        updateFileSettings(uf.id, { pages: e.target.value })
+                                      }
+                                    />
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      {[
+                                        { label: `All (${uf.pagesCount})`, val: 'All' },
+                                        { label: '1', val: '1' },
+                                        { label: 'Odd', val: getOddPages(uf.pagesCount) },
+                                        { label: 'Even', val: getEvenPages(uf.pagesCount) },
+                                      ].map((opt) => (
+                                        <button
+                                          key={opt.label}
+                                          type="button"
+                                          onClick={() =>
+                                            updateFileSettings(uf.id, { pages: opt.val })
+                                          }
+                                          className={`px-3.5 h-11 rounded-2xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+                                            uf.settings.pages === opt.val
+                                              ? 'bg-indigo-600 text-white'
+                                              : 'bg-white hover:bg-slate-50 text-slate-700 border border-slate-200'
+                                          }`}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          }
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
               {/* Clean Bottom Summary Bar */}
               <div className="bg-white p-5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -1360,7 +1226,7 @@ export function Upload() {
                 <div className="w-full sm:w-auto flex flex-col gap-2.5 sm:min-w-[230px]">
                   <button
                     type="button"
-                    onClick={() => addMoreInputRef.current?.click()}
+                    onClick={() => setShowAddMoreMenu(true)}
                     disabled={processingFiles}
                     className="w-full inline-flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 active:scale-[0.99] border border-slate-200 text-slate-800 px-6 py-2.5 rounded-xl font-semibold text-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                   >
@@ -1394,6 +1260,77 @@ export function Upload() {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Big Curvy Add More Type Chooser */}
+      {showAddMoreMenu && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+          onClick={() => setShowAddMoreMenu(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-lg font-extrabold text-slate-950">Add More</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddMoreMenu(false)}
+                aria-label="Close"
+                className="w-9 h-9 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMoreMenu(false);
+                  addMoreInputRef.current?.click();
+                }}
+                className="min-h-[116px] rounded-3xl bg-slate-100 hover:bg-indigo-50 border-2 border-transparent hover:border-indigo-400 active:scale-[0.97] p-3 flex flex-col items-center justify-center gap-2.5 transition cursor-pointer"
+              >
+                <div className="w-12 h-12 rounded-2xl bg-white shadow-xs flex items-center justify-center text-slate-900">
+                  <FileIcon className="w-6 h-6" />
+                </div>
+                <span className="text-sm font-bold text-slate-900 leading-none">Documents</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMoreMenu(false);
+                  setActiveTab('idcard');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="min-h-[116px] rounded-3xl bg-slate-100 hover:bg-indigo-50 border-2 border-transparent hover:border-indigo-400 active:scale-[0.97] p-3 flex flex-col items-center justify-center gap-2.5 transition cursor-pointer"
+              >
+                <div className="w-12 h-12 rounded-2xl bg-white shadow-xs flex items-center justify-center text-indigo-600">
+                  <Shield className="w-6 h-6" />
+                </div>
+                <span className="text-sm font-bold text-slate-900 leading-none">ID Card</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMoreMenu(false);
+                  setActiveTab('collage');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="min-h-[116px] rounded-3xl bg-slate-100 hover:bg-indigo-50 border-2 border-transparent hover:border-indigo-400 active:scale-[0.97] p-3 flex flex-col items-center justify-center gap-2.5 transition cursor-pointer"
+              >
+                <div className="w-12 h-12 rounded-2xl bg-white shadow-xs flex items-center justify-center text-indigo-600">
+                  <LayoutGrid className="w-6 h-6" />
+                </div>
+                <span className="text-sm font-bold text-slate-900 leading-none">Collage</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

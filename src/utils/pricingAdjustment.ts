@@ -1,6 +1,7 @@
 import { PrintOrder } from '../types';
 
 export const PLATFORM_PROCESSING_RATE = 0.035; // 3.50%
+export const PLATFORM_FEE_MIN_ORDER_AMOUNT = 25; // No extra charge on orders <= ₹25
 export const FREE_PLATFORM_FEE_ORDER_LIMIT = 20;
 
 export function isShopInFreePlatformFeeQuota(
@@ -11,14 +12,12 @@ export function isShopInFreePlatformFeeQuota(
 }
 
 /**
- * Calculates 3.50% of the base print total and always rounds UP to the next whole rupee (min ₹1 when > 0).
- * Examples:
- *  - ₹0.15 or ₹0.90 -> ₹1
- *  - ₹9.10 or ₹9.90 -> ₹10
+ * Calculates 3.50% of the base print total and rounds UP to the next whole rupee.
+ * Strictly returns ₹0 for orders at or below ₹25.
  */
 export function calculateRoundedPlatformFee(basePrice: number): number {
   const safeBase = Number(basePrice) || 0;
-  if (safeBase <= 0) return 0;
+  if (safeBase <= PLATFORM_FEE_MIN_ORDER_AMOUNT) return 0;
   const rawFee = Number((safeBase * PLATFORM_PROCESSING_RATE).toFixed(6));
   return Math.max(1, Math.ceil(rawFee));
 }
@@ -62,6 +61,15 @@ export function applyPlatformPriceDistribution(
   }
 
   const platformFee = calculateRoundedPlatformFee(shopNetTotal);
+  if (platformFee <= 0) {
+    return {
+      rawFilePrices: cleanRaw,
+      adjustedFilePrices: cleanRaw.map((p) => Number(p.toFixed(2))),
+      shopNetTotal,
+      platformFee: 0,
+      customerTotal: shopNetTotal,
+    };
+  }
   const count = cleanRaw.length;
   const equalShare = Math.floor(platformFee / count);
   const remainder = platformFee % count;

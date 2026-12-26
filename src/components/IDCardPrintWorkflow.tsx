@@ -1,38 +1,47 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { 
   Camera, Upload, ArrowLeft, ArrowRight, RotateCcw, 
   Sparkles, Check, CheckCircle2, X, RefreshCw, 
-  FileText, Shield, Layers, HelpCircle, AlertCircle
+  FileText, Shield, Layers, HelpCircle, AlertCircle, Minus, Plus
 } from 'lucide-react';
 import { PerspectiveCrop } from './PerspectiveCrop';
 import { jsPDF } from 'jspdf';
-import { PrintSettings } from '../types';
+import { PrintSettings, Shop, getShopColorCapabilities } from '../types';
 import { detectDocumentQuadSync, preloadDocumentScanner, type Quad } from '../utils/documentScanner';
+import { PrintSettingsGrid } from './PrintSettingsUI';
 
 interface IDCardPrintWorkflowProps {
+  shop?: Shop | null;
   onComplete: (file: File, previewUrl: string, settings: Partial<PrintSettings>) => void;
   onCancel: () => void;
 }
 
-export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflowProps) {
+export function IDCardPrintWorkflow({ shop = null, onComplete, onCancel }: IDCardPrintWorkflowProps) {
   // Steps: 'select_front' | 'crop_front' | 'select_back' | 'crop_back' | 'layout_preview'
   const [step, setStep] = useState<'select_front' | 'crop_front' | 'select_back' | 'crop_back' | 'layout_preview'>('select_front');
   
   // Images
   const [rawFrontImage, setRawFrontImage] = useState<string | null>(null);
   const [croppedFrontImage, setCroppedFrontImage] = useState<string | null>(null);
+  const [frontFromCamera, setFrontFromCamera] = useState<boolean>(false);
   
   const [rawBackImage, setRawBackImage] = useState<string | null>(null);
   const [croppedBackImage, setCroppedBackImage] = useState<string | null>(null);
+  const [backFromCamera, setBackFromCamera] = useState<boolean>(false);
 
   // Camera State
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraSide, setCameraSide] = useState<'front' | 'back'>('front');
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const viewfinderRef = useRef<HTMLDivElement>(null);
+  const guideBoxRef = useRef<HTMLDivElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [liveEdgeDetected, setLiveEdgeDetected] = useState<boolean>(false);
+  const [videoSize, setVideoSize] = useState<{ w: number; h: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number } | null>(null);
 
   // Layout mode: 'stacked' (Front on top, Back below on top-left) or 'side-by-side' (Front and Back side by side on top-left)
   const [layoutMode, setLayoutMode] = useState<'stacked' | 'side-by-side'>('stacked');
@@ -40,6 +49,25 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
   // Generated A4 sheet preview
   const [a4PreviewUrl, setA4PreviewUrl] = useState<string | null>(null);
   const [generatingA4, setGeneratingA4] = useState<boolean>(false);
+
+  const colorCapabilities = useMemo(() => getShopColorCapabilities(shop), [shop]);
+  const [colorMode, setColorMode] = useState<'Color' | 'Black & White'>(() =>
+    getShopColorCapabilities(shop).supportsColor ? 'Color' : 'Black & White'
+  );
+  const [copies, setCopies] = useState<number>(1);
+  const [sides, setSides] = useState<'Single' | 'Double'>('Single');
+  const [orientation, setOrientation] = useState<'Portrait' | 'Landscape'>('Portrait');
+  const [scaleOption, setScaleOption] = useState<'fit' | 'actual' | 'custom'>('fit');
+  const [customScalePercent, setCustomScalePercent] = useState<number>(100);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (colorMode === 'Color' && !colorCapabilities.supportsColor && colorCapabilities.supportsBw) {
+      setColorMode('Black & White');
+    } else if (colorMode === 'Black & White' && !colorCapabilities.supportsBw && colorCapabilities.supportsColor) {
+      setColorMode('Color');
+    }
+  }, [colorMode, colorCapabilities.supportsBw, colorCapabilities.supportsColor]);
 
   // Start Camera
   const startCamera = async (side: 'front' | 'back') => {
@@ -58,7 +86,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.play();
+        videoRef.current.play().catch(() => {});
       }
     } catch (err: any) {
       console.error("Camera error:", err);
@@ -73,6 +101,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
       mediaStreamRef.current = null;
     }
     setCameraActive(false);
+    setVideoSize(null);
   };
 
   useEffect(() => {
@@ -82,7 +111,88 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     };
   }, []);
 
-  // Throttled (~8 FPS) live ID card edge detection overlay inside camera viewfinder
+  // Measure the available camera stage so the viewfinder matches video aspect ratio 1:1
+  useEffect(() => {
+    if (!cameraActive) return;
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+
+    const measure = () => {
+      const w = Math.floor(stageEl.clientWidth);
+      const h = Math.floor(stageEl.clientHeight);
+      if (w > 0 && h > 0) {
+        setStageSize((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+
+    measure();
+    window.addEventListener('resize', measure);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(stageEl);
+    }
+    return () => {
+      window.removeEventListener('resize', measure);
+      ro?.disconnect();
+    };
+  }, [cameraActive]);
+
+  // Exact fitted viewfinder dimensions matching videoWidth / videoHeight (zero object-cover crop)
+  const fittedViewfinderStyle = useMemo<React.CSSProperties>(() => {
+    const srcW = videoSize?.w || 3;
+    const srcH = videoSize?.h || 4;
+    if (!stageSize) {
+      return { width: '100%', maxHeight: '100%', aspectRatio: `${srcW} / ${srcH}` };
+    }
+    const fitScale = Math.min(stageSize.w / srcW, stageSize.h / srcH);
+    const vfW = Math.max(120, Math.floor(srcW * fitScale));
+    const vfH = Math.max(120, Math.floor(srcH * fitScale));
+    return { width: `${vfW}px`, height: `${vfH}px` };
+  }, [videoSize, stageSize]);
+
+  /**
+   * Returns normalized [0..1] coordinates of the card guide box (plus margin)
+   * relative to the exact displayed <video> element rect. Because the viewfinder
+   * is locked 1:1 to videoWidth/videoHeight with zero object-cover cropping,
+   * normalized coordinates map identically to both overlay CSS px and full canvas px.
+   */
+  const getNormalizedGuideRect = (
+    videoEl: HTMLVideoElement,
+    guideEl: HTMLElement,
+    marginXRatio: number,
+    marginYRatio: number
+  ) => {
+    const vidRect = videoEl.getBoundingClientRect();
+    const gdRect = guideEl.getBoundingClientRect();
+    if (vidRect.width <= 0 || vidRect.height <= 0 || gdRect.width <= 0 || gdRect.height <= 0) {
+      return null;
+    }
+
+    const rawX0 = (gdRect.left - vidRect.left) / vidRect.width;
+    const rawY0 = (gdRect.top - vidRect.top) / vidRect.height;
+    const rawW = gdRect.width / vidRect.width;
+    const rawH = gdRect.height / vidRect.height;
+
+    const padX = rawW * marginXRatio;
+    const padY = rawH * marginYRatio;
+
+    const x0 = Math.max(0, Math.min(0.99, rawX0 - padX));
+    const y0 = Math.max(0, Math.min(0.99, rawY0 - padY));
+    const x1 = Math.max(x0 + 0.01, Math.min(1, rawX0 + rawW + padX));
+    const y1 = Math.max(y0 + 0.01, Math.min(1, rawY0 + rawH + padY));
+
+    return {
+      x0,
+      y0,
+      w: x1 - x0,
+      h: y1 - y0,
+      viewW: vidRect.width,
+      viewH: vidRect.height,
+    };
+  };
+
+  // Throttled (~8 FPS) live ID card edge detection strictly inside the card guide area + small margin
   useEffect(() => {
     if (!cameraActive) {
       setLiveEdgeDetected(false);
@@ -92,32 +202,24 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     let cancelled = false;
     let rafId = 0;
     let lastDetectTime = 0;
+    let smoothedPts: Quad | null = null;
+    const fullCanvas = document.createElement('canvas');
+    const roiCanvas = document.createElement('canvas');
 
     const drawQuadOverlay = (
       ctx: CanvasRenderingContext2D,
-      canvasW: number,
-      canvasH: number,
-      videoW: number,
-      videoH: number,
+      viewW: number,
+      viewH: number,
       points: Quad,
       found: boolean
     ) => {
-      ctx.clearRect(0, 0, canvasW, canvasH);
+      ctx.clearRect(0, 0, viewW, viewH);
       if (!found) return;
-
-      // Match video object-cover mapping onto canvas
-      const scale = Math.max(canvasW / videoW, canvasH / videoH);
-      const offsetX = (canvasW - videoW * scale) / 2;
-      const offsetY = (canvasH - videoH * scale) / 2;
-      const mapped = points.map((p) => ({
-        x: p.x * scale + offsetX,
-        y: p.y * scale + offsetY,
-      }));
 
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(mapped[0].x, mapped[0].y);
-      for (let i = 1; i < 4; i++) ctx.lineTo(mapped[i].x, mapped[i].y);
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(points[i].x, points[i].y);
       ctx.closePath();
       ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
       ctx.fill();
@@ -126,7 +228,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
       ctx.lineJoin = 'round';
       ctx.stroke();
 
-      for (const pt of mapped) {
+      for (const pt of points) {
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
         ctx.fillStyle = '#10b981';
@@ -141,31 +243,91 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     const loop = (now: number) => {
       if (cancelled) return;
       const video = videoRef.current;
+      const guideBox = guideBoxRef.current;
       const overlay = overlayCanvasRef.current;
+
       if (
         video &&
+        guideBox &&
         overlay &&
         video.readyState >= 2 &&
         video.videoWidth > 0 &&
         video.videoHeight > 0 &&
-        now - lastDetectTime >= 125
+        now - lastDetectTime >= 120
       ) {
         lastDetectTime = now;
-        const rect = overlay.getBoundingClientRect();
-        const cw = Math.max(1, Math.round(rect.width));
-        const ch = Math.max(1, Math.round(rect.height));
-        if (overlay.width !== cw || overlay.height !== ch) {
-          overlay.width = cw;
-          overlay.height = ch;
-        }
-        const ctx = overlay.getContext('2d');
-        if (ctx) {
-          const res = detectDocumentQuadSync(video, { mode: 'idcard', maxDetectDim: 480 });
-          if (res) {
-            drawQuadOverlay(ctx, cw, ch, video.videoWidth, video.videoHeight, res.points, res.found);
-            setLiveEdgeDetected((prev) => (prev !== res.found ? res.found : prev));
-          } else {
-            ctx.clearRect(0, 0, cw, ch);
+
+        const normRoi = getNormalizedGuideRect(video, guideBox, 0.10, 0.16);
+        if (normRoi) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const backingW = Math.max(1, Math.round(normRoi.viewW * dpr));
+          const backingH = Math.max(1, Math.round(normRoi.viewH * dpr));
+          if (overlay.width !== backingW || overlay.height !== backingH) {
+            overlay.width = backingW;
+            overlay.height = backingH;
+          }
+
+          const ctx = overlay.getContext('2d');
+          if (ctx) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            // Step 1: Always draw the FULL <video> frame first (avoids Android YUV sx/sy crop offset bugs)
+            const fullMax = 720;
+            const fullScale = Math.min(1, fullMax / Math.max(video.videoWidth, video.videoHeight));
+            const fw = Math.max(32, Math.round(video.videoWidth * fullScale));
+            const fh = Math.max(32, Math.round(video.videoHeight * fullScale));
+            if (fullCanvas.width !== fw || fullCanvas.height !== fh) {
+              fullCanvas.width = fw;
+              fullCanvas.height = fh;
+            }
+            const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+            if (fullCtx) {
+              fullCtx.drawImage(video, 0, 0, fw, fh);
+
+              // Step 2: Slice ONLY the card guide region + small margin from the 2D canvas
+              const rx = Math.round(normRoi.x0 * fw);
+              const ry = Math.round(normRoi.y0 * fh);
+              const rw = Math.max(16, Math.min(fw - rx, Math.round(normRoi.w * fw)));
+              const rh = Math.max(16, Math.min(fh - ry, Math.round(normRoi.h * fh)));
+              if (roiCanvas.width !== rw || roiCanvas.height !== rh) {
+                roiCanvas.width = rw;
+                roiCanvas.height = rh;
+              }
+              const roiCtx = roiCanvas.getContext('2d', { willReadFrequently: true });
+              if (roiCtx) {
+                roiCtx.drawImage(fullCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
+                const res = detectDocumentQuadSync(roiCanvas, {
+                  mode: 'idcard',
+                  maxDetectDim: 560,
+                  roiFocused: true,
+                });
+
+                if (res && res.found) {
+                  // Map ROI canvas pixels straight to normalized video space -> exact overlay CSS px
+                  const mapped = res.points.map((p) => ({
+                    x: ((rx + p.x) / fw) * normRoi.viewW,
+                    y: ((ry + p.y) / fh) * normRoi.viewH,
+                  })) as Quad;
+
+                  if (smoothedPts) {
+                    const alpha = 0.5;
+                    smoothedPts = mapped.map((pt, i) => ({
+                      x: smoothedPts![i].x + (pt.x - smoothedPts![i].x) * alpha,
+                      y: smoothedPts![i].y + (pt.y - smoothedPts![i].y) * alpha,
+                    })) as Quad;
+                  } else {
+                    smoothedPts = mapped;
+                  }
+
+                  drawQuadOverlay(ctx, normRoi.viewW, normRoi.viewH, smoothedPts, true);
+                  setLiveEdgeDetected((prev) => (prev ? prev : true));
+                } else {
+                  smoothedPts = null;
+                  ctx.clearRect(0, 0, normRoi.viewW, normRoi.viewH);
+                  setLiveEdgeDetected((prev) => (prev ? false : prev));
+                }
+              }
+            }
           }
         }
       }
@@ -179,33 +341,58 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     };
   }, [cameraActive]);
 
-  // Capture frame from active camera stream
+  // Capture FULL frame onto a 2D canvas first, then slice the card guide area + generous margin
   const capturePhoto = () => {
-    if (!videoRef.current) return;
     const video = videoRef.current;
-    if (video.videoWidth <= 0 || video.videoHeight <= 0) return;
+    if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) return;
 
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const guideBox = guideBoxRef.current;
+    const normCrop = guideBox ? getNormalizedGuideRect(video, guideBox, 0.14, 0.24) : null;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
+    // Step 1: Draw the FULL native video frame (guarantees zero Android YUV decoder crop bugs)
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = video.videoWidth;
+    fullCanvas.height = video.videoHeight;
+    const fullCtx = fullCanvas.getContext('2d');
+    if (!fullCtx) return;
+    fullCtx.drawImage(video, 0, 0, fullCanvas.width, fullCanvas.height);
+
+    // Step 2: Slice guide box + comfortable margin from the 2D canvas
+    let dataUrl: string;
+    if (normCrop) {
+      const sx = Math.round(normCrop.x0 * fullCanvas.width);
+      const sy = Math.round(normCrop.y0 * fullCanvas.height);
+      const sw = Math.max(1, Math.min(fullCanvas.width - sx, Math.round(normCrop.w * fullCanvas.width)));
+      const sh = Math.max(1, Math.min(fullCanvas.height - sy, Math.round(normCrop.h * fullCanvas.height)));
+
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      const cropCtx = cropCanvas.getContext('2d');
+      if (cropCtx) {
+        cropCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+        dataUrl = cropCanvas.toDataURL('image/jpeg', 0.95);
+      } else {
+        dataUrl = fullCanvas.toDataURL('image/jpeg', 0.95);
+      }
+    } else {
+      dataUrl = fullCanvas.toDataURL('image/jpeg', 0.95);
+    }
 
     stopCamera();
 
     if (cameraSide === 'front') {
+      setFrontFromCamera(true);
       setRawFrontImage(dataUrl);
       setStep('crop_front');
     } else {
+      setBackFromCamera(true);
       setRawBackImage(dataUrl);
       setStep('crop_back');
     }
   };
 
-  // Handle file picker selection
+  // Handle file picker selection (uses FULL image so user can adjust freely)
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>, side: 'front' | 'back') => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -214,9 +401,11 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
     reader.onload = (event) => {
       const result = event.target?.result as string;
       if (side === 'front') {
+        setFrontFromCamera(false);
         setRawFrontImage(result);
         setStep('crop_front');
       } else {
+        setBackFromCamera(false);
         setRawBackImage(result);
         setStep('crop_back');
       }
@@ -421,18 +610,17 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
       const fileName = `ID_Card_${croppedBackImage ? 'Front_Back' : 'Front'}_${Date.now().toString().slice(-4)}.pdf`;
       const file = new File([pdfBlob], fileName, { type: 'application/pdf' });
 
-      // Default optimal settings for ID card:
-      // Color, A4, Plain or Glossy, Fit to Page checked
       const settings: Partial<PrintSettings> = {
-        color: 'Color',
-        orientation: 'Portrait',
+        color: colorMode,
+        orientation,
         paperSize: 'A4',
         paperType: 'Plain',
-        sides: 'Single',
-        copies: 1,
+        sides,
+        copies,
         pages: 'All',
-        fitToPage: true,
-        scaleOption: 'fit',
+        fitToPage: scaleOption !== 'actual',
+        scaleOption,
+        ...(scaleOption === 'custom' ? { customScalePercent } : {}),
         isIdCard: true,
         idCardLayout: layoutMode
       };
@@ -445,15 +633,16 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
       const blob = await res.blob();
       const file = new File([blob], `ID_Card_Print.jpg`, { type: 'image/jpeg' });
       onComplete(file, a4PreviewUrl, {
-        color: 'Color',
-        orientation: 'Portrait',
+        color: colorMode,
+        orientation,
         paperSize: 'A4',
         paperType: 'Plain',
-        sides: 'Single',
-        copies: 1,
+        sides,
+        copies,
         pages: 'All',
-        fitToPage: true,
-        scaleOption: 'fit',
+        fitToPage: scaleOption !== 'actual',
+        scaleOption,
+        ...(scaleOption === 'custom' ? { customScalePercent } : {}),
         isIdCard: true
       });
     }
@@ -468,15 +657,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
             <Shield className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-black text-slate-900">ID Card Printing</h2>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 uppercase tracking-wide">
-                A4 Scale Card Mode
-              </span>
-            </div>
-            <p className="text-xs text-slate-500">
-              4-corner crop, curved plastic card corners &amp; exact 85.6mm × 54mm A4 layout
-            </p>
+            <h2 className="text-base font-black text-slate-900">ID Card Printing</h2>
           </div>
         </div>
 
@@ -556,34 +737,60 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
               </button>
             </div>
 
-            {/* Video Viewfinder with Card Outline */}
-            <div className="relative w-full max-w-xl aspect-[4/3] bg-black rounded-3xl overflow-hidden flex items-center justify-center border border-white/20 shadow-2xl">
-              <video 
-                ref={videoRef} 
-                autoPlay 
-                playsInline 
-                muted 
-                className="w-full h-full object-cover"
-              />
-              <canvas
-                ref={overlayCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none"
-              />
+            {/* Camera Stage (fits native video 1:1 with zero object-cover cropping) */}
+            <div
+              ref={stageRef}
+              className="flex-1 w-full min-h-0 my-2 flex items-center justify-center overflow-hidden"
+            >
+              <div
+                ref={viewfinderRef}
+                className="relative bg-black rounded-3xl overflow-hidden border border-white/20 shadow-2xl shrink-0"
+                style={fittedViewfinderStyle}
+              >
+                <video 
+                  ref={videoRef} 
+                  autoPlay 
+                  playsInline 
+                  muted 
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setVideoSize({ w: v.videoWidth, h: v.videoHeight });
+                    }
+                  }}
+                  onResize={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setVideoSize({ w: v.videoWidth, h: v.videoHeight });
+                    }
+                  }}
+                  className="block w-full h-full object-fill"
+                />
+                <canvas
+                  ref={overlayCanvasRef}
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                />
 
-              {/* Card Bounding Frame Guide with Rounded Corners */}
-              <div className={`absolute inset-8 sm:inset-12 border-2 rounded-2xl pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.38)] flex flex-col justify-between p-3 transition-colors ${
-                liveEdgeDetected ? 'border-emerald-400/90' : 'border-indigo-400/70'
-              }`}>
-                <div className="flex justify-between items-center text-[10px] font-bold text-indigo-200 tracking-wider uppercase">
-                  <span className={liveEdgeDetected ? 'text-emerald-300' : ''}>
-                    {liveEdgeDetected ? 'Card edges locked' : 'Align card edges'}
-                  </span>
-                  <span className={`text-white px-2 py-0.5 rounded-full ${liveEdgeDetected ? 'bg-emerald-600/90' : 'bg-indigo-600/80'}`}>
-                    {cameraSide.toUpperCase()}
-                  </span>
-                </div>
-                <div className="text-center text-[11px] font-medium text-white/80">
-                  {liveEdgeDetected ? 'Hold steady and tap shutter' : 'Place on a dark flat surface for instant detection'}
+                {/* Centered ISO ID-1 Card Bounding Frame Guide (85.6mm x 54mm ratio) */}
+                <div className="absolute inset-0 flex items-center justify-center p-4 sm:p-6 pointer-events-none">
+                  <div
+                    ref={guideBoxRef}
+                    className={`relative w-[86%] max-h-[78%] aspect-[85.6/54] border-2 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] flex flex-col justify-between p-3 transition-colors ${
+                      liveEdgeDetected ? 'border-emerald-400/95' : 'border-indigo-400/80'
+                    }`}
+                  >
+                    <div className="flex justify-between items-center text-[10px] font-bold text-indigo-200 tracking-wider uppercase">
+                      <span className={liveEdgeDetected ? 'text-emerald-300' : ''}>
+                        {liveEdgeDetected ? 'Card edges locked' : 'Align card edges'}
+                      </span>
+                      <span className={`text-white px-2 py-0.5 rounded-full ${liveEdgeDetected ? 'bg-emerald-600/90' : 'bg-indigo-600/80'}`}>
+                        {cameraSide.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="text-center text-[11px] font-medium text-white/85">
+                      {liveEdgeDetected ? 'Hold steady and tap shutter' : 'Keep card inside this box'}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -689,6 +896,7 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
           <PerspectiveCrop
             imageSrc={rawFrontImage}
             cardSideTitle="Front Side"
+            roiFocused={frontFromCamera}
             onImageChange={(rotatedUrl) => setRawFrontImage(rotatedUrl)}
             onComplete={handleFrontCropComplete}
             onCancel={() => setStep('select_front')}
@@ -776,116 +984,175 @@ export function IDCardPrintWorkflow({ onComplete, onCancel }: IDCardPrintWorkflo
           <PerspectiveCrop
             imageSrc={rawBackImage}
             cardSideTitle="Back Side"
+            roiFocused={backFromCamera}
             onImageChange={(rotatedUrl) => setRawBackImage(rotatedUrl)}
             onComplete={handleBackCropComplete}
             onCancel={() => setStep('select_back')}
           />
         )}
 
-        {/* STEP 5: Layout Preview & Placement on A4 */}
+        {/* STEP 5: Layout Preview & Big Curvy Print Settings */}
         {step === 'layout_preview' && (
-          <div className="space-y-8 animate-fade-in">
-            <div className="text-center max-w-xl mx-auto">
-              <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-3xl flex items-center justify-center mx-auto mb-3 shadow-sm">
-                <CheckCircle2 className="w-7 h-7" />
+          <div className="space-y-6 animate-fade-in">
+            {/* Large A4 Sheet Preview */}
+            <div className="flex justify-center">
+              <div className="relative p-4 sm:p-6 bg-slate-100 border border-slate-200 rounded-3xl max-w-lg w-full flex flex-col items-center">
+                <div
+                  className={`relative w-full bg-white border border-slate-300 rounded-lg shadow-lg overflow-hidden p-3 ${
+                    orientation === 'Landscape' ? 'aspect-[1.414/1]' : 'aspect-[1/1.414]'
+                  }`}
+                  style={{
+                    filter: colorMode === 'Black & White' ? 'grayscale(100%)' : 'none',
+                  }}
+                >
+                  {a4PreviewUrl ? (
+                    <img
+                      src={a4PreviewUrl}
+                      alt="A4 ID Card Print Sheet"
+                      className={
+                        scaleOption === 'actual'
+                          ? 'w-full h-full object-cover transition-transform duration-150'
+                          : 'w-full h-full object-contain transition-transform duration-150'
+                      }
+                      style={
+                        scaleOption === 'custom'
+                          ? {
+                              transform: `scale(${customScalePercent / 100})`,
+                              transformOrigin: 'top left',
+                            }
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-sm text-slate-400">
+                      Loading preview...
+                    </div>
+                  )}
+                </div>
               </div>
-              <h3 className="text-2xl font-black text-slate-900 mb-1">
-                A4 ID Card Layout Ready!
-              </h3>
-              <p className="text-xs text-slate-500">
-                Front {croppedBackImage ? '& Back sides have' : 'side has'} been cropped with curved plastic card corners and placed on top-left of standard A4 paper at authentic physical 85.6mm × 54mm scale.
-              </p>
             </div>
 
-            {/* Layout Mode Switcher if both sides are present */}
+            {/* Placement Switcher */}
             {croppedBackImage && (
-              <div className="flex flex-wrap items-center justify-center gap-3">
-                <span className="text-xs font-bold text-slate-600 uppercase tracking-wide">
-                  Placement on A4:
-                </span>
-                <div className="inline-flex p-1 bg-slate-100 rounded-2xl border border-slate-200">
+              <div className="max-w-lg mx-auto">
+                <div className="grid grid-cols-2 gap-2 p-1.5 bg-slate-100 rounded-3xl border border-slate-200/80">
                   <button
                     type="button"
                     onClick={() => handleLayoutChange('stacked')}
-                    className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    className={`min-h-[54px] px-4 py-2.5 rounded-2xl text-sm font-bold transition cursor-pointer ${
                       layoutMode === 'stacked'
-                        ? 'bg-white text-indigo-600 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white text-slate-950 shadow-sm ring-2 ring-indigo-600'
+                        : 'text-slate-600 hover:bg-white/60'
                     }`}
                   >
-                    Stacked (Top & Below) • Xerox Standard
+                    Stacked
                   </button>
                   <button
                     type="button"
                     onClick={() => handleLayoutChange('side-by-side')}
-                    className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    className={`min-h-[54px] px-4 py-2.5 rounded-2xl text-sm font-bold transition cursor-pointer ${
                       layoutMode === 'side-by-side'
-                        ? 'bg-white text-indigo-600 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white text-slate-950 shadow-sm ring-2 ring-indigo-600'
+                        : 'text-slate-600 hover:bg-white/60'
                     }`}
                   >
-                    Side-by-Side • Fold & Laminate
+                    Side-by-Side
                   </button>
                 </div>
               </div>
             )}
 
-            {/* A4 Sheet Interactive Visual Representation */}
-            <div className="flex justify-center">
-              <div className="relative p-6 sm:p-8 bg-slate-100 border border-slate-200 rounded-3xl shadow-inner max-w-md w-full flex flex-col items-center">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-3">
-                  A4 Paper Preview (210mm × 297mm)
-                </span>
-
-                {/* Simulated A4 Sheet */}
-                <div className="relative w-full aspect-[1/1.414] bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden p-4">
-                  {a4PreviewUrl ? (
-                    <img 
-                      src={a4PreviewUrl} 
-                      alt="A4 ID Card Print Sheet" 
-                      className="w-full h-full object-contain"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
-                      Generating high-resolution card layout...
+            {/* Big Curvy 2x2 Print Settings Grid */}
+            <div className="max-w-lg mx-auto">
+              <PrintSettingsGrid
+                color={colorMode}
+                onColorChange={setColorMode}
+                supportsBw={colorCapabilities.supportsBw}
+                supportsColor={colorCapabilities.supportsColor}
+                copies={copies}
+                onCopiesStep={(delta) => setCopies((c) => Math.max(1, c + delta))}
+                onCopiesInputChange={(val) => {
+                  const clean = val.replace(/[^0-9]/g, '');
+                  const parsed = parseInt(clean, 10);
+                  if (!isNaN(parsed) && parsed >= 1) setCopies(parsed);
+                }}
+                sides={sides}
+                onSidesChange={setSides}
+                orientation={orientation}
+                onOrientationChange={setOrientation}
+                scaleMode={scaleOption}
+                onScaleModeChange={(mode) => {
+                  if (mode === 'fit') setScaleOption('fit');
+                  else if (mode === 'actual' || mode === 'fill') setScaleOption('actual');
+                  else setScaleOption('custom');
+                }}
+                customPercentLabel={`${customScalePercent}%`}
+                expanded={showAdvanced}
+                onToggleExpanded={() => setShowAdvanced((v) => !v)}
+                extraAdvanced={
+                  scaleOption === 'custom' ? (
+                    <div className="p-3.5 bg-indigo-50/70 border border-indigo-200/80 rounded-3xl space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <span className="text-xs font-bold text-indigo-950">Scale</span>
+                        <span className="text-xs font-extrabold text-indigo-700 bg-white border border-indigo-200 px-2.5 py-0.5 rounded-full tabular-nums">
+                          {customScalePercent}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomScalePercent((p) => Math.max(50, p - 10))
+                          }
+                          className="w-10 h-10 rounded-2xl bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                          aria-label="Decrease size"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="range"
+                          min={50}
+                          max={200}
+                          step={5}
+                          value={customScalePercent}
+                          onChange={(e) => setCustomScalePercent(Number(e.target.value))}
+                          className="flex-1 accent-indigo-600 cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomScalePercent((p) => Math.min(200, p + 10))
+                          }
+                          className="w-10 h-10 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+                          aria-label="Increase size"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  )}
-
-                  {/* Top-Left Indicator Badge */}
-                  <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-indigo-600 text-white text-[8px] font-black uppercase tracking-wider shadow-xs">
-                    Left Top Standard
-                  </div>
-                </div>
-
-                <div className="w-full mt-4 p-3 bg-white rounded-xl border border-slate-200 text-[11px] text-slate-600 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                    <span className="font-semibold">Curved Card Finish</span>
-                  </div>
-                  <span className="text-slate-400">85.6 × 54.0 mm</span>
-                  <span className="font-bold text-indigo-600">300 DPI</span>
-                </div>
-              </div>
+                  ) : undefined
+                }
+              />
             </div>
 
             {/* Action Bar */}
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-1 max-w-lg mx-auto">
               <button
                 type="button"
                 onClick={() => setStep('crop_front')}
-                className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm transition cursor-pointer flex items-center justify-center gap-2"
+                className="w-full sm:w-auto px-6 min-h-[54px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm transition cursor-pointer flex items-center justify-center gap-2"
               >
-                <RotateCcw className="w-4 h-4" /> Re-adjust Corners
+                <RotateCcw className="w-4 h-4" /> Re-crop
               </button>
 
               <button
                 type="button"
                 onClick={handleConfirmAndAdd}
                 disabled={generatingA4 || !a4PreviewUrl}
-                className="w-full sm:w-auto px-8 py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm transition shadow-md hover:shadow-lg flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                className="w-full sm:flex-1 px-8 min-h-[54px] rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-base transition shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <Check className="w-5 h-5" />
-                Add to Print Order & Configure
+                Add to Order
               </button>
             </div>
           </div>
