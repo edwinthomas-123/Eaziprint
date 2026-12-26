@@ -1510,8 +1510,9 @@ export function extractShopVerifyCodeFromMessage(text: string): string | null {
   if (!clean) return null;
   const patterns = [
     /verify\s+(?:my\s+)?(?:whatsapp\s+)?(?:number|no\.?|phone|shop|account)\s*[:\-]?\s*([A-Z0-9]{4,12})\b/i,
-    /hi\s+eazi\s*prints?\s+verify\s+(?:my\s+)?(?:number\s*)?([A-Z0-9]{4,12})\b/i,
-    /^verify\s+([A-Z0-9]{4,12})$/i,
+    /hi\s+eazi\s*prints?\s+verify\s+(?:my\s+)?(?:number\s*)?[:\-]?\s*([A-Z0-9]{4,12})\b/i,
+    /^verify\s+[:\-]?\s*([A-Z0-9]{4,12})[.!?]*$/i,
+    /^(EP[A-Z0-9]{4,10})[.!?]*$/i,
   ];
   for (const re of patterns) {
     const m = clean.match(re);
@@ -1520,6 +1521,62 @@ export function extractShopVerifyCodeFromMessage(text: string): string | null {
     }
   }
   return null;
+}
+
+export async function lookupShopVerificationByCode(
+  fs: WaFirestoreHelpers,
+  shopCode: string
+): Promise<PendingShopVerification | null> {
+  const code = String(shopCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  if (!code) return null;
+  const cached = pendingShopVerifications.get(code);
+  if (cached && cached.shopId) return cached;
+
+  // Fallback across server restarts / multiple instances: query shops by shopCode (limit 1)
+  try {
+    if (!fs.projectId || !fs.apiKey) return null;
+    const url = `https://firestore.googleapis.com/v1/projects/${fs.projectId}/databases/${fs.databaseId}/documents:runQuery?key=${fs.apiKey}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'shops' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'shopCode' },
+              op: 'EQUAL',
+              value: { stringValue: code },
+            },
+          },
+          limit: 1,
+        },
+      }),
+    });
+    if (!resp.ok) return null;
+    const rows = await resp.json().catch(() => []);
+    const firstDoc = Array.isArray(rows) ? rows.find((r: any) => r?.document?.fields) : null;
+    if (!firstDoc?.document) return null;
+    const decoded = fs.decodeDoc(firstDoc.document) || {};
+    const docName = String(firstDoc.document.name || '');
+    const shopId = String(decoded.id || docName.split('/').pop() || '').trim();
+    if (!shopId) return null;
+    const hydrated: PendingShopVerification = {
+      shopCode: code,
+      shopId,
+      shopName: String(decoded.name || 'EaziPrints Shop').slice(0, 160),
+      ownerUid: String(decoded.ownerId || shopId).slice(0, 128),
+      status: decoded.whatsappVerified ? 'verified' : 'pending',
+      verifiedPhone: decoded.whatsappPhone ? String(decoded.whatsappPhone) : undefined,
+      verifiedAt: typeof decoded.whatsappVerifiedAt === 'number' ? decoded.whatsappVerifiedAt : undefined,
+      updatedAt: Date.now(),
+    };
+    pendingShopVerifications.set(code, hydrated);
+    return hydrated;
+  } catch (err: any) {
+    console.warn('[WA VERIFY] Shop lookup fallback error:', err?.message || err);
+    return null;
+  }
 }
 
 export async function linkVerifiedWhatsAppToShop(params: {
@@ -1551,11 +1608,8 @@ export async function linkVerifiedWhatsAppToShop(params: {
     updatedAt: now,
   });
 
-  if (!shopUpdated) {
-    return { ok: false, error: `shop_update_failed:${shopId}` };
-  }
-
-  await fs.updateDoc('wa_shop_verifications', cleanCode, {
+  // Always save the server-proven verification record so status checks can recover even if the shop PATCH hiccups
+  const verRecordSaved = await fs.updateDoc('wa_shop_verifications', cleanCode, {
     shopCode: cleanCode,
     shopId,
     shopName: String(shopName || '').slice(0, 160),
@@ -1566,6 +1620,24 @@ export async function linkVerifiedWhatsAppToShop(params: {
     serverProof: verRecordProof,
     updatedAt: now,
   });
+
+  if (!shopUpdated) {
+    console.error(`[WA VERIFY] Failed to patch shops/${shopId} for code ${cleanCode} (verRecordSaved=${Boolean(verRecordSaved)})`);
+    if (verRecordSaved) {
+      pendingShopVerifications.set(cleanCode, {
+        shopCode: cleanCode,
+        shopId,
+        shopName: String(shopName || '').slice(0, 160),
+        ownerUid: String(ownerUid || shopId).slice(0, 128),
+        status: 'verified',
+        verifiedPhone: cleanPhone,
+        verifiedAt: now,
+        updatedAt: now,
+      });
+      return { ok: true };
+    }
+    return { ok: false, error: `shop_update_failed:${shopId}` };
+  }
 
   pendingShopVerifications.set(cleanCode, {
     shopCode: cleanCode,
@@ -2869,7 +2941,9 @@ export async function handleMetaWebhookEvents(params: {
         // 2b. Shop WhatsApp Number Verification ("Hi EaziPrint Verify my number EP4K92")
         const verifyCode = cleanIncomingText ? extractShopVerifyCodeFromMessage(cleanIncomingText) : null;
         if (verifyCode) {
-          const pending = getPendingShopVerification(verifyCode);
+          const pending =
+            getPendingShopVerification(verifyCode) ||
+            (await lookupShopVerificationByCode(fs, verifyCode));
           if (pending && pending.shopId) {
             const linkRes = await linkVerifiedWhatsAppToShop({
               fs,
@@ -2900,6 +2974,11 @@ export async function handleMetaWebhookEvents(params: {
               continue;
             } else {
               errors.push(linkRes.error || `verify_link_failed:${verifyCode}`);
+              await sendAndMirrorAutoReply(
+                `We received your verification code *${verifyCode}*, but couldn't finish linking it just now. Please tap *Check Status* or *Verify on WhatsApp* again in a moment.`,
+                'Verification Bot'
+              );
+              continue;
             }
           } else {
             await sendAndMirrorAutoReply(

@@ -689,47 +689,49 @@ service cloud.firestore {
         )
       );
 
-      allow update: if isValidId(shopId) && isValidShopPayload(incoming()) && (
-        isSuperAdmin() || (
-          isShopOwnerDoc(shopId) &&
-          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
-          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
-            'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
-            'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
-            'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
-            'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
-            'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'shopCode', 'updatedAt'
-          ]) &&
-          (
-            !incoming().diff(existing()).affectedKeys().hasAny(['plan', 'subscription']) ||
-            hasValidPaidPlanProof()
+      allow update: if isValidId(shopId) && (
+        (isValidShopPayload(incoming()) && (
+          isSuperAdmin() || (
+            isShopOwnerDoc(shopId) &&
+            (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
+              'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
+              'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
+              'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
+              'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
+              'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'shopCode', 'updatedAt'
+            ]) &&
+            (
+              !incoming().diff(existing()).affectedKeys().hasAny(['plan', 'subscription']) ||
+              hasValidPaidPlanProof()
+            )
+          ) || (
+            !isAuthenticated() &&
+            (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription', 'updatedAt']) &&
+            incoming().plan in ['starter', 'business', 'business_annual', 'business_plus'] &&
+            'subscription' in incoming() &&
+            incoming().subscription is map &&
+            incoming().subscription.serverProof is string &&
+            incoming().subscription.serverProof.size() == 64 &&
+            incoming().subscription.razorpayPaymentId is string &&
+            incoming().subscription.razorpayPaymentId.size() > 5 &&
+            incoming().subscription.razorpayPaymentId.size() <= 80
+          ) || (
+            !isAuthenticated() &&
+            (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
+            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['paidOrderCount', 'paidOrderCountProof', 'updatedAt']) &&
+            incoming().paidOrderCount is int &&
+            incoming().paidOrderCount >= existing().get('paidOrderCount', 0) &&
+            incoming().paidOrderCount <= 10000000 &&
+            incoming().paidOrderCountProof is string &&
+            incoming().paidOrderCountProof.size() == 64
           )
-        ) || (
-          !isAuthenticated() &&
-          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
-          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription', 'updatedAt']) &&
-          incoming().plan in ['starter', 'business', 'business_annual', 'business_plus'] &&
-          'subscription' in incoming() &&
-          incoming().subscription is map &&
-          incoming().subscription.serverProof is string &&
-          incoming().subscription.serverProof.size() == 64 &&
-          incoming().subscription.razorpayPaymentId is string &&
-          incoming().subscription.razorpayPaymentId.size() > 5 &&
-          incoming().subscription.razorpayPaymentId.size() <= 80
-        ) || (
-          !isAuthenticated() &&
-          (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
-          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['paidOrderCount', 'paidOrderCountProof', 'updatedAt']) &&
-          incoming().paidOrderCount is int &&
-          incoming().paidOrderCount >= existing().get('paidOrderCount', 0) &&
-          incoming().paidOrderCount <= 10000000 &&
-          incoming().paidOrderCountProof is string &&
-          incoming().paidOrderCountProof.size() == 64
-        ) || (
+        )) || (
           !isAuthenticated() &&
           (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
@@ -738,7 +740,11 @@ service cloud.firestore {
           ]) &&
           incoming().whatsappVerified == true &&
           'whatsappPhone' in incoming() && incoming().whatsappPhone is string && incoming().whatsappPhone.matches('^[0-9]{8,15}$') &&
-          'whatsappVerifyProof' in incoming() && incoming().whatsappVerifyProof is string && incoming().whatsappVerifyProof.size() == 64
+          'whatsappVerifyProof' in incoming() && incoming().whatsappVerifyProof is string && incoming().whatsappVerifyProof.size() == 64 &&
+          (!('phone' in incoming()) || incoming().phone == null || (incoming().phone is string && incoming().phone.size() <= 32)) &&
+          (!('shopCode' in incoming()) || incoming().shopCode == null || (incoming().shopCode is string && incoming().shopCode.matches('^[A-Z0-9]{4,12}$'))) &&
+          (!('whatsappVerifiedAt' in incoming()) || incoming().whatsappVerifiedAt is number) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is number)
         )
       );
 

@@ -7691,10 +7691,37 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
       }
       const shop = authCheck.shop || {};
+      const authToken = authCheck.authToken;
       const shopCode = deriveShopVerifyCode(shopId, shop.shopCode);
       const mem = getPendingShopVerification(shopCode);
-      const verified = Boolean(shop.whatsappVerified || mem?.status === 'verified');
-      const verifiedPhone = String(shop.whatsappPhone || mem?.verifiedPhone || '');
+      let verified = Boolean(shop.whatsappVerified || mem?.status === 'verified');
+      let verifiedPhone = String(shop.whatsappPhone || mem?.verifiedPhone || '');
+
+      // Persistent recovery check across restarts or if shop PATCH previously failed
+      if (!verified && authToken) {
+        const fsHelpers = getWaFirestoreHelpers();
+        const verDoc = await fsHelpers.getDoc('wa_shop_verifications', shopCode, authToken).catch(() => null);
+        if (verDoc && verDoc.status === 'verified' && verDoc.verifiedPhone) {
+          verified = true;
+          verifiedPhone = String(verDoc.verifiedPhone);
+        }
+      }
+
+      if (verified && !shop.whatsappVerified && verifiedPhone) {
+        const fsHelpers = getWaFirestoreHelpers();
+        const now = Date.now();
+        const verifyProof = fsHelpers.generateProof(`wa_shop_verify:${shopId}:${verifiedPhone}:${shopCode}:${now}`);
+        await fsHelpers.updateDoc('shops', shopId, {
+          phone: verifiedPhone,
+          whatsappPhone: verifiedPhone,
+          whatsappVerified: true,
+          whatsappVerifiedAt: now,
+          whatsappVerifyProof: verifyProof,
+          shopCode,
+          updatedAt: now,
+        }).catch(() => null);
+      }
+
       res.json({ success: true, verified, shopCode, verifiedPhone });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Status check failed' });

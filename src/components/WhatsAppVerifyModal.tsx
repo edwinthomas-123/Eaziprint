@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
   Check,
@@ -45,6 +45,11 @@ export function WhatsAppVerifyModal({
   const [copiedField, setCopiedField] = useState<'msg' | 'num' | null>(null);
   const [error, setError] = useState('');
 
+  const onVerifiedRef = useRef(onVerified);
+  useEffect(() => {
+    onVerifiedRef.current = onVerified;
+  }, [onVerified]);
+
   const fallbackCode = getShopVerificationCode(shopId, shop?.shopCode);
   const activeCode = shopCode || fallbackCode;
   const activeMessage = verifyMessage || buildShopVerificationMessage(activeCode);
@@ -62,7 +67,7 @@ export function WhatsAppVerifyModal({
         const data = await resp.json().catch(() => null);
         if (data?.success && data.verified) {
           toast.success('WhatsApp number verified!');
-          onVerified(data.verifiedPhone || '');
+          onVerifiedRef.current(data.verifiedPhone || '');
         } else if (manual) {
           toast('Not received yet. Please send the message on WhatsApp to 9048639020 and try again.');
         }
@@ -72,16 +77,16 @@ export function WhatsAppVerifyModal({
         if (manual) setChecking(false);
       }
     },
-    [shopId, onVerified]
+    [shopId]
   );
 
   // Immediately unlock if live Firestore shop snapshot flips to verified
   useEffect(() => {
     if (open && shop?.whatsappVerified) {
       toast.success('WhatsApp number verified!');
-      onVerified(shop.whatsappPhone || shop.phone || '');
+      onVerifiedRef.current(shop.whatsappPhone || shop.phone || '');
     }
-  }, [open, shop?.whatsappVerified, shop?.whatsappPhone, shop?.phone, onVerified]);
+  }, [open, shop?.whatsappVerified, shop?.whatsappPhone, shop?.phone]);
 
   // Register verification code on server when modal opens
   useEffect(() => {
@@ -115,7 +120,7 @@ export function WhatsAppVerifyModal({
         setVerifyMessage(data.message);
         setWaUrl(data.waUrl);
         if (data.alreadyVerified) {
-          onVerified(data.verifiedPhone || '');
+          onVerifiedRef.current(data.verifiedPhone || '');
         }
       } catch (err: any) {
         if (!cancelled) setError(err?.message || 'Network error starting verification.');
@@ -128,7 +133,7 @@ export function WhatsAppVerifyModal({
     return () => {
       cancelled = true;
     };
-  }, [open, shopId, shop?.whatsappVerified, onVerified]);
+  }, [open, shopId, shop?.whatsappVerified]);
 
   // Lightweight polling while modal is open so user unlocks automatically right after sending
   useEffect(() => {
