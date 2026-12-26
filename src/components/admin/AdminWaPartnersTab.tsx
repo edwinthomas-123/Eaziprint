@@ -71,6 +71,23 @@ const SOURCE_LABELS: Record<string, string> = {
   admin_manual: 'Added manually',
 };
 
+const REFERRAL_COMMISSION_MIN_PLAN_PRICE = 499;
+
+function getShopPlanPrice(shop: Shop): number {
+  const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+  if (pid === 'business_plus') {
+    const custom = Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 0);
+    return custom > 0 ? custom : PARTNER_PLANS.business_plus.price;
+  }
+  return PARTNER_PLANS[pid]?.price ?? 0;
+}
+
+function isCommissionEligibleShop(shop: Shop): boolean {
+  const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase();
+  if (!pid || pid === 'free' || pid === 'starter') return false;
+  return getShopPlanPrice(shop) >= REFERRAL_COMMISSION_MIN_PLAN_PRICE;
+}
+
 function renderPreviewTemplate(
   cfg: WaAutomationConfig,
   sample: { name: string; area: string; upi: string; code: string }
@@ -82,7 +99,8 @@ function renderPreviewTemplate(
   return (cfg.partnerSuccessTemplate || '')
     .replace(/\{\{\s*NAME\s*\}\}/gi, sample.name)
     .replace(/\{\{\s*AREA\s*\}\}/gi, sample.area)
-    .replace(/\{\{\s*UPI\s*\}\}/gi, sample.upi)
+    .replace(/\s*\|\s*UPI:\s*\{\{\s*UPI\s*\}\}/gi, sample.upi ? ` | UPI: ${sample.upi}` : '')
+    .replace(/\{\{\s*UPI\s*\}\}/gi, sample.upi || 'Shared after approval')
     .replace(/\{\{\s*CODE\s*\}\}/gi, sample.code)
     .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
     .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, comm);
@@ -239,13 +257,12 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       if (!code) return;
       const list = referredShopsByCode[code] || [];
       totalShopsReferred += list.length;
-      paidReferred += list.filter((s) => {
-        const pid = String(s.plan || s.subscription?.plan || 'free').toLowerCase();
-        return pid !== 'free' && pid !== '';
-      }).length;
+      paidReferred += list.filter(
+        (s) => isCommissionEligibleShop(s) && !spamFlagsByShopId[s.id]
+      ).length;
     });
     return { total, completed, awaiting, totalShopsReferred, paidReferred };
-  }, [partners, referredShopsByCode]);
+  }, [partners, referredShopsByCode, spamFlagsByShopId]);
 
   const duplicateMatchesByShopId = useMemo(() => {
     const normalizePhoneKey = (raw: unknown): string => {
@@ -312,6 +329,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
           partnerPhone: partner.phone,
           partnerName: partner.name || 'Partner',
           partnerCode: partner.partnerCode || '',
+          partnerUpiId: partner.upiId || '',
           shopName: shop.name || 'Print Shop',
           planLabel,
         }),
@@ -742,7 +760,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
               <Users className="w-8 h-8 text-slate-300 mx-auto" />
               <p className="text-sm font-semibold text-slate-700">No partners yet</p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                When a printer technician clicks <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong> on WhatsApp, the bot asks for their Area, Name &amp; UPI ID, generates a unique 5-character code (2 letters + 3 digits), and lists them right here.
+                When a printer technician clicks <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong> on WhatsApp, the bot asks only for their Area &amp; Name, generates a unique 5-character code (2 letters + 3 digits), and asks for their UPI ID only after their ₹400 commission is approved.
               </p>
             </div>
           ) : (
@@ -764,10 +782,9 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                     const code = String(p.partnerCode || '').toUpperCase();
                     const refShops = code ? referredShopsByCode[code] || [] : [];
                     const shopCount = refShops.length;
-                    const paidCount = refShops.filter((s) => {
-                      const pid = String(s.plan || s.subscription?.plan || 'free').toLowerCase();
-                      return pid !== 'free' && pid !== '' && !spamFlagsByShopId[s.id];
-                    }).length;
+                    const paidCount = refShops.filter(
+                      (s) => isCommissionEligibleShop(s) && !spamFlagsByShopId[s.id]
+                    ).length;
                     const lockedCount = refShops.filter((s) => Boolean(spamFlagsByShopId[s.id])).length;
                     const dupCount = refShops.filter((s) => (duplicateMatchesByShopId[s.id]?.length || 0) > 0).length;
                     const isExpanded = expandedPartnerPhone === p.phone;
@@ -824,7 +841,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                 </button>
                               </div>
                             ) : (
-                              <span className="text-slate-400">—</span>
+                              <span className="text-[11px] text-slate-400 italic">Asked after approval</span>
                             )}
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
@@ -984,7 +1001,9 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                       <tbody className="divide-y divide-slate-100">
                                         {refShops.map((shop) => {
                                           const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
-                                          const isPaid = String(pid) !== 'free' && String(pid) !== '';
+                                          const planPrice = getShopPlanPrice(shop);
+                                          const isEligiblePaid = isCommissionEligibleShop(shop);
+                                          const isStarterPlan = pid === 'starter' || (pid !== 'free' && !isEligiblePaid && planPrice > 0);
                                           const planName = PARTNER_PLANS[pid]?.name || pid.toUpperCase();
                                           const trial = getFreeTrialStatus(shop);
                                           const remKey = `${p.phone}_${shop.id}_reminder`;
@@ -1039,17 +1058,21 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                               <td className="py-2.5 px-3">
                                                 <span
                                                   className={`inline-flex items-center px-2 py-0.5 rounded-md font-semibold border ${
-                                                    isPaid
+                                                    isEligiblePaid
                                                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                      : isStarterPlan
+                                                      ? 'bg-sky-50 text-sky-800 border-sky-200'
                                                       : 'bg-slate-100 text-slate-700 border-slate-200'
                                                   }`}
                                                 >
-                                                  {planName}
+                                                  {planName}{planPrice > 0 ? ` (₹${planPrice.toLocaleString('en-IN')})` : ''}
                                                 </span>
                                               </td>
                                               <td className="py-2.5 px-3">
-                                                {isPaid ? (
-                                                  <span className="text-emerald-700 font-semibold">Converted to Paid</span>
+                                                {isEligiblePaid ? (
+                                                  <span className="text-emerald-700 font-semibold">Converted to ₹499+</span>
+                                                ) : isStarterPlan ? (
+                                                  <span className="text-sky-700 font-semibold">Starter Plan (Below ₹499)</span>
                                                 ) : trial.isExpired ? (
                                                   <span className="text-rose-700 font-semibold">7-Day Trial Ended (Still Free)</span>
                                                 ) : (
@@ -1064,7 +1087,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                     <AlertTriangle className="w-3.5 h-3.5" />
                                                     Locked (Spam)
                                                   </span>
-                                                ) : isPaid ? (
+                                                ) : isEligiblePaid ? (
                                                   <div className="space-y-0.5">
                                                     <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
                                                       <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1077,42 +1100,18 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                       </p>
                                                     )}
                                                   </div>
+                                                ) : isStarterPlan ? (
+                                                  <div className="space-y-0.5">
+                                                    <span className="font-semibold text-slate-600">Not Eligible (₹{planPrice} plan)</span>
+                                                    <p className="text-[10px] text-slate-400">₹400 only on ₹499+ plans</p>
+                                                  </div>
                                                 ) : (
                                                   <span className="font-semibold text-amber-700">Waiting (Free plan)</span>
                                                 )}
                                               </td>
                                               <td className="py-2.5 px-3 text-right whitespace-nowrap">
                                                 <div className="inline-flex items-center gap-1.5">
-                                                  {!isPaid ? (
-                                                    <>
-                                                      <button
-                                                        type="button"
-                                                        disabled={sendingAlertKey === sigKey}
-                                                        onClick={() => void handleSendReferralAlert(p, shop, 'signup')}
-                                                        className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                                      >
-                                                        {sendingAlertKey === sigKey ? (
-                                                          <Loader2 className="w-3 h-3 animate-spin" />
-                                                        ) : (
-                                                          <Send className="w-3 h-3" />
-                                                        )}
-                                                        <span>Signup</span>
-                                                      </button>
-                                                      <button
-                                                        type="button"
-                                                        disabled={sendingAlertKey === remKey}
-                                                        onClick={() => void handleSendReferralAlert(p, shop, 'reminder')}
-                                                        className="px-2 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                                      >
-                                                        {sendingAlertKey === remKey ? (
-                                                          <Loader2 className="w-3 h-3 animate-spin" />
-                                                        ) : (
-                                                          <BellRing className="w-3 h-3" />
-                                                        )}
-                                                        <span>Remind ₹400</span>
-                                                      </button>
-                                                    </>
-                                                  ) : isSpamFlagged ? (
+                                                  {isSpamFlagged ? (
                                                     <button
                                                       type="button"
                                                       disabled={sendingAlertKey === lockKey}
@@ -1126,6 +1125,37 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                       )}
                                                       <span>{spamFlag.notifiedPartnerLocked ? 'Resend Locked Notice' : 'Send Locked Notice'}</span>
                                                     </button>
+                                                  ) : !isEligiblePaid ? (
+                                                    <>
+                                                      {!isStarterPlan && (
+                                                        <button
+                                                          type="button"
+                                                          disabled={sendingAlertKey === sigKey}
+                                                          onClick={() => void handleSendReferralAlert(p, shop, 'signup')}
+                                                          className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                        >
+                                                          {sendingAlertKey === sigKey ? (
+                                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                                          ) : (
+                                                            <Send className="w-3 h-3" />
+                                                          )}
+                                                          <span>Signup</span>
+                                                        </button>
+                                                      )}
+                                                      <button
+                                                        type="button"
+                                                        disabled={sendingAlertKey === remKey}
+                                                        onClick={() => void handleSendReferralAlert(p, shop, 'reminder')}
+                                                        className="px-2 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                      >
+                                                        {sendingAlertKey === remKey ? (
+                                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                                        ) : (
+                                                          <BellRing className="w-3 h-3" />
+                                                        )}
+                                                        <span>{isStarterPlan ? 'Remind Upgrade ₹499+' : 'Remind ₹400'}</span>
+                                                      </button>
+                                                    </>
                                                   ) : (
                                                     <button
                                                       type="button"
@@ -1191,7 +1221,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                   <div>
                     <h3 className="text-sm font-bold text-slate-900">PARTNER UP Two-Step Flow</h3>
                     <p className="text-xs text-slate-500 mt-1">
-                      Triggered when a technician taps the <strong>PARTNER UP</strong> button or replies <strong>PARTNER</strong>. Step 1 asks for Area, Name &amp; UPI ID. Step 2 generates a unique 5-char code (e.g. <span className="font-mono font-semibold">KL482</span>) and sends the setup video &amp; referral instructions.
+                      Triggered when a technician taps the <strong>PARTNER UP</strong> button or replies <strong>PARTNER</strong>. Step 1 asks only for Area &amp; Name (no UPI upfront). Step 2 generates a unique 5-char code (e.g. <span className="font-mono font-semibold">KL482</span>) and sends the setup video &amp; referral instructions. Their UPI ID is collected automatically only after their ₹400 commission is approved.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer">
@@ -1240,7 +1270,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                 </label>
 
                 <label className="block space-y-1.5">
-                  <span className="text-xs font-semibold text-slate-700">Step 1 — Ask Area, Name &amp; UPI ID</span>
+                  <span className="text-xs font-semibold text-slate-700">Step 1 — Ask Area &amp; Name (No UPI required yet)</span>
                   <textarea
                     rows={6}
                     value={config.partnerAskDetailsText}
@@ -1289,7 +1319,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                   {renderPreviewTemplate(config, {
                     name: 'Rahul Nair',
                     area: 'Kochi',
-                    upi: 'rahul@okicici',
+                    upi: '',
                     code: 'KL482',
                   })}
                 </div>

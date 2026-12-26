@@ -3117,8 +3117,11 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                   ? 'Business Plus Plan'
                   : 'Starter Plan';
 
-              if (existingShopDoc?.referralCode) {
-                await notifyPartnerOnReferralEvent('approved', { ...existingShopDoc, id: shopId }, planLabel).catch((e) => {
+              if (
+                existingShopDoc?.referralCode &&
+                isPlanEligibleForReferralCommission(planId, existingShopDoc)
+              ) {
+                await notifyPartnerOnReferralEvent('approved', { ...existingShopDoc, id: shopId, plan: planId }, planLabel).catch((e) => {
                   console.warn('[Razorpay Webhook] Partner referral alert error:', e?.message || e);
                 });
               }
@@ -3364,6 +3367,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return { price: safePrice, planName: 'Business Plus (VIP Support)', billingCycle: 'monthly', wantAutopay: true };
     }
     return null;
+  };
+
+  const REFERRAL_MIN_PLAN_PRICE = 499;
+  const isPlanEligibleForReferralCommission = (planId: string, shop?: any): boolean => {
+    const clean = String(planId || '').toLowerCase().trim();
+    if (!clean || clean === 'free' || clean === 'starter') return false;
+    const spec = getAuthoritativePlanPrice(clean, shop);
+    if (!spec) return false;
+    return Number(spec.price || 0) >= REFERRAL_MIN_PLAN_PRICE;
   };
 
   const WELCOME_COUPON_CODE = 'WELCOME199';
@@ -3853,9 +3865,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }),
       ];
 
-      if (existingShop?.referralCode && ['business', 'business_annual', 'business_plus', 'starter'].includes(planId)) {
+      if (existingShop?.referralCode && isPlanEligibleForReferralCommission(planId, existingShop)) {
         sideEffects.push(
-          notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch((e) => {
+          notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId, plan: planId }, planLabel, authToken).catch((e) => {
             console.warn('[Subscription] Partner referral WhatsApp alert error:', e?.message || e);
           })
         );
@@ -4006,8 +4018,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             : 'Starter Plan';
 
         if (alreadyValid) {
-          if (existingShop?.referralCode) {
-            await notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch(() => {});
+          if (existingShop?.referralCode && isPlanEligibleForReferralCommission(planId, existingShop)) {
+            await notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId, plan: planId }, planLabel, authToken).catch(() => {});
           }
           return res.json({
             success: true,
@@ -4077,9 +4089,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             periodEnd,
           }).catch(() => {}),
         ];
-        if (existingShop?.referralCode) {
+        if (existingShop?.referralCode && isPlanEligibleForReferralCommission(planId, existingShop)) {
           sideEffects.push(
-            notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch(() => {})
+            notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId, plan: planId }, planLabel, authToken).catch(() => {})
           );
         }
         await Promise.allSettled(sideEffects);
@@ -6852,6 +6864,14 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     const refCode = String(shop?.referralCode || '').trim().toUpperCase();
     if (!refCode || !shopId) return;
 
+    // ₹400 commission approval only applies to ₹499 or above plans (never Free or Starter ₹99)
+    if (eventType === 'approved') {
+      const shopPlanId = String(shop?.plan || shop?.subscription?.plan || '').toLowerCase().trim();
+      if (!isPlanEligibleForReferralCommission(shopPlanId, shop)) {
+        return;
+      }
+    }
+
     const dedupSet = eventType === 'signup' ? sentReferralSignupShops : sentReferralApprovedShops;
     const dedupKey = `${shopId}_${refCode}`;
     if (dedupSet.has(dedupKey)) return;
@@ -6939,10 +6959,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return;
     }
 
+    let partnerUpi = '';
+    if (eventType === 'approved') {
+      const memPartner = findPartnerByCode(refCode);
+      partnerUpi = String(memPartner?.upiId || '').trim();
+      if (!partnerUpi && partner.phone) {
+        const pDoc = await getFirestoreDoc('wa_partners', partner.phone, authToken).catch(() => null);
+        partnerUpi = String(pDoc?.upiId || '').trim();
+      }
+    }
+
     const body =
       eventType === 'signup'
         ? buildReferralSignupMessage(shopName, refCode)
-        : buildReferralApprovedMessage(shopName, refCode, planLabel || '₹499 Paid Plan');
+        : buildReferralApprovedMessage(shopName, refCode, planLabel || '₹499 Paid Plan', partnerUpi);
 
     dedupSet.add(dedupKey);
     const res = await sendReferralAlertMessage({
@@ -8216,15 +8246,36 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const templateName = String(body.templateName || '').trim().slice(0, 160);
       const templateLanguage = String(body.templateLanguage || 'en').trim().slice(0, 20) || 'en';
 
-      // Server-side safety check: never accidentally send ₹400 Approved for a flagged spam shop
-      if (type === 'approved' && shopId && /^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
-        const activeFlag = await getActiveSpamFlagForShop(spamGuardDeps, shopId);
-        if (activeFlag) {
-          return res.status(409).json({
+      // Server-side safety check: never send ₹400 Approved for a flagged spam shop or plans below ₹499
+      if (type === 'approved') {
+        if (shopId && /^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
+          const shopDoc = await getFirestoreDoc('shops', shopId, authToken).catch(() => null);
+          const shopPlanId = String(shopDoc?.plan || shopDoc?.subscription?.plan || 'free').toLowerCase().trim();
+          if (!isPlanEligibleForReferralCommission(shopPlanId, shopDoc)) {
+            return res.status(400).json({
+              success: false,
+              error: '₹400 referral commission only applies to ₹499 or above plans (Starter ₹99 is not eligible).',
+            });
+          }
+          const activeFlag = await getActiveSpamFlagForShop(spamGuardDeps, shopId);
+          if (activeFlag) {
+            return res.status(409).json({
+              success: false,
+              error: 'This shop is flagged in Spam Alerts. Clear it first if it is a false positive, or send the Locked notice.',
+            });
+          }
+        } else if (/starter|\b99\b|free/i.test(planLabel)) {
+          return res.status(400).json({
             success: false,
-            error: 'This shop is flagged in Spam Alerts. Clear it first if it is a false positive, or send the Locked notice.',
+            error: '₹400 referral commission only applies to ₹499 or above plans (Starter ₹99 is not eligible).',
           });
         }
+      }
+
+      let partnerUpiId = String(body.partnerUpiId || '').trim().slice(0, 160);
+      if (type === 'approved' && !partnerUpiId) {
+        const pDoc = await getFirestoreDoc('wa_partners', partnerPhone, authToken).catch(() => null);
+        partnerUpiId = String(pDoc?.upiId || '').trim().slice(0, 160);
       }
 
       const msgBody =
@@ -8233,7 +8284,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           : type === 'signup'
           ? buildReferralSignupMessage(shopName, partnerCode)
           : type === 'approved'
-          ? buildReferralApprovedMessage(shopName, partnerCode, planLabel)
+          ? buildReferralApprovedMessage(shopName, partnerCode, planLabel, partnerUpiId)
           : type === 'spam_locked'
           ? buildReferralSpamLockedMessage(shopName, partnerCode)
           : buildReferralFreeReminderMessage(shopName, partnerCode);
