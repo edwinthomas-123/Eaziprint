@@ -3,7 +3,7 @@ import { User } from 'firebase/auth';
 import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } from '../types';
 import { openRazorpayModal } from '../utils/razorpay';
 import {
-  Check, ArrowRight, ShieldCheck, Loader2, CheckCircle2
+  Check, ArrowRight, ShieldCheck, Loader2, CheckCircle2, RefreshCw
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
@@ -16,11 +16,18 @@ import {
 interface PartnerPlansDashboardViewProps {
   shop: Shop;
   user: User;
+  serverVerifiedPlan?: SubscriptionPlanId | null;
   onPlanUpdated?: () => void;
 }
 
-export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: PartnerPlansDashboardViewProps) {
+export function PartnerPlansDashboardView({
+  shop,
+  user,
+  serverVerifiedPlan,
+  onPlanUpdated,
+}: PartnerPlansDashboardViewProps) {
   const [upgradingPlan, setUpgradingPlan] = useState<string | null>(null);
+  const [syncingPlan, setSyncingPlan] = useState(false);
 
   if (!isShopVerifiedForPricing(shop, user?.email)) {
     return (
@@ -36,10 +43,56 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
     );
   }
 
-  const currentPlanId: SubscriptionPlanId = (shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+  const currentPlanId: SubscriptionPlanId =
+    serverVerifiedPlan || ((shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId);
   const currentPlan = PARTNER_PLANS[currentPlanId] || PARTNER_PLANS.free;
   const freeTrial = getFreeTrialStatus(shop);
   const welcomeOffer = getWelcomeOfferStatus(shop);
+
+  const handleSyncPaidPlan = async () => {
+    setSyncingPlan(true);
+    const toastId = toast.loading('Checking Razorpay for completed Autopay payments...');
+    try {
+      const token = await user.getIdToken();
+      let pendingSubId: string | undefined;
+      try {
+        pendingSubId = localStorage.getItem(`eaziprints_pending_sub_${shop.id}`) || undefined;
+      } catch (_) {}
+
+      const res = await fetch('/api/razorpay/reconcile-subscription', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          shopId: shop.id,
+          ...(pendingSubId ? { subscriptionId: pendingSubId } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not sync plan status right now.');
+      }
+
+      if (data.activated || data.alreadyActive) {
+        try {
+          localStorage.removeItem(`eaziprints_pending_sub_${shop.id}`);
+        } catch (_) {}
+        toast.success(data.message || 'Your paid plan is now active and verified!', { id: toastId, duration: 5000 });
+        onPlanUpdated?.();
+      } else {
+        toast(data.message || 'No completed paid subscription found yet. If you just paid, please wait 1 minute and try again.', {
+          id: toastId,
+          duration: 5000,
+        });
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to sync plan status.', { id: toastId });
+    } finally {
+      setSyncingPlan(false);
+    }
+  };
 
   const handleSelectPlan = async (planId: SubscriptionPlanId) => {
     if (currentPlanId === planId) {
@@ -105,6 +158,10 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
         );
       }
 
+      try {
+        localStorage.setItem(`eaziprints_pending_sub_${shop.id}`, data.subscriptionId);
+      } catch (_) {}
+
       toast.dismiss(toastId);
 
       const cycleLabel = data.billingCycle === 'yearly' ? 'yr' : 'mo';
@@ -157,6 +214,10 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
             if (!vRes.ok || !vData.success) {
               throw new Error(vData.error || 'Payment signature verification failed');
             }
+
+            try {
+              localStorage.removeItem(`eaziprints_pending_sub_${shop.id}`);
+            } catch (_) {}
 
             toast.success(
               vData.message || `Upgraded to ${PARTNER_PLANS[planId].name}!`,
@@ -217,19 +278,36 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
           </p>
         </div>
 
-        <div className="sm:text-right sm:pl-6 sm:border-l sm:border-slate-100 shrink-0">
-          <span className="text-xs text-slate-500 block">Order capacity</span>
-          <span className={`text-lg font-bold tabular-nums mt-0.5 block ${
-            currentPlanId === 'free' && freeTrial.isExpired ? 'text-amber-700' : 'text-slate-900'
-          }`}>
-            {currentPlanId === 'free'
-              ? freeTrial.isExpired
-                ? `${FREE_MONTHLY_ORDER_LIMIT} / month`
-                : `Unlimited · ${freeTrial.daysRemaining}d left`
-              : currentPlan.orderLimit === null
-              ? 'Unlimited'
-              : `${currentPlan.orderLimit} orders`}
-          </span>
+        <div className="sm:text-right sm:pl-6 sm:border-l sm:border-slate-100 shrink-0 flex flex-col sm:items-end gap-2">
+          <div>
+            <span className="text-xs text-slate-500 block">Order capacity</span>
+            <span className={`text-lg font-bold tabular-nums mt-0.5 block ${
+              currentPlanId === 'free' && freeTrial.isExpired ? 'text-amber-700' : 'text-slate-900'
+            }`}>
+              {currentPlanId === 'free'
+                ? freeTrial.isExpired
+                  ? `${FREE_MONTHLY_ORDER_LIMIT} / month`
+                  : `Unlimited · ${freeTrial.daysRemaining}d left`
+                : currentPlan.orderLimit === null
+                ? 'Unlimited'
+                : `${currentPlan.orderLimit} orders`}
+            </span>
+          </div>
+          {(currentPlanId === 'free' || syncingPlan) && (
+            <button
+              type="button"
+              onClick={handleSyncPaidPlan}
+              disabled={syncingPlan || upgradingPlan !== null}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 transition cursor-pointer disabled:opacity-60"
+            >
+              {syncingPlan ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{syncingPlan ? 'Syncing...' : 'Already paid? Sync Plan Status'}</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -36,6 +36,8 @@ export interface WaFirestoreHelpers {
   encodeValue: (val: any) => any;
   decodeDoc: (doc: any) => any;
   generateProof: (payload: string) => string;
+  encryptSecret?: (plaintext: string) => string;
+  decryptSecret?: (ciphertext: string) => string | null;
 }
 
 const FATAL_META_ERROR_CODES = new Set([
@@ -1771,7 +1773,78 @@ export async function upsertPartnerLookupDoc(
     },
     authToken
   );
+
+  // Also write a code-keyed HMAC lookup doc with AES-GCM encrypted phone so cold-start servers
+  // can notify referring partners immediately on signup & paid plan conversion without exposing PII.
+  if (fs.encryptSecret) {
+    try {
+      const codeLookupId = getPartnerCodeLookupId(fs, code);
+      const encryptedPhone = fs.encryptSecret(normalized).slice(0, 400);
+      if (codeLookupId && encryptedPhone) {
+        const codeProof = fs.generateProof(`wa_partner_code_rec:${codeLookupId}:${code}:${status}:${updatedAt}`);
+        await fs.updateDoc(
+          'wa_partner_lookup',
+          codeLookupId,
+          {
+            lookupId: codeLookupId,
+            partnerCode: code,
+            name: String(record.name || '').trim().slice(0, 120),
+            area: String(record.area || '').trim().slice(0, 140),
+            upiMasked,
+            encryptedPhone,
+            status,
+            serverProof: codeProof,
+            updatedAt,
+          },
+          authToken
+        );
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
   return Boolean(ok);
+}
+
+export function getPartnerCodeLookupId(fs: WaFirestoreHelpers, code: string): string {
+  const normalized = String(code || '').trim().toUpperCase();
+  if (!isValidPartnerCode(normalized)) return '';
+  return fs.generateProof(`wa_partner_code:${normalized}`);
+}
+
+export async function fetchPartnerByCodeFromLookup(
+  fs: WaFirestoreHelpers,
+  code: string
+): Promise<{
+  phone: string;
+  name: string;
+  area: string;
+  partnerCode: string;
+  status: 'active' | 'paused';
+} | null> {
+  if (!fs.decryptSecret) return null;
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (!isValidPartnerCode(cleanCode)) return null;
+  const codeLookupId = getPartnerCodeLookupId(fs, cleanCode);
+  if (!codeLookupId) return null;
+  try {
+    const docData = await fs.getDoc('wa_partner_lookup', codeLookupId);
+    if (!docData || docData.status === 'paused') return null;
+    if (typeof docData.encryptedPhone !== 'string' || !docData.encryptedPhone) return null;
+    const decrypted = fs.decryptSecret(docData.encryptedPhone);
+    const phone = normalizeWaPhone(decrypted);
+    if (!phone) return null;
+    return {
+      phone,
+      name: String(docData.name || '').trim().slice(0, 120),
+      area: String(docData.area || '').trim().slice(0, 140),
+      partnerCode: cleanCode,
+      status: docData.status === 'paused' ? 'paused' : 'active',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchPartnerLookupByPhone(

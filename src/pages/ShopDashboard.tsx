@@ -1,6 +1,6 @@
 import toast from 'react-hot-toast';
 import { User } from 'firebase/auth';
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc, getDocs, orderBy, limit, startAfter, documentId, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, signInWithGoogle, logOut } from '../firebase';
 import {
@@ -221,6 +221,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [shop, setShop] = useState<Shop | null>(null);
+  const [serverVerifiedPlan, setServerVerifiedPlan] = useState<SubscriptionPlanId | null>(null);
+  const autoReconciledShopRef = useRef<string>('');
   const [liveOrders, setLiveOrders] = useState<PrintOrder[]>([]);
   const [olderOrders, setOlderOrders] = useState<PrintOrder[]>([]);
   const [orders, setOrders] = useState<PrintOrder[]>([]);
@@ -332,6 +334,68 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     } catch (_) {}
     setAutoPrintedCount(0);
   }, [shop?.id]);
+
+  const refreshServerPlanStatus = useCallback(async (shopId?: string) => {
+    const targetId = shopId || shop?.id;
+    if (!targetId || !user) return;
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`/api/shops/${encodeURIComponent(targetId)}/plan-usage`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const verifiedPlan = String(data?.usage?.plan || '').toLowerCase();
+      if (verifiedPlan && verifiedPlan in PARTNER_PLANS) {
+        setServerVerifiedPlan(verifiedPlan as SubscriptionPlanId);
+      }
+    } catch (_) {}
+  }, [shop?.id, user]);
+
+  useEffect(() => {
+    if (!user || !shop?.id) return;
+    refreshServerPlanStatus(shop.id);
+  }, [user, shop?.id, shop?.plan, shop?.subscription?.serverProof, refreshServerPlanStatus]);
+
+  useEffect(() => {
+    if (!user || !shop?.id) return;
+    if (autoReconciledShopRef.current === shop.id) return;
+    const isCurrentlyFree =
+      (serverVerifiedPlan || (shop.plan || shop.subscription?.plan || 'free').toLowerCase()) === 'free';
+    if (!isCurrentlyFree) return;
+
+    let pendingSubId = '';
+    try {
+      pendingSubId = localStorage.getItem(`eaziprints_pending_sub_${shop.id}`) || '';
+    } catch (_) {}
+    if (!pendingSubId) return;
+
+    autoReconciledShopRef.current = shop.id;
+    (async () => {
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/razorpay/reconcile-subscription', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ shopId: shop.id, subscriptionId: pendingSubId }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.success && (data.activated || data.alreadyActive)) {
+          try {
+            localStorage.removeItem(`eaziprints_pending_sub_${shop.id}`);
+          } catch (_) {}
+          if (data.activated) {
+            toast.success(data.message || 'Your paid plan has been activated!', { duration: 5000 });
+          }
+          refreshServerPlanStatus(shop.id);
+        }
+      } catch (_) {}
+    })();
+  }, [user, shop?.id, shop?.plan, shop?.subscription?.plan, serverVerifiedPlan, refreshServerPlanStatus]);
 
   const printedOrderIdsRef = useRef<Set<string>>(
     new Set(
@@ -1811,7 +1875,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const todayTimeSavedLabel = formatTimeSaved(todayTimeSavedMinutes);
 
   // Plan limits: count ONLY successfully printed orders (never failed or unpaid attempts)
-  const activePlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
+  const activePlanId: SubscriptionPlanId =
+    serverVerifiedPlan || ((shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId);
   const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
   const freeTrial = getFreeTrialStatus(shop);
   const welcomeOffer = getWelcomeOfferStatus(shop);
@@ -3196,12 +3261,13 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       {/* TAB 6: PARTNER MEMBERSHIP PLANS (Only shown once admin verifies shop) */}
       {activeTab === 'plans' && shop && isVerifiedForPricing && (
         <div className="animate-fade-in">
-          <PartnerPlansDashboardView 
-            shop={shop} 
-            user={user} 
+          <PartnerPlansDashboardView
+            shop={shop}
+            user={user}
+            serverVerifiedPlan={serverVerifiedPlan}
             onPlanUpdated={() => {
-              // Automatically updates via onSnapshot
-            }} 
+              refreshServerPlanStatus(shop.id);
+            }}
           />
         </div>
       )}

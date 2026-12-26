@@ -195,6 +195,10 @@ export function Pricing({ user }: { user: User | null }) {
         );
       }
 
+      try {
+        localStorage.setItem(`eaziprints_pending_sub_${targetShopId}`, orderData.subscriptionId);
+      } catch (_) {}
+
       toast.dismiss(toastId);
 
       const cycleLabel = orderData.billingCycle === 'yearly' ? 'yr' : 'mo';
@@ -247,6 +251,10 @@ export function Pricing({ user }: { user: User | null }) {
             if (!verifyRes.ok || !verifyData.success) {
               throw new Error(verifyData.error || 'Payment signature verification failed');
             }
+
+            try {
+              localStorage.removeItem(`eaziprints_pending_sub_${targetShopId}`);
+            } catch (_) {}
 
             toast.success(
               verifyData.message || `${PARTNER_PLANS[planId].name} is now active!`,

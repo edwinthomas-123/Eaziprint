@@ -561,6 +561,7 @@
         "name": { "type": "string", "maxLength": 120 },
         "area": { "type": "string", "maxLength": 140 },
         "upiMasked": { "type": "string", "maxLength": 160 },
+        "encryptedPhone": { "type": "string", "maxLength": 400 },
         "status": { "type": "string", "enum": ["active", "paused"] },
         "serverProof": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "number" }

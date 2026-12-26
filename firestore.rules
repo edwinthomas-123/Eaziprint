@@ -73,11 +73,13 @@ service cloud.firestore {
         (
           'subscription' in incoming() &&
           incoming().subscription is map &&
+          incoming().subscription.plan == incoming().plan &&
+          incoming().subscription.status == 'active' &&
+          incoming().subscription.periodEnd is number &&
           incoming().subscription.serverProof is string &&
-          incoming().subscription.serverProof.size() == 64 &&
+          incoming().subscription.serverProof.matches('^[a-f0-9]{64}$') &&
           incoming().subscription.razorpayPaymentId is string &&
-          incoming().subscription.razorpayPaymentId.size() > 5 &&
-          incoming().subscription.razorpayPaymentId.size() <= 80
+          incoming().subscription.razorpayPaymentId.matches('^(pay_|sub_)[a-zA-Z0-9_]{6,64}$')
         )
       );
     }
@@ -543,7 +545,7 @@ service cloud.firestore {
     function isValidWaPartnerLookupPayload(data, lookupId) {
       return data.keys().hasAll(['lookupId', 'partnerCode', 'status', 'updatedAt']) &&
         data.keys().hasOnly([
-          'lookupId', 'partnerCode', 'name', 'area', 'upiMasked', 'status', 'serverProof', 'updatedAt'
+          'lookupId', 'partnerCode', 'name', 'area', 'upiMasked', 'encryptedPhone', 'status', 'serverProof', 'updatedAt'
         ]) &&
         lookupId.matches('^[a-f0-9]{64}$') &&
         data.lookupId is string && data.lookupId == lookupId &&
@@ -551,6 +553,7 @@ service cloud.firestore {
         (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
         (!('area' in data) || (data.area is string && data.area.size() <= 140)) &&
         (!('upiMasked' in data) || (data.upiMasked is string && data.upiMasked.size() <= 160)) &&
+        (!('encryptedPhone' in data) || (data.encryptedPhone is string && data.encryptedPhone.size() <= 400)) &&
         data.status is string && data.status in ['active', 'paused'] &&
         (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
         data.updatedAt is number;
@@ -713,13 +716,7 @@ service cloud.firestore {
             (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription', 'updatedAt']) &&
             incoming().plan in ['starter', 'business', 'business_annual', 'business_plus'] &&
-            'subscription' in incoming() &&
-            incoming().subscription is map &&
-            incoming().subscription.serverProof is string &&
-            incoming().subscription.serverProof.size() == 64 &&
-            incoming().subscription.razorpayPaymentId is string &&
-            incoming().subscription.razorpayPaymentId.size() > 5 &&
-            incoming().subscription.razorpayPaymentId.size() <= 80
+            hasValidPaidPlanProof()
           ) || (
             !isAuthenticated() &&
             (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
@@ -1059,8 +1056,7 @@ service cloud.firestore {
           (
             incoming().shopId == request.auth.uid ||
             get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerId == request.auth.uid
-          ) &&
-          get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.get('whatsappVerified', false) == true
+          )
         )
       );
       allow update: if isValidId(requestId) && isValidSettlementRequestPayload(incoming()) && isSuperAdmin();

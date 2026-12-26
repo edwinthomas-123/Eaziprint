@@ -71,6 +71,7 @@ import {
   buildReferralSpamLockedMessage,
   upsertPartnerLookupDoc,
   deletePartnerLookupDoc,
+  fetchPartnerByCodeFromLookup,
 } from './serverWhatsAppService.js';
 import {
   processAgentHostMeta,
@@ -256,16 +257,100 @@ function signSubscriptionProof(shopId: string, plan: string, periodEnd: number, 
     .digest('hex');
 }
 
-function verifySubscriptionProof(shopId: string, sub: any): boolean {
-  if (!sub || typeof sub.serverProof !== 'string' || sub.serverProof.length !== 64) {
+function verifySubscriptionProof(shopId: string, sub: any, expectedPlan?: string): boolean {
+  if (!sub || typeof sub.serverProof !== 'string' || !/^[a-f0-9]{64}$/.test(sub.serverProof)) {
     return false;
   }
   const plan = String(sub.plan || '').toLowerCase();
+  if (expectedPlan && plan !== String(expectedPlan).toLowerCase()) return false;
   const periodEnd = Number(sub.periodEnd || 0);
   const ref = String(sub.razorpayPaymentId || (sub.adminGranted ? 'ADMIN_GRANT' : ''));
   if (!plan || !periodEnd || !ref) return false;
   const expected = signSubscriptionProof(shopId, plan, periodEnd, ref);
   return timingSafeEqualStr(sub.serverProof, expected);
+}
+
+const PARTNER_PHONE_ENC_KEY = crypto
+  .createHash('sha256')
+  .update(`eaziprints-partner-enc|${SERVER_PROOF_SECRET}`)
+  .digest();
+
+function encryptWaSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', PARTNER_PHONE_ENC_KEY, iv);
+  const enc = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}.${tag.toString('hex')}.${enc.toString('hex')}`;
+}
+
+function decryptWaSecret(ciphertext: string): string | null {
+  try {
+    const parts = String(ciphertext || '').split('.');
+    if (parts.length !== 3) return null;
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const enc = Buffer.from(parts[2], 'hex');
+    if (iv.length !== 12 || tag.length !== 16 || !enc.length) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', PARTNER_PHONE_ENC_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function getSubPaymentClaimDocId(paymentId: string): string {
+  const safe = String(paymentId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  return `subpay_${safe}`;
+}
+
+async function getSubscriptionPaymentClaimShopId(paymentId: string): Promise<string | null> {
+  const docId = getSubPaymentClaimDocId(paymentId);
+  if (!paymentId || docId === 'subpay_') return null;
+  try {
+    const existing = await getFirestoreDoc('processed_webhooks', docId);
+    if (!existing) return null;
+    const evt = String(existing.event || '');
+    if (evt.startsWith('subpay:')) {
+      return evt.slice('subpay:'.length).trim() || null;
+    }
+    return '__claimed__';
+  } catch {
+    return null;
+  }
+}
+
+async function recordSubscriptionPaymentClaim(paymentId: string, shopId: string): Promise<void> {
+  const docId = getSubPaymentClaimDocId(paymentId);
+  if (!paymentId || docId === 'subpay_') return;
+  usedSubscriptionPaymentIds.add(paymentId);
+  await updateFirestoreDoc('processed_webhooks', docId, {
+    eventId: docId,
+    event: `subpay:${String(shopId || '').trim()}`.slice(0, 80),
+    processedAt: Date.now(),
+    serverProof: signServerRecordProof('subpay', `${docId}:${shopId}`),
+  }).catch(() => {});
+}
+
+async function writeVerifiedShopPlanUpdate(params: {
+  shopId: string;
+  planId: string;
+  subscription: Record<string, any>;
+  authToken?: string;
+}): Promise<any | null> {
+  const payload = {
+    plan: params.planId,
+    subscription: params.subscription,
+    updatedAt: Date.now(),
+  };
+  let saved = params.authToken
+    ? await updateFirestoreDoc('shops', params.shopId, payload, params.authToken)
+    : null;
+  if (!saved) {
+    // Fallback to server-proof unauthenticated branch (strictly validated by firestore.rules hasValidPaidPlanProof)
+    saved = await updateFirestoreDoc('shops', params.shopId, payload);
+  }
+  return saved;
 }
 
 function signServerRecordProof(kind: string, id: string): string {
@@ -2145,21 +2230,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         ? (rawPlan as any)
         : 'free';
 
-    // Strict paid-plan enforcement: prevent expired or tampered paid subscriptions from unlocking benefits
+    // Strict paid-plan enforcement: prevent expired, mismatched, or tampered paid subscriptions from unlocking benefits.
+    // ONLY cryptographically signed serverProof records issued by our backend are trusted.
     if (plan !== 'free') {
       const sub = shop.subscription;
+      const subPlan = String(sub?.plan || '').toLowerCase();
       const periodEndMs = Number(sub?.periodEnd || 0);
       const graceMs = sub?.autopay ? 3 * 24 * 60 * 60 * 1000 : 0;
-      const isExpired = periodEndMs > 0 && now > periodEndMs + graceMs;
-      const isInactive = sub?.status && sub.status !== 'active';
+      const isExpired = !periodEndMs || now > periodEndMs + graceMs;
+      const isInactive = !sub || sub.status !== 'active';
+      const hasPlanMismatch = subPlan !== plan;
+      const hasValidServerProof = verifySubscriptionProof(shopId, sub, plan);
 
-      // Verify cryptographic proof whenever present, or require valid payment/admin provenance
-      const hasValidServerProof = verifySubscriptionProof(shopId, sub);
-      const hasLegacyProvenance =
-        !sub?.serverProof &&
-        Boolean(sub?.razorpayPaymentId || sub?.adminGranted || sub?.subscriptionId);
-
-      if (isExpired || isInactive || (!hasValidServerProof && !hasLegacyProvenance)) {
+      if (isExpired || isInactive || hasPlanMismatch || !hasValidServerProof) {
         plan = 'free';
       }
     }
@@ -2928,78 +3011,129 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const notes = paymentEntity?.notes || subEntity?.notes || {};
 
       // 3. Handle Events
-      if (event === 'subscription.charged') {
-        const shopId = subEntity?.notes?.shopId || notes.shopId;
-        const planId = (subEntity?.notes?.planId || notes.planId || '').toLowerCase();
+      if (event === 'subscription.charged' || event === 'subscription.activated' || event === 'subscription.authenticated') {
+        const shopId = String(subEntity?.notes?.shopId || notes.shopId || '').trim();
+        const planId = String(subEntity?.notes?.planId || notes.planId || '').toLowerCase().trim();
         if (shopId && subEntity && ['starter', 'business', 'business_annual', 'business_plus'].includes(planId)) {
+          const existingShopDoc = await getFirestoreDoc('shops', shopId);
+          const existingSub = existingShopDoc?.subscription || {};
           const now = Date.now();
           const isAnnual = planId === 'business_annual';
           const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
-          const payRef = paymentEntity?.id || subEntity.id;
-          const existingShopDoc = await getFirestoreDoc('shops', shopId);
-          const existingSub = existingShopDoc?.subscription || {};
-          const wasIntroOffer = Boolean(
-            existingSub.introOfferUsed ||
-              subEntity?.notes?.introOffer === 'true' ||
-              String(subEntity?.notes?.couponCode || existingSub.couponCode || '').toUpperCase() === 'WELCOME199'
-          );
-          await updateFirestoreDoc('shops', shopId, {
-            plan: planId,
-            subscription: {
-              plan: planId,
-              billingCycle: isAnnual ? 'yearly' : 'monthly',
-              autopay: true,
-              subscriptionId: subEntity.id,
-              periodStart: now,
-              periodEnd,
-              nextBillingAt: periodEnd,
-              updatedAt: now,
-              lastChargedAt: now,
-              status: 'active',
-              razorpayPaymentId: payRef,
-              razorpaySubscriptionId: subEntity.id,
-              ...(wasIntroOffer
-                ? {
-                    introOfferUsed: true,
-                    couponCode: 'WELCOME199',
-                    introOfferPrice: 199,
-                    regularRenewalPrice: 499,
-                  }
-                : {}),
-              serverProof: signSubscriptionProof(shopId, planId, periodEnd, payRef),
+
+          // For activated/authenticated events without payment entity, verify a real paid invoice exists on Razorpay first
+          let verifiedPaymentId = paymentEntity?.id ? String(paymentEntity.id) : '';
+          let verifiedAmountPaise = Number(paymentEntity?.amount || 0);
+          if (!verifiedPaymentId && event !== 'subscription.charged') {
+            try {
+              const rzpClient = getPlatformRazorpayClient();
+              const invList: any = await rzpClient.invoices.all({ subscription_id: subEntity.id, count: 10 });
+              const paidInv = Array.isArray(invList?.items)
+                ? invList.items.find((inv: any) => inv?.status === 'paid' && Number(inv?.amount_paid || 0) > 0)
+                : null;
+              if (paidInv) {
+                verifiedPaymentId = String(paidInv.payment_id || subEntity.id);
+                verifiedAmountPaise = Number(paidInv.amount_paid || 0);
+              }
+            } catch (invErr: any) {
+              console.warn(`[Razorpay Webhook] Could not verify invoices for ${subEntity.id}:`, invErr?.message);
             }
-          });
-          if (paymentEntity) {
-            await logPaymentAudit({
-              orderId: subEntity.id,
-              shopId,
-              razorpayOrderId: subEntity.id,
-              razorpayPaymentId: paymentEntity.id,
-              amount: (paymentEntity.amount || 0) / 100,
-              currency: paymentEntity.currency || 'INR',
-              paymentStatus: 'PAID',
-              source: 'subscription_plan',
-              planId
-            });
           }
-          console.log(`[Razorpay Webhook] Autopay renewal processed for shop ${shopId} (${planId}).`);
-          const wasFreeBefore = String(existingShopDoc?.plan || existingSub?.plan || 'free').toLowerCase() === 'free';
-          if (wasFreeBefore && existingShopDoc?.referralCode) {
-            void notifyPartnerOnReferralEvent('approved', existingShopDoc, planId === 'business_annual' ? '₹4,999 Yearly Plan' : planId === 'business' ? '₹499 Paid Plan' : `${planId.toUpperCase()} Plan`).catch(() => {});
-          }
-          getFirestoreDoc('shops', shopId)
-            .then((shopDoc) =>
-              sendPartnerSubscriptionConfirmationEmail({
-                shop: shopDoc || { id: shopId, name: 'Partner Print Shop' },
+
+          const payRef = verifiedPaymentId || (event === 'subscription.charged' ? String(subEntity.id) : '');
+          if (!payRef) {
+            console.log(`[Razorpay Webhook] ${event} for ${subEntity.id} has no paid invoice yet — awaiting subscription.charged.`);
+          } else {
+            const expectedSpec = getAuthoritativePlanPrice(planId, existingShopDoc);
+            const wasIntroOffer = Boolean(
+              existingSub.introOfferUsed ||
+                subEntity?.notes?.introOffer === 'true' ||
+                String(subEntity?.notes?.couponCode || existingSub.couponCode || '').toUpperCase() === 'WELCOME199'
+            );
+            const minExpectedPaise = expectedSpec
+              ? Math.round((wasIntroOffer && planId === 'business' ? WELCOME_FIRST_MONTH_PRICE : expectedSpec.price) * 100)
+              : 0;
+
+            if (verifiedAmountPaise > 0 && minExpectedPaise > 0 && verifiedAmountPaise < minExpectedPaise) {
+              console.warn(`[Razorpay Webhook] Rejected underpaid ${planId} for shop ${shopId}: got ${verifiedAmountPaise}, need ${minExpectedPaise}`);
+            } else {
+              const saved = await writeVerifiedShopPlanUpdate({
+                shopId,
                 planId,
-                amount: Number(paymentEntity?.amount || 0) / 100,
+                subscription: {
+                  plan: planId,
+                  billingCycle: isAnnual ? 'yearly' : 'monthly',
+                  autopay: true,
+                  subscriptionId: subEntity.id,
+                  periodStart: now,
+                  periodEnd,
+                  nextBillingAt: periodEnd,
+                  updatedAt: now,
+                  lastChargedAt: now,
+                  status: 'active',
+                  razorpayPaymentId: payRef,
+                  razorpaySubscriptionId: subEntity.id,
+                  ...(wasIntroOffer
+                    ? {
+                        introOfferUsed: true,
+                        couponCode: 'WELCOME199',
+                        introOfferPrice: 199,
+                        regularRenewalPrice: 499,
+                      }
+                    : {}),
+                  serverProof: signSubscriptionProof(shopId, planId, periodEnd, payRef),
+                },
+              });
+
+              if (!saved) {
+                console.error(`[Razorpay Webhook] Failed to write paid plan ${planId} for shop ${shopId} — returning 500 for retry.`);
+                return res.status(500).json({ error: 'Database update failed; please retry webhook.' });
+              }
+
+              await recordSubscriptionPaymentClaim(payRef, shopId);
+
+              if (paymentEntity) {
+                await logPaymentAudit({
+                  orderId: subEntity.id,
+                  shopId,
+                  razorpayOrderId: subEntity.id,
+                  razorpayPaymentId: paymentEntity.id,
+                  amount: (paymentEntity.amount || 0) / 100,
+                  currency: paymentEntity.currency || 'INR',
+                  paymentStatus: 'PAID',
+                  source: 'subscription_plan',
+                  planId,
+                });
+              }
+
+              console.log(`[Razorpay Webhook] Autopay ${event} activated for shop ${shopId} (${planId}).`);
+
+              const planLabel =
+                planId === 'business_annual'
+                  ? '₹4,999 Yearly Plan'
+                  : planId === 'business'
+                  ? '₹499 Paid Plan'
+                  : planId === 'business_plus'
+                  ? 'Business Plus Plan'
+                  : 'Starter Plan';
+
+              if (existingShopDoc?.referralCode) {
+                await notifyPartnerOnReferralEvent('approved', { ...existingShopDoc, id: shopId }, planLabel).catch((e) => {
+                  console.warn('[Razorpay Webhook] Partner referral alert error:', e?.message || e);
+                });
+              }
+
+              await sendPartnerSubscriptionConfirmationEmail({
+                shop: saved || existingShopDoc || { id: shopId, name: 'Partner Print Shop' },
+                planId,
+                amount: (verifiedAmountPaise || Number(paymentEntity?.amount || 0)) / 100,
                 isAutopay: true,
-                isRenewal: true,
+                isRenewal: event === 'subscription.charged' && String(existingShopDoc?.plan || 'free').toLowerCase() !== 'free',
                 transactionId: payRef,
                 periodEnd,
-              })
-            )
-            .catch(() => {});
+              }).catch(() => {});
+            }
+          }
         }
       } else if (event === 'payment.captured' || event === 'order.paid') {
         // A. SaaS Subscription Plan Activation
@@ -3532,9 +3666,23 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'Invalid subscription plan selected' });
       }
 
-      // Replay protection: prevent reusing one payment ID across multiple shops/upgrades
-      if (usedSubscriptionPaymentIds.has(razorpay_payment_id)) {
-        return res.status(409).json({ error: 'This payment has already been redeemed for a subscription.' });
+      // Durable replay protection across serverless restarts: prevent reusing one payment ID across shops
+      const existingClaimShopId = await getSubscriptionPaymentClaimShopId(razorpay_payment_id);
+      if (existingClaimShopId && existingClaimShopId !== shopId) {
+        return res.status(409).json({ error: 'This payment has already been redeemed by another shop account.' });
+      }
+      if (
+        (existingClaimShopId === shopId || usedSubscriptionPaymentIds.has(razorpay_payment_id)) &&
+        String(existingShop?.plan || '').toLowerCase() === String(planId).toLowerCase() &&
+        verifySubscriptionProof(shopId, existingShop?.subscription, planId)
+      ) {
+        return res.json({
+          success: true,
+          alreadyActivated: true,
+          message: `Your ${planSpec.planName} is already active!`,
+          planId,
+          autopay: true,
+        });
       }
 
       if (!razorpay_subscription_id) {
@@ -3555,10 +3703,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(400).json({ error: 'Autopay subscription signature verification failed' });
       }
 
-      // 2. Fetch payment directly from Razorpay API to confirm capture, order binding & exact plan amount
+      // 2. Fetch payment directly from Razorpay API to confirm capture, currency, order binding & exact plan amount
       const payment = await rzpClient.payments.fetch(razorpay_payment_id);
       if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
         return res.status(400).json({ error: `Payment not captured. Current status: ${payment?.status}` });
+      }
+      if (payment.currency && String(payment.currency).toUpperCase() !== 'INR') {
+        return res.status(400).json({ error: 'Invalid payment currency. Expected INR.' });
       }
 
       if (razorpay_order_id && payment.order_id && payment.order_id !== razorpay_order_id) {
@@ -3584,7 +3735,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         if (rzpSub?.notes?.shopId && rzpSub.notes.shopId !== shopId) {
           return res.status(403).json({ error: 'Subscription belongs to a different shop account.' });
         }
-        if (rzpSub?.notes?.planId && rzpSub.notes.planId !== planId) {
+        if (rzpSub?.notes?.planId && String(rzpSub.notes.planId).toLowerCase() !== String(planId).toLowerCase()) {
           return res.status(400).json({ error: 'Subscription was created for a different plan.' });
         }
         if (
@@ -3612,32 +3763,32 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (payment.notes?.shopId && payment.notes.shopId !== shopId) {
         return res.status(403).json({ error: 'Payment belongs to a different shop account.' });
       }
-      if (payment.notes?.planId && payment.notes.planId !== planId) {
+      if (payment.notes?.planId && String(payment.notes.planId).toLowerCase() !== String(planId).toLowerCase()) {
         return res.status(400).json({ error: 'Payment was created for a different subscription plan.' });
       }
-
-      usedSubscriptionPaymentIds.add(razorpay_payment_id);
 
       const isAutopay = true;
       const isAnnual = planId === 'business_annual';
       const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
       const preserveIntroUsed = serverConfirmedIntroOffer || Boolean(existingShop?.subscription?.introOfferUsed);
 
-      const updateData: any = {
-        plan: planId,
+      const saved = await writeVerifiedShopPlanUpdate({
+        shopId,
+        planId,
+        authToken,
         subscription: {
           plan: planId,
           billingCycle: isAnnual ? 'yearly' : 'monthly',
           autopay: isAutopay,
-          subscriptionId: razorpay_subscription_id || null,
+          subscriptionId: razorpay_subscription_id,
           periodStart: now,
           periodEnd,
-          nextBillingAt: isAutopay ? periodEnd : null,
+          nextBillingAt: periodEnd,
           updatedAt: now,
           status: 'active',
           razorpayPaymentId: razorpay_payment_id,
-          razorpayOrderId: razorpay_order_id || null,
-          razorpaySubscriptionId: razorpay_subscription_id || null,
+          ...(razorpay_order_id ? { razorpayOrderId: razorpay_order_id } : {}),
+          razorpaySubscriptionId: razorpay_subscription_id,
           ...(preserveIntroUsed
             ? {
                 introOfferUsed: true,
@@ -3649,13 +3800,16 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               }
             : {}),
           serverProof: signSubscriptionProof(shopId, planId, periodEnd, razorpay_payment_id),
-        }
-      };
-
-      const saved = await updateFirestoreDoc('shops', shopId, updateData, authToken);
+        },
+      });
       if (!saved) {
-        return res.status(500).json({ error: 'Payment verified, but failed to activate subscription. Please contact support.' });
+        return res.status(500).json({
+          error: 'Payment verified, but database update failed. Please tap "Sync Paid Plan" in Dashboard → Plans to activate immediately.'
+        });
       }
+
+      // Only claim the payment ID AFTER Firestore write succeeds so retries never hit a false 409 lock!
+      await recordSubscriptionPaymentClaim(razorpay_payment_id, shopId);
 
       // Audit confirmed subscription payment
       await logPaymentAudit({
@@ -3676,30 +3830,37 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         `IntroOffer: ${serverConfirmedIntroOffer ? WELCOME_COUPON_CODE : 'NO'} | Autopay: ${isAutopay ? 'ENABLED' : 'MANUAL'}`
       );
 
-      // Trigger automated partner welcome email to shop owner & admin
-      sendPartnerSubscriptionConfirmationEmail({
-        shop: existingShop || { id: shopId, name: 'Partner Print Shop' },
-        planId,
-        amount: Number(payment.amount || 0) / 100,
-        isAutopay,
-        transactionId: razorpay_payment_id,
-        periodEnd
-      }).catch((mailErr) => {
-        console.error('[Subscription] Error sending partner welcome email:', mailErr);
-      });
+      // Await partner WhatsApp referral alert & email BEFORE returning so serverless runtimes never freeze mid-send
+      const planLabel =
+        planId === 'business_annual'
+          ? '₹4,999 Yearly Plan'
+          : planId === 'business'
+          ? '₹499 Paid Plan'
+          : planId === 'business_plus'
+          ? 'Business Plus Plan'
+          : 'Starter Plan';
 
-      // Notify referring partner on WhatsApp that their ₹400 commission is approved!
+      const sideEffects: Promise<any>[] = [
+        sendPartnerSubscriptionConfirmationEmail({
+          shop: saved || existingShop || { id: shopId, name: 'Partner Print Shop' },
+          planId,
+          amount: Number(payment.amount || 0) / 100,
+          isAutopay,
+          transactionId: razorpay_payment_id,
+          periodEnd,
+        }).catch((mailErr) => {
+          console.error('[Subscription] Error sending partner welcome email:', mailErr);
+        }),
+      ];
+
       if (existingShop?.referralCode && ['business', 'business_annual', 'business_plus', 'starter'].includes(planId)) {
-        const planLabel =
-          planId === 'business_annual'
-            ? '₹4,999 Yearly Plan'
-            : planId === 'business'
-            ? '₹499 Paid Plan'
-            : planId === 'business_plus'
-            ? 'Business Plus Plan'
-            : 'Starter Plan';
-        void notifyPartnerOnReferralEvent('approved', existingShop, planLabel, authToken).catch(() => {});
+        sideEffects.push(
+          notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch((e) => {
+            console.warn('[Subscription] Partner referral WhatsApp alert error:', e?.message || e);
+          })
+        );
       }
+      await Promise.allSettled(sideEffects);
 
       res.json({
         success: true,
@@ -3715,6 +3876,232 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     } catch (err: any) {
       console.error('Verify Razorpay subscription error:', err);
       res.status(500).json({ error: err.message || 'Failed to verify subscription' });
+    }
+  });
+
+  // Server-authoritative Razorpay Subscription Reconciler:
+  // Recovers any paid Autopay subscription (e.g. mobile UPI app switch / closed tab / prior DB glitch)
+  // STRICTLY by verifying real paid invoices directly against Razorpay's API. Zero spoofing possible.
+  app.post('/api/razorpay/reconcile-subscription', async (req, res) => {
+    try {
+      const shopId = String(req.body?.shopId || '').trim();
+      const requestedSubId = String(req.body?.subscriptionId || '').trim();
+      if (!shopId || !/^[a-zA-Z0-9_-]{1,128}$/.test(shopId)) {
+        return res.status(400).json({ success: false, error: 'Valid shopId is required.' });
+      }
+
+      const authCheck = await verifyShopOwnerAuth(req, shopId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
+      }
+      const existingShop = authCheck.shop;
+      const authToken = authCheck.authToken;
+
+      const rzpClient = getPlatformRazorpayClient();
+      const candidateSubs: any[] = [];
+      const seenSubIds = new Set<string>();
+
+      const pushCandidate = (sub: any) => {
+        if (!sub || !sub.id || seenSubIds.has(sub.id)) return;
+        if (String(sub?.notes?.shopId || '').trim() !== shopId) return;
+        seenSubIds.add(sub.id);
+        candidateSubs.push(sub);
+      };
+
+      // 1. Check explicitly requested subscription ID first
+      if (requestedSubId && /^sub_[a-zA-Z0-9_]{6,64}$/.test(requestedSubId)) {
+        try {
+          const directSub = await rzpClient.subscriptions.fetch(requestedSubId);
+          pushCandidate(directSub);
+        } catch {}
+      }
+
+      // 2. Scan recent subscriptions on the platform Razorpay account strictly matching this shopId
+      try {
+        const listRes: any = await rzpClient.subscriptions.all({ count: 50 });
+        if (Array.isArray(listRes?.items)) {
+          for (const s of listRes.items) {
+            pushCandidate(s);
+          }
+        }
+      } catch (listErr: any) {
+        console.warn('[Reconcile Sub] Could not list Razorpay subscriptions:', listErr?.message);
+      }
+
+      // Sort newest first so the latest paid subscription wins
+      candidateSubs.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+
+      const allowedSubStatuses = new Set(['authenticated', 'active', 'pending', 'charged', 'completed']);
+      const now = Date.now();
+
+      for (const sub of candidateSubs) {
+        const status = String(sub.status || '').toLowerCase();
+        if (!allowedSubStatuses.has(status)) continue;
+
+        const planId = String(sub?.notes?.planId || '').toLowerCase().trim();
+        const planSpec = getAuthoritativePlanPrice(planId, existingShop);
+        if (!planSpec) continue;
+
+        // Confirm real paid money via Razorpay Invoices API
+        let paidPaymentId = '';
+        let paidAmountPaise = 0;
+        let paidAtMs = now;
+        try {
+          const invList: any = await rzpClient.invoices.all({ subscription_id: sub.id, count: 10 });
+          const paidInvoices = Array.isArray(invList?.items)
+            ? invList.items
+                .filter(
+                  (inv: any) =>
+                    inv?.status === 'paid' &&
+                    String(inv?.currency || 'INR').toUpperCase() === 'INR' &&
+                    Number(inv?.amount_paid || 0) > 0
+                )
+                .sort((a: any, b: any) => Number(b.paid_at || b.created_at || 0) - Number(a.paid_at || a.created_at || 0))
+            : [];
+          if (paidInvoices.length > 0) {
+            const latestInv = paidInvoices[0];
+            paidPaymentId = String(latestInv.payment_id || sub.id);
+            paidAmountPaise = Number(latestInv.amount_paid || 0);
+            if (latestInv.paid_at) {
+              paidAtMs = Number(latestInv.paid_at) * 1000;
+            }
+          }
+        } catch (invErr: any) {
+          console.warn(`[Reconcile Sub] Invoice check failed for ${sub.id}:`, invErr?.message);
+          continue;
+        }
+
+        if (!paidPaymentId) continue;
+
+        const wasIntroOffer = Boolean(
+          planId === 'business' &&
+            (sub?.notes?.introOffer === 'true' ||
+              String(sub?.notes?.couponCode || '').toUpperCase() === WELCOME_COUPON_CODE)
+        );
+        const expectedPrice = wasIntroOffer ? WELCOME_FIRST_MONTH_PRICE : planSpec.price;
+        const expectedPaise = Math.round(expectedPrice * 100);
+        if (paidAmountPaise < expectedPaise) continue;
+
+        // Anti-cross-shop replay check
+        const claimedBy = await getSubscriptionPaymentClaimShopId(paidPaymentId);
+        if (claimedBy && claimedBy !== shopId) continue;
+
+        const isAnnual = planId === 'business_annual';
+        const periodEnd = paidAtMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+        if (now > periodEnd + 3 * 24 * 60 * 60 * 1000) continue; // Ignore expired past cycles
+
+        // Already correctly activated with valid proof? Just ensure referral alert was delivered & return success!
+        const alreadyValid =
+          String(existingShop?.plan || '').toLowerCase() === planId &&
+          verifySubscriptionProof(shopId, existingShop?.subscription, planId) &&
+          Number(existingShop?.subscription?.periodEnd || 0) >= periodEnd - 60_000;
+
+        const planLabel =
+          planId === 'business_annual'
+            ? '₹4,999 Yearly Plan'
+            : planId === 'business'
+            ? '₹499 Paid Plan'
+            : planId === 'business_plus'
+            ? 'Business Plus Plan'
+            : 'Starter Plan';
+
+        if (alreadyValid) {
+          if (existingShop?.referralCode) {
+            await notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch(() => {});
+          }
+          return res.json({
+            success: true,
+            activated: false,
+            alreadyActive: true,
+            planId,
+            message: `${planSpec.planName} is active and verified.`,
+          });
+        }
+
+        const saved = await writeVerifiedShopPlanUpdate({
+          shopId,
+          planId,
+          authToken,
+          subscription: {
+            plan: planId,
+            billingCycle: isAnnual ? 'yearly' : 'monthly',
+            autopay: true,
+            subscriptionId: sub.id,
+            periodStart: paidAtMs,
+            periodEnd,
+            nextBillingAt: periodEnd,
+            updatedAt: now,
+            lastChargedAt: paidAtMs,
+            status: 'active',
+            razorpayPaymentId: paidPaymentId,
+            razorpaySubscriptionId: sub.id,
+            ...(wasIntroOffer || existingShop?.subscription?.introOfferUsed
+              ? {
+                  introOfferUsed: true,
+                  couponCode: WELCOME_COUPON_CODE,
+                  introOfferPrice: WELCOME_FIRST_MONTH_PRICE,
+                  regularRenewalPrice: WELCOME_REGULAR_PRICE,
+                }
+              : {}),
+            serverProof: signSubscriptionProof(shopId, planId, periodEnd, paidPaymentId),
+          },
+        });
+
+        if (!saved) {
+          return res.status(500).json({
+            success: false,
+            error: 'Verified your payment on Razorpay, but could not update Firestore. Please try again in a moment.',
+          });
+        }
+
+        await recordSubscriptionPaymentClaim(paidPaymentId, shopId);
+        await logPaymentAudit({
+          orderId: sub.id,
+          shopId,
+          razorpayOrderId: sub.id,
+          razorpayPaymentId: paidPaymentId,
+          amount: paidAmountPaise / 100,
+          currency: 'INR',
+          paymentStatus: 'PAID',
+          source: 'subscription_plan',
+          planId,
+        });
+
+        const sideEffects: Promise<any>[] = [
+          sendPartnerSubscriptionConfirmationEmail({
+            shop: saved || existingShop || { id: shopId, name: 'Partner Print Shop' },
+            planId,
+            amount: paidAmountPaise / 100,
+            isAutopay: true,
+            transactionId: paidPaymentId,
+            periodEnd,
+          }).catch(() => {}),
+        ];
+        if (existingShop?.referralCode) {
+          sideEffects.push(
+            notifyPartnerOnReferralEvent('approved', { ...existingShop, id: shopId }, planLabel, authToken).catch(() => {})
+          );
+        }
+        await Promise.allSettled(sideEffects);
+
+        return res.json({
+          success: true,
+          activated: true,
+          planId,
+          subscriptionId: sub.id,
+          razorpayPaymentId: paidPaymentId,
+          message: `${planSpec.planName} payment verified with Razorpay and activated!`,
+        });
+      }
+
+      return res.json({
+        success: true,
+        activated: false,
+        message: 'No active paid Autopay subscription was found on Razorpay for this shop yet.',
+      });
+    } catch (err: any) {
+      console.error('Reconcile Razorpay subscription error:', err);
+      res.status(500).json({ success: false, error: err?.message || 'Could not sync subscription status.' });
     }
   });
 
@@ -6367,6 +6754,47 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       : await sendWhatsAppTextMessage({ to: phone, body: params.body, previewUrl: true });
 
     if (!sendRes.ok) {
+      // Log failed attempt into wa_conversations so admin can immediately spot & retry delivery issues
+      const fsHelpers = getWaFirestoreHelpers();
+      const failedAt = Date.now();
+      const failMsgId = sanitizeWaMessageId(`ref_fail_${failedAt}`);
+      const failErr = String(sendRes.errorMessage || 'WhatsApp delivery failed').slice(0, 380);
+      await upsertConversationWithIncrement({
+        fs: fsHelpers,
+        phone,
+        authToken: params.authToken,
+        fields: {
+          phone,
+          ...(params.partnerName ? { contactName: String(params.partnerName).slice(0, 120) } : {}),
+          shopName: String(params.shopName).slice(0, 160),
+          status: 'open',
+          lastMessageText: params.body.slice(0, 480),
+          lastMessageType: templateName ? 'template' : 'text',
+          lastMessageDirection: 'out',
+          lastMessageStatus: 'failed',
+          lastMessageAt: failedAt,
+          updatedAt: failedAt,
+        },
+      }).catch(() => {});
+      await fsHelpers
+        .updateDoc(
+          `wa_conversations/${phone}/messages`,
+          failMsgId,
+          {
+            id: failMsgId,
+            phone,
+            direction: 'out',
+            type: templateName ? 'template' : 'text',
+            body: params.body,
+            ...(templateName ? { templateName, templateLanguage } : {}),
+            status: 'failed',
+            errorMessage: failErr,
+            sentBy: params.sentBy,
+            timestamp: failedAt,
+          },
+          params.authToken
+        )
+        .catch(() => {});
       return { ok: false, error: sendRes.errorMessage || 'WhatsApp delivery failed' };
     }
 
@@ -6428,8 +6856,46 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     const dedupKey = `${shopId}_${refCode}`;
     if (dedupSet.has(dedupKey)) return;
 
+    // Durable cross-instance deduplication in Firestore so webhook + verify + reconcile never double-send
+    const dedupHash = crypto
+      .createHmac('sha256', SERVER_PROOF_SECRET)
+      .update(`ref_${eventType}|${shopId}|${refCode}`)
+      .digest('hex')
+      .slice(0, 40);
+    const dedupDocId = `ref_${eventType}_${dedupHash}`;
+    try {
+      const existingSent = await getFirestoreDoc('processed_webhooks', dedupDocId);
+      if (existingSent) {
+        dedupSet.add(dedupKey);
+        return;
+      }
+    } catch {}
+
+    const markReferralAlertSent = async () => {
+      dedupSet.add(dedupKey);
+      await updateFirestoreDoc('processed_webhooks', dedupDocId, {
+        eventId: dedupDocId,
+        event: `referral_${eventType}`,
+        processedAt: Date.now(),
+        serverProof: signServerRecordProof('ref_alert', dedupDocId),
+      }).catch(() => {});
+    };
+
     const shopName = String(shop?.name || 'New Print Shop').trim().slice(0, 120);
-    const partner = findPartnerByCode(refCode);
+    // Look up partner in memory first, then fall back to HMAC-keyed Firestore lookup (works on cold starts!)
+    let partner: { phone?: string; name?: string } | null = findPartnerByCode(refCode);
+    if (!partner?.phone) {
+      partner = await fetchPartnerByCodeFromLookup(getWaFirestoreHelpers(), refCode);
+      if (partner?.phone) {
+        syncPartnerRecordInMemory({
+          phone: partner.phone,
+          name: partner.name || 'Partner',
+          partnerCode: refCode,
+          step: 'completed',
+          status: 'active',
+        });
+      }
+    }
 
     // On payment conversion, silently check if this shop was flagged as a spam/duplicate account.
     // Never reveal how it was detected — send only a generic locked-referral message.
@@ -6451,7 +6917,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
             authToken,
           });
           notifiedLocked = Boolean(lockedRes.ok);
-          if (!lockedRes.ok) {
+          if (lockedRes.ok) {
+            await markReferralAlertSent();
+          } else {
             dedupSet.delete(dedupKey);
             console.warn(`[Referral WA] spam-locked alert failed for partner ${targetPhone}:`, lockedRes.error);
           }
@@ -6466,7 +6934,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
     }
 
-    if (!partner?.phone) return;
+    if (!partner?.phone) {
+      console.warn(`[Referral WA] Could not find active partner for referral code "${refCode}" (shop ${shopId}). Open Admin → Partners tab once to sync code lookup.`);
+      return;
+    }
 
     const body =
       eventType === 'signup'
@@ -6482,7 +6953,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       sentBy: eventType === 'signup' ? 'Referral Signup Bot' : 'Referral Approved Bot',
       authToken,
     });
-    if (!res.ok) {
+    if (res.ok) {
+      await markReferralAlertSent();
+      console.log(`[Referral WA] Sent ${eventType} alert for ${shopName} (${refCode}) to partner ${partner.phone}.`);
+    } else {
       dedupSet.delete(dedupKey);
       console.warn(`[Referral WA] ${eventType} alert failed for partner ${partner.phone}:`, res.error);
     }
@@ -6517,9 +6991,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       sentRegistrationEmails.set(verified.uid, Date.now());
-      // Send WhatsApp referral congratulation message to referring partner immediately
+      // Send WhatsApp referral congratulation message to referring partner immediately (awaited for serverless)
       if (shop.referralCode) {
-        void notifyPartnerOnReferralEvent('signup', { ...shop, id: verified.uid }, undefined, token).catch(() => {});
+        await notifyPartnerOnReferralEvent('signup', { ...shop, id: verified.uid }, undefined, token).catch(() => {});
       }
       const result = await sendShopRegisteredEmail({
         shop,
@@ -6726,6 +7200,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     decodeDoc: decodeFirestoreDoc,
     generateProof: (payload: string) =>
       crypto.createHmac('sha256', SERVER_PROOF_SECRET).update(payload).digest('hex'),
+    encryptSecret: encryptWaSecret,
+    decryptSecret: decryptWaSecret,
   });
 
   app.get('/api/admin/whatsapp/status', async (_req, res) => {
