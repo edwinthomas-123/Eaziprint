@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { User } from 'firebase/auth';
 import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } from '../types';
 import { openRazorpayModal } from '../utils/razorpay';
-import { WhatsAppVerifyModal } from './WhatsAppVerifyModal';
 import {
   Check, ArrowRight, ShieldCheck, Loader2, CheckCircle2
 } from 'lucide-react';
@@ -22,11 +21,6 @@ interface PartnerPlansDashboardViewProps {
 
 export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: PartnerPlansDashboardViewProps) {
   const [upgradingPlan, setUpgradingPlan] = useState<string | null>(null);
-  const [showVerifyModal, setShowVerifyModal] = useState(false);
-  const [pendingPlanAfterVerify, setPendingPlanAfterVerify] = useState<SubscriptionPlanId | null>(null);
-  const [locallyVerified, setLocallyVerified] = useState(false);
-
-  const isWaVerified = Boolean(shop.whatsappVerified || locallyVerified);
 
   if (!isShopVerifiedForPricing(shop, user?.email)) {
     return (
@@ -47,15 +41,9 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
   const freeTrial = getFreeTrialStatus(shop);
   const welcomeOffer = getWelcomeOfferStatus(shop);
 
-  const handleSelectPlan = async (planId: SubscriptionPlanId, skipWaCheck = false) => {
+  const handleSelectPlan = async (planId: SubscriptionPlanId) => {
     if (currentPlanId === planId) {
       toast.success(`You are currently on the ${PARTNER_PLANS[planId].name} plan!`);
-      return;
-    }
-
-    if (planId !== 'free' && !skipWaCheck && !isWaVerified) {
-      setPendingPlanAfterVerify(planId);
-      setShowVerifyModal(true);
       return;
     }
 
@@ -111,13 +99,6 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
       });
 
       const data = await res.json();
-      if (data?.code === 'WHATSAPP_VERIFICATION_REQUIRED') {
-        toast.dismiss(toastId);
-        setUpgradingPlan(null);
-        setPendingPlanAfterVerify(planId);
-        setShowVerifyModal(true);
-        return;
-      }
       if (!res.ok || !data.success || !data.subscriptionId || !data.autopay) {
         throw new Error(
           data.error || 'Autopay mandate is required for all paid plans, but could not be initialized. Please try again.'
@@ -477,26 +458,6 @@ export function PartnerPlansDashboardView({ shop, user, onPlanUpdated }: Partner
         <span>Instant activation · No payment gateway keys needed for your shop.</span>
         <span>Earnings settle to your UPI ID every Sunday.</span>
       </div>
-
-      <WhatsAppVerifyModal
-        open={showVerifyModal}
-        shop={shop}
-        shopId={shop.id}
-        purpose="plan"
-        onClose={() => {
-          setShowVerifyModal(false);
-          setPendingPlanAfterVerify(null);
-        }}
-        onVerified={() => {
-          setLocallyVerified(true);
-          setShowVerifyModal(false);
-          const next = pendingPlanAfterVerify;
-          setPendingPlanAfterVerify(null);
-          if (next) {
-            void handleSelectPlan(next, true);
-          }
-        }}
-      />
     </div>
   );
 }

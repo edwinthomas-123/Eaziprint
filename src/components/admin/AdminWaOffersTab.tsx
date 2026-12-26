@@ -202,8 +202,8 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
   const classifiedShops = useMemo(() => {
     return shops.map((s) => {
       const expiryMs = getShopExpiryMs(s);
-      const waPhone = normalizeWaPhoneClient(s.whatsappPhone || (s.whatsappVerified ? s.phone : ''));
-      const verified = Boolean(s.whatsappVerified && waPhone);
+      const waPhone = normalizeWaPhoneClient(s.whatsappPhone || s.phone);
+      const verified = Boolean(waPhone);
       const optedOut = Boolean(waPhone && optOutPhones.has(waPhone));
       const paid = isPaidShop(s);
       const diffMs = expiryMs ? expiryMs - nowMs : null;
@@ -295,7 +295,7 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
     singleId?: string
   ) => {
     if (targets.length === 0) {
-      toast.error('Select at least one verified, opted-in shop.');
+      toast.error('Select at least one opted-in shop with a phone number.');
       return;
     }
     if (singleId) setSendingSingleId(singleId);
@@ -524,7 +524,7 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
 
         <div className="flex items-center gap-3 text-xs text-slate-600 tabular-nums">
           <span>
-            Verified shops: <strong className="text-slate-900">{counts.verifiedCount}</strong>
+            Shops with number: <strong className="text-slate-900">{counts.verifiedCount}</strong>
           </span>
           <span className="text-slate-300">|</span>
           <span>
@@ -692,7 +692,7 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
                 onClick={toggleSelectAllVisible}
                 className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
               >
-                Select / Deselect all verified
+                Select / Deselect all with number
               </button>
             </div>
 
@@ -741,7 +741,7 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
                                 <span>+{c.waPhone}</span>
                               </span>
                             ) : (
-                              <span className="text-amber-700 font-medium">Not Verified</span>
+                              <span className="text-amber-700 font-medium">No Number</span>
                             )}
                             {c.optedOut && (
                               <span className="ml-2 text-[10px] font-semibold text-rose-600">STOP</span>
@@ -832,8 +832,8 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white outline-none focus:border-slate-400"
                 >
                   <option value="active_partners">All Active Partners</option>
-                  <option value="verified_shops">All Verified Shops</option>
-                  <option value="both">Both Verified Shops &amp; Partners</option>
+                  <option value="verified_shops">All Shops with Number</option>
+                  <option value="both">Both Shops &amp; Partners</option>
                   <option value="paid_shops">Paid Plan Shops Only</option>
                   <option value="free_shops">Free Plan Shops Only</option>
                   <option value="expiring_soon">Expiring Soon (≤ 3 Days)</option>

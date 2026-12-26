@@ -29,7 +29,6 @@ import {
   getNextSundayLabel,
   getOrderSettlementBreakdown,
 } from '../utils/pricingAdjustment';
-import { WhatsAppVerifyModal } from './WhatsAppVerifyModal';
 
 interface ShopSettlementsPanelProps {
   shop: Shop | null;
@@ -48,12 +47,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [submittingRequest, setSubmittingRequest] = useState(false);
   const [justInitiatedNotice, setJustInitiatedNotice] = useState(false);
-  const [showVerifyModal, setShowVerifyModal] = useState(false);
-  const [resumeSettlementAfterVerify, setResumeSettlementAfterVerify] = useState(false);
-  const [locallyVerifiedPhone, setLocallyVerifiedPhone] = useState('');
-
-  const isWaVerified = Boolean(shop?.whatsappVerified || locallyVerifiedPhone);
-  const verifiedWaDisplay = locallyVerifiedPhone || shop?.whatsappPhone || shop?.phone || '';
 
   useEffect(() => {
     setUpiId(sanitizeUpi(shop?.upiId || ''));
@@ -147,11 +140,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
       toast.success('Your request is already initiated and will be credited within 24 hours.');
       return;
     }
-    if (!isWaVerified) {
-      setResumeSettlementAfterVerify(true);
-      setShowVerifyModal(true);
-      return;
-    }
     if (!shop?.upiId?.trim() || !shop?.upiName?.trim()) {
       toast.error('Please save your Payout UPI ID and Registered Name below before requesting a settlement.');
       return;
@@ -166,12 +154,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
   };
 
   const handleConfirmEarlySettlement = async () => {
-    if (!isWaVerified) {
-      setShowRequestModal(false);
-      setResumeSettlementAfterVerify(true);
-      setShowVerifyModal(true);
-      return;
-    }
     if (!canRequestEarly || submittingRequest) return;
     const currentUid = auth.currentUser?.uid || shop?.ownerId || shopId;
     if (!currentUid) {
@@ -280,60 +262,6 @@ export function ShopSettlementsPanel({ shop, shopId, orders }: ShopSettlementsPa
 
   return (
     <div className="space-y-6">
-      <WhatsAppVerifyModal
-        open={showVerifyModal}
-        shop={shop}
-        shopId={shopId}
-        purpose="settlement"
-        onClose={() => {
-          setShowVerifyModal(false);
-          setResumeSettlementAfterVerify(false);
-        }}
-        onVerified={(phone) => {
-          setLocallyVerifiedPhone(phone || 'verified');
-          setShowVerifyModal(false);
-          if (resumeSettlementAfterVerify) {
-            setResumeSettlementAfterVerify(false);
-            if (shop?.upiId?.trim() && shop?.upiName?.trim() && summary.pendingAmount > EXPRESS_SETTLEMENT_FEE_INR && !activePendingRequest) {
-              setShowRequestModal(true);
-            }
-          }
-        }}
-      />
-
-      {/* WhatsApp Verification Status Strip */}
-      {!isWaVerified ? (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-xs text-amber-950">
-            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-bold">Verify your WhatsApp number for settlements</p>
-              <p className="text-amber-900/90 mt-0.5">
-                Send your shop verification message to <strong>9048639020</strong> on WhatsApp to unlock payouts and receive instant transfer alerts.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setResumeSettlementAfterVerify(false);
-              setShowVerifyModal(true);
-            }}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 cursor-pointer whitespace-nowrap"
-          >
-            Verify on WhatsApp
-          </button>
-        </div>
-      ) : (
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-900">
-          <div className="flex items-center gap-2 font-semibold">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>WhatsApp Verified{verifiedWaDisplay && verifiedWaDisplay !== 'verified' ? ` (+${verifiedWaDisplay})` : ''}</span>
-          </div>
-          <span className="text-[11px] text-emerald-700">Ready for payouts &amp; reminders</span>
-        </div>
-      )}
-
       {/* Early Settlement Confirmation Modal (Free Next Sunday vs ₹5 Express Notice) */}
       {showRequestModal && (
         <div

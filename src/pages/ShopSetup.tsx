@@ -50,6 +50,7 @@ import {
 } from '../utils/shopMediaUpload';
 import { LOCAL_AGENT_URL, getRelayDocId, RELAY_ONLINE_TIMEOUT_MS } from '../utils/printerConnectorScripts';
 import { parseRelayPrinters } from '../utils/printDispatch';
+import { normalizeWaPhoneClient } from '../utils/whatsappUtils';
 
 const DEFAULT_PRICING = {
   bwBase: 2,
@@ -613,6 +614,11 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       toast.error('Please enter your print shop name.');
       return;
     }
+    const normalizedPhone = normalizeWaPhoneClient(cleanPhone);
+    if (!normalizedPhone) {
+      toast.error('Please enter a valid WhatsApp / mobile number (e.g. 9876543210).');
+      return;
+    }
     if (!cleanAddress) {
       toast.error('Please enter your full shop address.');
       return;
@@ -670,7 +676,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
     const shopData: Record<string, any> = {
       name: cleanName,
-      ...(cleanPhone ? { phone: cleanPhone } : {}),
+      phone: normalizedPhone,
       email: user.email || '',
       address: cleanAddress,
       city: cleanCity,
@@ -868,8 +874,24 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                     onChange={(e) => setName(e.target.value)}
                     className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    WhatsApp / Mobile Number <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    inputMode="tel"
+                    maxLength={18}
+                    placeholder="e.g. 9876543210"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    className="w-full px-4 py-2.5 bg-slate-50/50 border border-slate-200 rounded-xl focus:bg-white focus:ring-3 focus:ring-indigo-500/15 focus:border-indigo-500 outline-none text-sm font-semibold text-slate-800 transition shadow-2xs"
+                  />
                   <p className="text-[11px] text-slate-500 mt-1.5">
-                    No phone number needed to get started — you&apos;ll verify your WhatsApp number only when purchasing a plan or requesting a settlement.
+                    Used for payout updates, plan reminders, and shop contact — no verification message needed.
                   </p>
                 </div>
 

@@ -3334,15 +3334,6 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
 
-      // Require verified WhatsApp number before purchasing any paid plan
-      if (!existingShop?.whatsappVerified) {
-        return res.status(403).json({
-          success: false,
-          code: 'WHATSAPP_VERIFICATION_REQUIRED',
-          error: 'Please verify your WhatsApp number before purchasing a plan.',
-        });
-      }
-
       // Ensure live Razorpay credentials exist before starting checkout
       const rzpClient = getPlatformRazorpayClient();
       const { keyId: platformKeyId } = getPlatformRazorpayCredentials();
