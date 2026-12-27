@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
   AlertTriangle,
@@ -55,6 +55,7 @@ import { getFreeTrialStatus } from '../../utils/pricingAdjustment';
 
 interface Props {
   getAdminHeaders: () => Promise<Record<string, string>>;
+  spamFlags?: SpamFlagRecordClient[];
 }
 
 type InnerView = 'directory' | 'partner_flow' | 'enquiry_rules';
@@ -128,7 +129,7 @@ function renderPreviewTemplate(
   return hasRefLink ? rendered : `${rendered}\n\n🔗 *Your Referral Link:* ${refLink}`;
 }
 
-export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
+export function AdminWaPartnersTab({ getAdminHeaders, spamFlags }: Props) {
   const [innerView, setInnerView] = useState<InnerView>('directory');
   const [partners, setPartners] = useState<WaPartnerRecord[]>([]);
   const [shopRefCounts, setShopRefCounts] = useState<Record<string, number>>({});
@@ -172,8 +173,8 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     setLoading(true);
     try {
       const [partnerSnap, shopSnap] = await Promise.all([
-        getDocs(query(collection(db, 'wa_partners'), orderBy('updatedAt', 'desc'), limit(1000))),
-        getDocs(query(collection(db, 'shops'), limit(2000))).catch(() => null),
+        getDocs(query(collection(db, 'wa_partners'), orderBy('updatedAt', 'desc'), limit(500))),
+        getDocs(query(collection(db, 'shops'), limit(1000))).catch(() => null),
       ]);
 
       const rows: WaPartnerRecord[] = partnerSnap.docs.map((d) => ({
@@ -238,13 +239,26 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     }
   }, [getAdminHeaders]);
 
+  const didInitialLoadRef = useRef(false);
   useEffect(() => {
+    if (didInitialLoadRef.current) return;
+    didInitialLoadRef.current = true;
     loadPartnersAndShops();
     loadAutomationConfig();
   }, [loadPartnersAndShops, loadAutomationConfig]);
 
   useEffect(() => {
-    const q = query(collection(db, 'spam_account_flags'), limit(300));
+    if (Array.isArray(spamFlags)) {
+      const map: Record<string, SpamFlagRecordClient> = {};
+      spamFlags.forEach((rec) => {
+        if (rec?.shopId && rec.status !== 'cleared') {
+          map[rec.shopId] = rec;
+        }
+      });
+      setSpamFlagsByShopId(map);
+      return;
+    }
+    const q = query(collection(db, 'spam_account_flags'), limit(200));
     const unsub = onSnapshot(
       q,
       (snap) => {
@@ -260,7 +274,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       () => {}
     );
     return () => unsub();
-  }, []);
+  }, [spamFlags]);
 
   const copyText = (text: string, id: string) => {
     navigator.clipboard.writeText(text).then(() => {

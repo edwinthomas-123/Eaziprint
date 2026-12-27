@@ -956,8 +956,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     if (!hasRecentPending) return;
 
     const runReconcile = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const now = Date.now();
-      if (now - lastReconcileAtRef.current < 14_000) return;
+      if (now - lastReconcileAtRef.current < 28_000) return;
       lastReconcileAtRef.current = now;
       try {
         const idToken = await user.getIdToken();
@@ -974,7 +975,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     void runReconcile();
     const timer = setInterval(() => {
       void runReconcile();
-    }, 15_000);
+    }, 30_000);
     return () => clearInterval(timer);
   }, [user, shop?.id, orders]);
 
@@ -1280,7 +1281,10 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     };
 
     pollLocalHardware();
-    const interval = setInterval(pollLocalHardware, 10000);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      pollLocalHardware();
+    }, 15_000);
     return () => {
       isMounted = false;
       clearInterval(interval);

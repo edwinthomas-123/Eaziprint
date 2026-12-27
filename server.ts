@@ -7825,10 +7825,19 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
   });
 
+  let waAutomationFetchedAt = 0;
+  const WA_AUTOMATION_CACHE_TTL_MS = 60 * 1000;
+  const syncedPartnerLookupSigs = new Map<string, string>();
+
   app.get('/api/admin/whatsapp/automation', async (req: any, res) => {
     try {
+      const now = Date.now();
+      if (waAutomationFetchedAt && now - waAutomationFetchedAt < WA_AUTOMATION_CACHE_TTL_MS) {
+        return res.json({ success: true, config: getAutoReplyConfig() });
+      }
       const fsHelpers = getWaFirestoreHelpers();
       const docData = await fsHelpers.getDoc('wa_business_settings', 'default', req.authToken);
+      waAutomationFetchedAt = now;
       if (docData) {
         const merged = setAutoReplyConfig(docData);
         return res.json({ success: true, config: merged });
@@ -7844,6 +7853,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const updated = setAutoReplyConfig(req.body || {});
       const fsHelpers = getWaFirestoreHelpers();
       await fsHelpers.updateDoc('wa_business_settings', 'default', updated, req.authToken);
+      waAutomationFetchedAt = Date.now();
       res.json({ success: true, config: updated });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to save automation settings' });
@@ -7881,17 +7891,30 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         });
       }
       const totalKnown = registerKnownPartnerCodes(codes);
-      // Backfill HMAC-keyed lookup docs so restarts never allow existing partners to register twice
+      // Backfill HMAC-keyed lookup docs ONLY when partner details actually changed (saves write quota)
       const fsHelpers = getWaFirestoreHelpers();
       const authToken = req.authToken as string | undefined;
-      const completedToBackfill = partners.filter(
-        (p: any) =>
-          p &&
-          typeof p === 'object' &&
-          normalizeWaPhone(p.phone) &&
-          typeof p.partnerCode === 'string' &&
-          isValidPartnerCode(p.partnerCode)
-      );
+      const completedToBackfill = partners.filter((p: any) => {
+        if (
+          !p ||
+          typeof p !== 'object' ||
+          !normalizeWaPhone(p.phone) ||
+          typeof p.partnerCode !== 'string' ||
+          !isValidPartnerCode(p.partnerCode)
+        ) {
+          return false;
+        }
+        const phone = normalizeWaPhone(p.phone);
+        const code = String(p.partnerCode).trim().toUpperCase();
+        const name = typeof p.name === 'string' ? p.name : '';
+        const area = typeof p.area === 'string' ? p.area : '';
+        const upiId = typeof p.upiId === 'string' ? p.upiId : '';
+        const status = p.status === 'paused' ? 'paused' : 'active';
+        const sig = `${phone}|${code}|${name}|${area}|${upiId}|${status}`;
+        if (syncedPartnerLookupSigs.get(phone) === sig) return false;
+        syncedPartnerLookupSigs.set(phone, sig);
+        return true;
+      });
       if (completedToBackfill.length > 0) {
         Promise.allSettled(
           completedToBackfill.slice(0, 500).map((p: any) =>
@@ -7907,11 +7930,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                 updatedAt: Number(p.updatedAt) || Date.now(),
               },
               authToken
-            )
+            ).catch((err) => {
+              const phone = normalizeWaPhone(p.phone);
+              if (phone) syncedPartnerLookupSigs.delete(phone);
+              throw err;
+            })
           )
         ).catch(() => {});
       }
-      res.json({ success: true, totalKnown });
+      res.json({ success: true, totalKnown, upserted: completedToBackfill.length });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to sync partner codes' });
     }
@@ -9057,8 +9084,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   if (!isServerless) {
     const partnerFollowupTimer = setInterval(() => {
+      if (getAllPartnersInMemory().length === 0) return;
       void runPartner23hFollowups().catch(() => {});
-    }, 15 * 60 * 1000);
+    }, 60 * 60 * 1000);
     partnerFollowupTimer.unref?.();
 
     const sessionCleanupTimer = setInterval(() => {

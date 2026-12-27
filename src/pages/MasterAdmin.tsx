@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { 
   ShieldCheck, Building2, Package, Users, DollarSign, Store, 
@@ -302,11 +302,15 @@ export function MasterAdmin({ user }: { user: User | null }) {
     }
   };
 
-  const getAdminHeaders = async () => {
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  const getAdminHeaders = useCallback(async () => {
     let token = '';
     try {
-      if (user) {
-        token = await user.getIdToken();
+      const currentUser = userRef.current;
+      if (currentUser) {
+        token = await currentUser.getIdToken();
       }
     } catch (e) {
       console.warn('Could not retrieve auth token:', e);
@@ -315,7 +319,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
       'Content-Type': 'application/json',
       ...(token ? { 'Authorization': `Bearer ${token}` } : {})
     };
-  };
+  }, []);
 
   const triggerAdminMailEvent = async (payload: Record<string, any>) => {
     try {
@@ -2687,6 +2691,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
         <AdminWhatsAppCenter
           userEmail={user?.email || ''}
           getAdminHeaders={getAdminHeaders}
+          spamFlags={spamFlags}
         />
       )}
 

@@ -262,12 +262,12 @@ export async function trackPageView(pathname: string): Promise<void> {
     const isQrScan = pageKey === 'upload_qr';
     const { visitorTag, isNewSession, isNewVisitor } = getOrCreateVisitorSession();
 
-    // Prevent double counting identical route reloads in React StrictMode/effects within 5s
+    // Prevent repeated writes for identical routes within 60s (avoids React StrictMode & tab bounce inflation)
     const lastKey = `${pathname}`;
     const rawVisited = sessionStorage.getItem(S_VISITED_PATHS_KEY);
     const visitedMap: Record<string, number> = rawVisited ? JSON.parse(rawVisited) : {};
     const now = Date.now();
-    if (!isNewSession && visitedMap[lastKey] && now - visitedMap[lastKey] < 5000) {
+    if (!isNewSession && visitedMap[lastKey] && now - visitedMap[lastKey] < 60000) {
       return;
     }
     visitedMap[lastKey] = now;

@@ -41,22 +41,47 @@ import { sanitizeImageUrlForFirestore } from '../utils/imageUtils';
 const PUBLIC_CART_KEY = 'eaziprints_public_store_cart_v2';
 const PARTNER_CART_KEY = 'eaziprints_partner_store_cart_v2';
 
-// In-memory fallback cache to ensure instant loading & offline resilience
+// In-memory fallback cache + TTL cache to minimize Firestore reads while staying fresh on edits
+const STORE_CACHE_TTL_MS = 5 * 60 * 1000;
 let localProductsCache: StoreProduct[] = [...DEMO_STORE_PRODUCTS];
 let localCategoriesCache: StoreCategory[] = [...DEFAULT_STORE_CATEGORIES];
 let localSuppliersCache: StoreSupplier[] = [...DEFAULT_STORE_SUPPLIERS];
+let categoriesFetchedAt = 0;
+let suppliersFetchedAt = 0;
+let productsFetchedAt = 0;
+let categoriesInFlight: Promise<StoreCategory[]> | null = null;
+let suppliersInFlight: Promise<StoreSupplier[]> | null = null;
+let productsInFlight: Promise<StoreProduct[]> | null = null;
+
+function invalidateStoreCatalogCache(scope: 'all' | 'categories' | 'suppliers' | 'products' = 'all') {
+  if (scope === 'all' || scope === 'categories') categoriesFetchedAt = 0;
+  if (scope === 'all' || scope === 'suppliers') suppliersFetchedAt = 0;
+  if (scope === 'all' || scope === 'products') productsFetchedAt = 0;
+}
 
 export const storeService = {
   // --- Categories ---
   async getCategories(targetStore?: 'PUBLIC_STORE' | 'PARTNER_STORE'): Promise<StoreCategory[]> {
-    try {
-      const snap = await getDocs(query(collection(db, 'store_categories'), limit(100)));
-      if (!snap.empty) {
-        const categories = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreCategory));
-        localCategoriesCache = categories.sort((a, b) => (a.order || 0) - (b.order || 0));
+    const now = Date.now();
+    if (!categoriesFetchedAt || now - categoriesFetchedAt > STORE_CACHE_TTL_MS) {
+      if (!categoriesInFlight) {
+        categoriesInFlight = (async () => {
+          try {
+            const snap = await getDocs(query(collection(db, 'store_categories'), limit(100)));
+            if (!snap.empty) {
+              const categories = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreCategory));
+              localCategoriesCache = categories.sort((a, b) => (a.order || 0) - (b.order || 0));
+            }
+            categoriesFetchedAt = Date.now();
+          } catch (err) {
+            console.warn('Could not fetch store categories from Firestore, using default:', err);
+          } finally {
+            categoriesInFlight = null;
+          }
+          return localCategoriesCache;
+        })();
       }
-    } catch (err) {
-      console.warn('Could not fetch store categories from Firestore, using default:', err);
+      await categoriesInFlight;
     }
 
     if (targetStore === 'PUBLIC_STORE') {
@@ -78,6 +103,7 @@ export const storeService = {
       } else {
         localCategoriesCache.push(category as StoreCategory);
       }
+      invalidateStoreCatalogCache('categories');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `store_categories/${category.id}`);
     }
@@ -85,15 +111,25 @@ export const storeService = {
 
   // --- Suppliers & Fulfilment Providers ---
   async getSuppliers(): Promise<StoreSupplier[]> {
-    try {
-      const snap = await getDocs(query(collection(db, 'store_suppliers'), limit(100)));
-      if (!snap.empty) {
-        const suppliers = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreSupplier));
-        localSuppliersCache = suppliers;
-        return suppliers;
+    const now = Date.now();
+    if (!suppliersFetchedAt || now - suppliersFetchedAt > STORE_CACHE_TTL_MS) {
+      if (!suppliersInFlight) {
+        suppliersInFlight = (async () => {
+          try {
+            const snap = await getDocs(query(collection(db, 'store_suppliers'), limit(100)));
+            if (!snap.empty) {
+              localSuppliersCache = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreSupplier));
+            }
+            suppliersFetchedAt = Date.now();
+          } catch (err) {
+            console.warn('Could not fetch store suppliers from Firestore, using default:', err);
+          } finally {
+            suppliersInFlight = null;
+          }
+          return localSuppliersCache;
+        })();
       }
-    } catch (err) {
-      console.warn('Could not fetch store suppliers from Firestore, using default:', err);
+      await suppliersInFlight;
     }
     return localSuppliersCache;
   },
@@ -107,6 +143,7 @@ export const storeService = {
       } else {
         localSuppliersCache.push(supplier as StoreSupplier);
       }
+      invalidateStoreCatalogCache('suppliers');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `store_suppliers/${supplier.id}`);
     }
@@ -127,27 +164,49 @@ export const storeService = {
     limitCount?: number;
   }): Promise<StoreProduct[]> {
     let products: StoreProduct[] = [];
-    try {
-      const constraints: any[] = [];
-      if (filters?.supplierId) {
-        constraints.push(where('supplierId', '==', filters.supplierId));
-      } else if (filters?.storeType && filters.storeType !== 'ALL') {
-        constraints.push(where('active', '==', true));
-      }
-      constraints.push(limit(filters?.limitCount || 200));
-
-      const snap = await getDocs(query(collection(db, 'store_products'), ...constraints));
-      if (!snap.empty) {
-        products = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreProduct));
-        if (!filters?.supplierId && (!filters?.storeType || filters.storeType === 'ALL')) {
-          localProductsCache = products;
+    const now = Date.now();
+    const canUseFullCache = !filters?.supplierId && (!filters?.limitCount || filters.limitCount <= 200);
+    if (canUseFullCache) {
+      if (!productsFetchedAt || now - productsFetchedAt > STORE_CACHE_TTL_MS) {
+        if (!productsInFlight) {
+          productsInFlight = (async () => {
+            try {
+              const snap = await getDocs(query(collection(db, 'store_products'), limit(200)));
+              if (!snap.empty) {
+                localProductsCache = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreProduct));
+              }
+              productsFetchedAt = Date.now();
+            } catch (err) {
+              console.warn('Fetching products from Firestore failed, using cached demo data:', err);
+            } finally {
+              productsInFlight = null;
+            }
+            return localProductsCache;
+          })();
         }
-      } else {
+        await productsInFlight;
+      }
+      products = [...localProductsCache];
+    } else {
+      try {
+        const constraints: any[] = [];
+        if (filters?.supplierId) {
+          constraints.push(where('supplierId', '==', filters.supplierId));
+        } else if (filters?.storeType && filters.storeType !== 'ALL') {
+          constraints.push(where('active', '==', true));
+        }
+        constraints.push(limit(filters?.limitCount || 200));
+
+        const snap = await getDocs(query(collection(db, 'store_products'), ...constraints));
+        if (!snap.empty) {
+          products = snap.docs.map(d => ({ id: d.id, ...d.data() } as StoreProduct));
+        } else {
+          products = [...localProductsCache];
+        }
+      } catch (err) {
+        console.warn('Fetching products from Firestore failed, using cached demo data:', err);
         products = [...localProductsCache];
       }
-    } catch (err) {
-      console.warn('Fetching products from Firestore failed, using cached demo data:', err);
-      products = [...localProductsCache];
     }
 
     // 1. Enforce Store Isolation / Visibility
@@ -263,6 +322,10 @@ export const storeService = {
   },
 
   async getProductById(productId: string): Promise<StoreProduct | null> {
+    if (productsFetchedAt && Date.now() - productsFetchedAt <= STORE_CACHE_TTL_MS) {
+      const cached = localProductsCache.find(p => p.id === productId);
+      if (cached) return cached;
+    }
     try {
       const snap = await getDoc(doc(db, 'store_products', productId));
       if (snap.exists()) {
@@ -297,6 +360,7 @@ export const storeService = {
       } else {
         localProductsCache.push(productToSave as StoreProduct);
       }
+      invalidateStoreCatalogCache('products');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `store_products/${product.id}`);
     }
@@ -309,6 +373,7 @@ export const storeService = {
         updatedAt: Date.now()
       });
       localProductsCache = localProductsCache.map(p => p.id === productId ? { ...p, active: false } : p);
+      invalidateStoreCatalogCache('products');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `store_products/${productId}`);
     }
@@ -320,6 +385,7 @@ export const storeService = {
       const res = await fetch('/api/store/seed-demo', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
+        invalidateStoreCatalogCache('all');
         return data.count || DEMO_STORE_PRODUCTS.length;
       }
     } catch {
@@ -338,6 +404,7 @@ export const storeService = {
     }
     try {
       await batch.commit();
+      invalidateStoreCatalogCache('all');
     } catch (e) {
       handleFirestoreError(e, OperationType.WRITE, 'store_products');
     }

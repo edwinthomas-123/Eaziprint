@@ -456,13 +456,16 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const userRef = useRef(user);
+  userRef.current = user;
+
   const getAdminHeaders = useCallback(async (): Promise<Record<string, string>> => {
-    const token = user?.getIdToken ? await user.getIdToken() : '';
+    const token = userRef.current?.getIdToken ? await userRef.current.getIdToken() : '';
     return {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
-  }, [user]);
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -559,13 +562,18 @@ export function AdminWhatsAppInbox({ user }: { user: User | null }) {
     }
   };
 
+  const didInitialLoadRef = useRef(false);
   useEffect(() => {
+    if (didInitialLoadRef.current) return;
+    didInitialLoadRef.current = true;
     loadStatus();
     loadAuxData();
   }, [loadStatus, loadAuxData]);
 
+  const loadedSettingsRef = useRef(false);
   useEffect(() => {
-    if (section === 'settings') {
+    if (section === 'settings' && !loadedSettingsRef.current) {
+      loadedSettingsRef.current = true;
       loadBusinessAndAutomation();
       loadDiagnostics();
     }

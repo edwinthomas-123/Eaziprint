@@ -19,6 +19,7 @@ import {
   findStateByDistrict,
 } from '../constants/indiaLocations';
 import { collectDeviceSignals, syncShopAccountSignals } from '../utils/deviceSignals';
+import { clearPartnerCache } from '../utils/partner';
 import {
   Store,
   Save,
@@ -821,6 +822,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           localStorage.setItem('autoPrintEnabled', 'true');
           localStorage.removeItem('eaziprints_referral_code');
         }
+        clearPartnerCache(user.uid);
         localStorage.removeItem(getDraftKey(user.uid));
       } catch (_) {}
 

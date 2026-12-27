@@ -557,10 +557,13 @@ export function WindowsPrinterManager({
     [shopId, relayDocId, applyDiscoveredPrinters, emitRelayOnline]
   );
 
-  // Periodic staleness + localhost check every 8 seconds
+  // Periodic staleness + localhost check every 8 seconds (pause when tab is hidden)
   useEffect(() => {
     checkLiveConnection(false);
-    const id = setInterval(() => checkLiveConnection(false), 8000);
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      checkLiveConnection(false);
+    }, 8000);
     return () => clearInterval(id);
   }, [checkLiveConnection]);
 

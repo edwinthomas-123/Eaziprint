@@ -55,6 +55,7 @@ import {
 } from '../../utils/whatsappUtils';
 import { AdminWaPartnersTab } from './AdminWaPartnersTab';
 import { AdminWaOffersTab } from './AdminWaOffersTab';
+import type { SpamFlagRecordClient } from './AdminSpamAlertsPanel';
 
 type WaSubTab = 'campaigns' | 'partners' | 'offers' | 'leads' | 'templates' | 'optouts' | 'setup';
 
@@ -87,6 +88,7 @@ interface WaStatusResponse {
 interface Props {
   userEmail: string;
   getAdminHeaders: () => Promise<Record<string, string>>;
+  spamFlags?: SpamFlagRecordClient[];
 }
 
 const DEFAULT_FALLBACK_SAMPLES: SampleTemplate[] = [
@@ -118,7 +120,7 @@ const LEAD_FIELD_OPTIONS = [
   { value: 'static', label: 'Custom Static Text' },
 ];
 
-export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
+export function AdminWhatsAppCenter({ userEmail, getAdminHeaders, spamFlags }: Props) {
   const [subTab, setSubTab] = useState<WaSubTab>('campaigns');
   const [status, setStatus] = useState<WaStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -225,7 +227,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
   }, [getAdminHeaders]);
 
   const MAX_EXCEL_ROWS = 10000;
-  const MAX_FETCHED_LEADS = 10000;
+  const MAX_FETCHED_LEADS = 2000;
 
   const loadFirestoreData = useCallback(async () => {
     setLoadingData(true);
@@ -250,7 +252,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
       const fetchAllOptOuts = async (): Promise<WaOptOutRecord[]> => {
         const all: WaOptOutRecord[] = [];
         let lastDoc: QueryDocumentSnapshot | null = null;
-        while (all.length < 5000) {
+        while (all.length < 1000) {
           const pageQuery = lastDoc
             ? query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), startAfter(lastDoc), limit(500))
             : query(collection(db, 'wa_opt_outs'), orderBy('optedOutAt', 'desc'), limit(500));
@@ -282,7 +284,10 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     }
   }, []);
 
+  const didInitialLoadRef = useRef(false);
   useEffect(() => {
+    if (didInitialLoadRef.current) return;
+    didInitialLoadRef.current = true;
     loadStatus();
     loadFirestoreData();
   }, [loadStatus, loadFirestoreData]);
@@ -1012,7 +1017,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
     const campData = campSnap.exists() ? ({ ...(campSnap.data() as WaCampaignRecord), id: campSnap.id }) : null;
     const allRecs = await fetchRecipientsDirect(campaignId);
     const receiptsSnap = await getDocs(
-      query(collection(db, 'wa_message_receipts'), orderBy('updatedAt', 'desc'), limit(1000))
+      query(collection(db, 'wa_message_receipts'), orderBy('updatedAt', 'desc'), limit(200))
     );
     const receiptByWamid = new Map<string, any>();
     receiptsSnap.forEach((d) => {
@@ -1587,7 +1592,7 @@ export function AdminWhatsAppCenter({ userEmail, getAdminHeaders }: Props) {
 
       {/* ==================== TAB 1: CAMPAIGNS ==================== */}
       {subTab === 'partners' && (
-        <AdminWaPartnersTab getAdminHeaders={getAdminHeaders} />
+        <AdminWaPartnersTab getAdminHeaders={getAdminHeaders} spamFlags={spamFlags} />
       )}
 
       {subTab === 'offers' && (

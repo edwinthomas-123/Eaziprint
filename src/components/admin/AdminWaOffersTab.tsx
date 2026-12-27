@@ -128,9 +128,9 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
     setLoading(true);
     try {
       const [shopsSnap, partnersSnap, optOutSnap, headers] = await Promise.all([
-        getDocs(query(collection(db, 'shops'), limit(2000))),
-        getDocs(query(collection(db, 'wa_partners'), limit(2000))).catch(() => null),
-        getDocs(query(collection(db, 'wa_opt_outs'), limit(5000))).catch(() => null),
+        getDocs(query(collection(db, 'shops'), limit(1000))),
+        getDocs(query(collection(db, 'wa_partners'), limit(500))).catch(() => null),
+        getDocs(query(collection(db, 'wa_opt_outs'), limit(1000))).catch(() => null),
         getAdminHeaders(),
       ]);
 
@@ -186,7 +186,10 @@ export function AdminWaOffersTab({ getAdminHeaders }: Props) {
     }
   }, [getAdminHeaders]);
 
+  const didInitialLoadRef = useRef(false);
   useEffect(() => {
+    if (didInitialLoadRef.current) return;
+    didInitialLoadRef.current = true;
     void loadData();
   }, [loadData]);
 
