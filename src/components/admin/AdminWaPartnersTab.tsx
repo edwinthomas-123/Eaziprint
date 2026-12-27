@@ -75,6 +75,21 @@ const SOURCE_LABELS: Record<string, string> = {
 
 const REFERRAL_COMMISSION_MIN_PLAN_PRICE = 499;
 
+const SPAM_SIGNAL_LABELS: Record<string, string> = {
+  usb_printer_serial: 'USB Printer Serial',
+  printer_id: 'Printer ID',
+  printer_profile: 'Same Printer & District',
+  machine_guid: 'Machine GUID',
+  bios_uuid: 'BIOS UUID',
+  board_serial: 'Motherboard Serial',
+  device_token: 'Device ID',
+  browser_fp: 'Browser Hardware ID',
+  phone_number: 'Phone History',
+};
+
+const VIRTUAL_PRINTER_CLIENT_RE =
+  /\b(microsoft\s+print\s+to\s+pdf|microsoft\s+xps|onenote|fax|send\s+to\s+onenote|adobe\s+pdf|foxit\s+.*pdf|pdfcreator|cutepdf|anydesk|teamviewer|virtual|save\s+as\s+pdf|google\s+cloud\s+print|root\s+print\s+queue)\b/i;
+
 function getShopPlanPrice(shop: Shop): number {
   const pid = String(shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
   if (pid === 'business_plus') {
@@ -313,6 +328,97 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
       if (matches.length > 0) {
         matches.sort((a, b) => Number(a.shop.createdAt || 0) - Number(b.shop.createdAt || 0));
         result[s.id] = matches;
+      }
+    });
+    return result;
+  }, [allShops]);
+
+  const duplicatePrinterMatchesByShopId = useMemo(() => {
+    const normDist = (raw: unknown) =>
+      String(raw || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9 ]+/g, '')
+        .replace(/\s+/g, ' ');
+    const normPrinter = (raw: unknown) =>
+      String(raw || '')
+        .trim()
+        .toUpperCase()
+        .replace(/\s*\(COPY\s*\d+\)\s*/gi, '')
+        .replace(/\s+/g, ' ');
+    const isRealHardwareId = (raw: unknown, name: string) => {
+      const s = String(raw || '').trim();
+      if (s.length < 8 || /^prn_/i.test(s)) return false;
+      const cid = s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const cname = name.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (cname && cid === cname) return false;
+      return /[0-9]/.test(cid) && cid.length >= 8;
+    };
+
+    const byKey = new Map<string, { label: string; shops: Shop[] }>();
+    allShops.forEach((s) => {
+      const printers = Array.isArray(s.printers) ? s.printers : [];
+      const dist = normDist(s.district || s.city);
+      const seenKeys = new Set<string>();
+      printers.forEach((p: any) => {
+        const pName = typeof p === 'string' ? p : String(p?.name || '');
+        if (!pName || pName.length < 3 || VIRTUAL_PRINTER_CLIENT_RE.test(pName)) return;
+        const cleanName = normPrinter(pName);
+        const hwId =
+          p && typeof p === 'object'
+            ? p.serialNumber || p.usbSerial || p.deviceId || p.portName || p.id
+            : '';
+        if (isRealHardwareId(hwId, pName)) {
+          const k = `id:${String(hwId).trim().toUpperCase()}`;
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            const entry = byKey.get(k) || { label: `Printer ID (${pName.trim()})`, shops: [] };
+            entry.shops.push(s);
+            byKey.set(k, entry);
+          }
+        }
+        if (dist.length >= 3 && cleanName.length >= 4) {
+          const k = `dp:${dist}|${cleanName}`;
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            const entry = byKey.get(k) || { label: pName.trim(), shops: [] };
+            entry.shops.push(s);
+            byKey.set(k, entry);
+          }
+        }
+      });
+    });
+
+    const result: Record<string, Array<{ shop: Shop; label: string }>> = {};
+    allShops.forEach((s) => {
+      const printers = Array.isArray(s.printers) ? s.printers : [];
+      const dist = normDist(s.district || s.city);
+      const seenOther = new Set<string>();
+      const hits: Array<{ shop: Shop; label: string }> = [];
+      printers.forEach((p: any) => {
+        const pName = typeof p === 'string' ? p : String(p?.name || '');
+        if (!pName || pName.length < 3 || VIRTUAL_PRINTER_CLIENT_RE.test(pName)) return;
+        const cleanName = normPrinter(pName);
+        const hwId =
+          p && typeof p === 'object'
+            ? p.serialNumber || p.usbSerial || p.deviceId || p.portName || p.id
+            : '';
+        const candidateKeys: string[] = [];
+        if (isRealHardwareId(hwId, pName)) candidateKeys.push(`id:${String(hwId).trim().toUpperCase()}`);
+        if (dist.length >= 3 && cleanName.length >= 4) candidateKeys.push(`dp:${dist}|${cleanName}`);
+        candidateKeys.forEach((k) => {
+          const entry = byKey.get(k);
+          if (!entry) return;
+          entry.shops.forEach((other) => {
+            if (other.id === s.id || seenOther.has(other.id)) return;
+            seenOther.add(other.id);
+            hits.push({ shop: other, label: entry.label });
+          });
+        });
+      });
+      if (hits.length > 0) {
+        hits.sort((a, b) => Number(a.shop.createdAt || 0) - Number(b.shop.createdAt || 0));
+        result[s.id] = hits;
       }
     });
     return result;
@@ -1124,9 +1230,11 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                           const lockKey = `${p.phone}_${shop.id}_spam_locked`;
                                           const dupMatches = duplicateMatchesByShopId[shop.id] || [];
                                           const isDupNumber = dupMatches.length > 0;
+                                          const printerDupMatches = duplicatePrinterMatchesByShopId[shop.id] || [];
+                                          const isDupPrinter = printerDupMatches.length > 0;
                                           const displayShopPhone = shop.whatsappPhone || shop.phone || '';
                                           return (
-                                            <tr key={shop.id} className={isSpamFlagged || isDupNumber ? 'bg-rose-50/45 hover:bg-rose-50/70' : 'hover:bg-slate-50/50'}>
+                                            <tr key={shop.id} className={isSpamFlagged || isDupNumber || isDupPrinter ? 'bg-rose-50/45 hover:bg-rose-50/70' : 'hover:bg-slate-50/50'}>
                                               <td className="py-2.5 px-3">
                                                 <p className="font-bold text-slate-900">{shop.name || 'Unnamed Shop'}</p>
                                                 <p className="text-[10px] text-slate-500">
@@ -1145,12 +1253,26 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                     : '—'}
                                                 </p>
                                                 {isSpamFlagged && (
-                                                  <div className="mt-1 inline-flex items-start gap-1 text-[10px] font-bold text-rose-900 bg-rose-100 border border-rose-300 rounded px-1.5 py-0.5">
-                                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
-                                                    <span>
-                                                      Spam Detected (matches {spamFlag.matchedShopName || spamFlag.matchedShopId}
-                                                      {spamFlag.matchedOwnerEmail ? ` • ${spamFlag.matchedOwnerEmail}` : ''})
-                                                    </span>
+                                                  <div className="mt-1 space-y-1">
+                                                    <div className="inline-flex items-start gap-1 text-[10px] font-bold text-rose-900 bg-rose-100 border border-rose-300 rounded px-1.5 py-0.5">
+                                                      <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                                      <span>
+                                                        Spam Detected (matches {spamFlag.matchedShopName || spamFlag.matchedShopId}
+                                                        {spamFlag.matchedOwnerEmail ? ` • ${spamFlag.matchedOwnerEmail}` : ''})
+                                                      </span>
+                                                    </div>
+                                                    {Array.isArray(spamFlag.matchedSignals) && spamFlag.matchedSignals.length > 0 && (
+                                                      <div className="flex flex-wrap gap-1">
+                                                        {spamFlag.matchedSignals.map((sig) => (
+                                                          <span
+                                                            key={sig}
+                                                            className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white"
+                                                          >
+                                                            {SPAM_SIGNAL_LABELS[sig] || sig}
+                                                          </span>
+                                                        ))}
+                                                      </div>
+                                                    )}
                                                   </div>
                                                 )}
                                                 {isDupNumber && (
@@ -1161,6 +1283,16 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                                       <strong>{dupMatches[0].shop.name || 'another shop'}</strong>
                                                       {dupMatches[0].shop.referralCode ? ` [${dupMatches[0].shop.referralCode}]` : ''}
                                                       {dupMatches.length > 1 ? ` +${dupMatches.length - 1} more` : ''}
+                                                    </span>
+                                                  </div>
+                                                )}
+                                                {isDupPrinter && (
+                                                  <div className="mt-1 inline-flex items-start gap-1 text-[10px] font-semibold text-amber-900 bg-amber-100/80 border border-amber-300 rounded px-1.5 py-0.5">
+                                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                                    <span>
+                                                      Same printer ({printerDupMatches[0].label}) with{' '}
+                                                      <strong>{printerDupMatches[0].shop.name || 'another shop'}</strong>
+                                                      {printerDupMatches.length > 1 ? ` +${printerDupMatches.length - 1} more` : ''}
                                                     </span>
                                                   </div>
                                                 )}

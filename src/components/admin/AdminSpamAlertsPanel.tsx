@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Loader2,
   Lock,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
@@ -38,9 +39,14 @@ export interface SpamFlagRecordClient {
 
 const SIGNAL_LABELS: Record<string, string> = {
   usb_printer_serial: 'USB Printer Serial',
+  printer_id: 'Printer ID',
+  printer_profile: 'Same Printer & District',
   machine_guid: 'Machine GUID',
   bios_uuid: 'BIOS UUID',
   board_serial: 'Motherboard Serial',
+  device_token: 'Device ID',
+  browser_fp: 'Browser Hardware ID',
+  phone_number: 'Phone Number (History)',
 };
 
 interface Props {
@@ -54,6 +60,27 @@ export function AdminSpamAlertsPanel({ flags, getAdminHeaders }: Props) {
     'all' | 'active' | 'flagged' | 'locked_on_payment' | 'confirmed_spam' | 'cleared'
   >('active');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [scanningShops, setScanningShops] = useState(false);
+
+  const handleBackfillScan = async () => {
+    setScanningShops(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/spam/backfill-shops', {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Could not scan existing shops');
+      }
+      toast.success(`Scanned ${data.scanned} shops · Flagged ${data.flagged} duplicate matches.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Scan failed');
+    } finally {
+      setScanningShops(false);
+    }
+  };
 
   const counts = useMemo(() => {
     let active = 0;
@@ -164,10 +191,20 @@ export function AdminSpamAlertsPanel({ flags, getAdminHeaders }: Props) {
           <div>
             <h2 className="text-sm font-bold text-slate-900">Spam Account Detection (Admin Only)</h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              Flagged shops keep full access with no restrictions and never see how they were detected. Referral payouts lock automatically when a flagged shop pays.
+              Detects duplicate accounts across <strong>Device ID</strong>, <strong>Browser Hardware ID</strong> (even in Incognito), <strong>Printer ID / Serial / Same-District Model</strong>, <strong>Machine GUID</strong>, and <strong>locked signup phone history</strong> (changing phone in Edit Profile cannot evade it). Flagged shops never see how they were detected.
             </p>
           </div>
         </div>
+        <button
+          type="button"
+          disabled={scanningShops}
+          onClick={() => void handleBackfillScan()}
+          className="h-9 px-3.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+          title="Scan all existing shops right now for duplicate phones and duplicate printers"
+        >
+          {scanningShops ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+          <span>{scanningShops ? 'Scanning…' : 'Scan Existing Shops'}</span>
+        </button>
       </div>
 
       {/* KPIs */}

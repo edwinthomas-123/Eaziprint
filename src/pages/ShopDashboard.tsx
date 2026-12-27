@@ -26,6 +26,7 @@ import {
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { isShopCurrentlyOpen } from '../utils';
 import { parseResponseJson } from '../utils/api';
+import { syncShopAccountSignals } from '../utils/deviceSignals';
 import { prepareShopLogoDataUrl, prepareShopBannerDataUrl } from '../utils/shopMediaUpload';
 import { PrintBridgeModal } from '../components/PrintBridgeModal';
 import { CounterQRPosterModal } from '../components/CounterQRPosterModal';
@@ -434,6 +435,27 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       toast.error('Failed to update order status');
     }
   };
+
+  // Silently sync device ID, browser hardware hint, phone history & printers once per session
+  const lastSignalSyncShopRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user || !shop?.id || lastSignalSyncShopRef.current === shop.id) return;
+    lastSignalSyncShopRef.current = shop.id;
+    const sessKey = `ezp_sig_sync_${shop.id}`;
+    try {
+      if (sessionStorage.getItem(sessKey) === '1') return;
+      sessionStorage.setItem(sessKey, '1');
+    } catch {}
+    user.getIdToken()
+      .then((token) =>
+        syncShopAccountSignals(token, {
+          phone: shop.whatsappPhone || shop.phone,
+          district: shop.district || shop.city,
+          printers: shop.printers,
+        })
+      )
+      .catch(() => {});
+  }, [user, shop?.id, shop?.phone, shop?.whatsappPhone, shop?.district, shop?.city, shop?.printers]);
 
   const toggleShopOpenStatus = async () => {
     if (!shop || !user) return;
@@ -1818,6 +1840,17 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       };
       
       await setDoc(doc(db, 'shops', shop.id), shopData, { merge: true });
+      if (user) {
+        user.getIdToken()
+          .then((token) =>
+            syncShopAccountSignals(token, {
+              phone: shopData.phone || shop.phone,
+              district: shopData.district || shopData.city,
+              printers: shopData.printers,
+            })
+          )
+          .catch(() => {});
+      }
       if (shop?.adminVerificationRequest?.id) {
         setDismissedAdminReqId(shop.adminVerificationRequest.id);
         setShowAdminRequestModal(false);

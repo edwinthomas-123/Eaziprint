@@ -621,7 +621,20 @@
       "type": "object",
       "properties": {
         "fpId": { "type": "string", "maxLength": 64, "pattern": "^fp_[a-z]{2}_[a-f0-9]{32}$" },
-        "signalType": { "type": "string", "enum": ["machine_guid", "bios_uuid", "board_serial", "usb_printer_serial"] },
+        "signalType": {
+          "type": "string",
+          "enum": [
+            "machine_guid",
+            "bios_uuid",
+            "board_serial",
+            "usb_printer_serial",
+            "device_token",
+            "browser_fp",
+            "phone_number",
+            "printer_id",
+            "printer_profile"
+          ]
+        },
         "firstShopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "firstShopName": { "type": "string", "maxLength": 160 },
         "firstOwnerEmail": { "type": "string", "maxLength": 200 },

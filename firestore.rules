@@ -623,7 +623,7 @@ service cloud.firestore {
         ]) &&
         fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') &&
         data.fpId is string && data.fpId == fpId &&
-        data.signalType is string && data.signalType in ['machine_guid', 'bios_uuid', 'board_serial', 'usb_printer_serial'] &&
+        data.signalType is string && data.signalType in ['machine_guid', 'bios_uuid', 'board_serial', 'usb_printer_serial', 'device_token', 'browser_fp', 'phone_number', 'printer_id', 'printer_profile'] &&
         data.firstShopId is string && isValidId(data.firstShopId) &&
         (!('firstShopName' in data) || (data.firstShopName is string && data.firstShopName.size() <= 160)) &&
         (!('firstOwnerEmail' in data) || (data.firstOwnerEmail is string && data.firstOwnerEmail.size() <= 200)) &&
@@ -656,7 +656,7 @@ service cloud.firestore {
         (!('matchedOwnerEmail' in data) || (data.matchedOwnerEmail is string && data.matchedOwnerEmail.size() <= 200)) &&
         (!('matchedPhone' in data) || (data.matchedPhone is string && data.matchedPhone.size() <= 32)) &&
         (!('matchedReferralCode' in data) || (data.matchedReferralCode is string && data.matchedReferralCode.size() <= 32)) &&
-        data.matchedSignals is list && data.matchedSignals.size() >= 1 && data.matchedSignals.size() <= 10 && data.matchedSignals[0] is string &&
+        data.matchedSignals is list && data.matchedSignals.size() >= 1 && data.matchedSignals.size() <= 20 && data.matchedSignals[0] is string &&
         data.status is string && data.status in ['flagged', 'locked_on_payment', 'confirmed_spam', 'cleared'] &&
         (!('notifiedPartnerLocked' in data) || data.notifiedPartnerLocked is bool) &&
         (!('paymentLockedAt' in data) || data.paymentLockedAt is number) &&
@@ -707,7 +707,7 @@ service cloud.firestore {
             (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
-              'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
+              'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'paperSizes', 'printers',
               'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
               'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
               'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
@@ -1294,7 +1294,7 @@ service cloud.firestore {
     // Never readable or listable by shops, partners, or customers
     // =====================================================
     match /printer_fingerprints/{fpId} {
-      allow get: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') && isSuperAdmin();
+      allow get: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') && (isSuperAdmin() || !isAuthenticated());
       allow list: if isSuperAdmin();
       allow create: if fpId.matches('^fp_[a-z]{2}_[a-f0-9]{32}$') &&
         isValidPrinterFingerprintPayload(incoming(), fpId) && (
@@ -1336,6 +1336,7 @@ service cloud.firestore {
         isValidSpamAccountFlagPayload(incoming(), shopId) && (
           isSuperAdmin() || (
             !isAuthenticated() &&
+            existing().status != 'cleared' &&
             incoming().shopId == existing().shopId &&
             incoming().createdAt == existing().createdAt &&
             'serverProof' in incoming() &&

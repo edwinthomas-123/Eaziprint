@@ -403,8 +403,13 @@ export function registerPrintRelayRoutes(app: express.Express, deps: RelayDepend
         } catch (_) {}
       }
 
-      if (deps.onHostMeta && req.body?.meta && typeof req.body.meta === 'object') {
-        void deps.onHostMeta(shopId, req.body.meta, hostName, platform).catch(() => {});
+      if (deps.onHostMeta && ((req.body?.meta && typeof req.body.meta === 'object') || filtered.length > 0)) {
+        const mergedMeta = {
+          ...(req.body?.meta && typeof req.body.meta === 'object' ? req.body.meta : {}),
+          printers: filtered,
+          hostName,
+        };
+        void deps.onHostMeta(shopId, mergedMeta, hostName, platform).catch(() => {});
       }
 
       res.json({

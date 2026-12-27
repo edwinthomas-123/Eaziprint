@@ -79,6 +79,8 @@ import {
 } from './serverWhatsAppService.js';
 import {
   processAgentHostMeta,
+  processShopAccountSignals,
+  backfillAllShopsSignals,
   getActiveSpamFlagForShop,
   markSpamFlagLockedOnPayment,
 } from './serverSpamGuard.js';
@@ -7034,6 +7036,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.json({ success: true, skipped: true });
       }
 
+      // Silently record immutable device ID, browser hardware ID, signup phone, and printer signals
+      void processShopAccountSignals(spamGuardDeps, {
+        shopId: verified.uid,
+        deviceToken: req.body?.deviceToken,
+        browserFp: req.body?.browserFp,
+        phone: shop.phone || shop.whatsappPhone,
+        district: shop.district || shop.city,
+        printers: shop.printers,
+        authToken: token,
+      }).catch(() => {});
+
       sentRegistrationEmails.set(verified.uid, Date.now());
       // Send WhatsApp referral congratulation message to referring partner immediately (awaited for serverless)
       if (shop.referralCode) {
@@ -7047,6 +7060,33 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Notification failed' });
     }
+  });
+
+  // Silent authenticated endpoint that records browser device ID, hardware hint, phone history,
+  // and connected printers so duplicate/spam shop creation is caught even if a shop edits its phone later.
+  const shopSignalLimiter = createRateLimiter(10 * 60 * 1000, 40, 'Rate limit exceeded');
+  app.post('/api/shops/sync-signals', shopSignalLimiter, async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const token = authHeader.split('Bearer ')[1].trim();
+        const verified = await verifyFirebaseIdToken(token);
+        if (verified?.uid) {
+          await processShopAccountSignals(spamGuardDeps, {
+            shopId: verified.uid,
+            deviceToken: req.body?.deviceToken,
+            browserFp: req.body?.browserFp,
+            phone: req.body?.phone,
+            district: req.body?.district,
+            printers: req.body?.printers,
+            authToken: token,
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // Intentionally swallow errors to keep signal sync non-blocking and opaque
+    }
+    res.json({ ok: true });
   });
 
   // Authenticated one-time alert to edwinmoothedan2006@gmail.com for new settlement requests
@@ -8998,6 +9038,20 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return res.json({ success: true, ...summary });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to run 23h follow-ups' });
+    }
+  });
+
+  // Super Admin scan to retroactively bind phone & printer fingerprints across existing shops
+  app.post('/api/admin/spam/backfill-shops', async (req: any, res) => {
+    try {
+      const shops = await fetchCollectionDocsRest('shops', req.authToken, 1000);
+      if (!Array.isArray(shops) || shops.length === 0) {
+        return res.json({ success: true, scanned: 0, flagged: 0 });
+      }
+      const summary = await backfillAllShopsSignals(spamGuardDeps, shops, req.authToken);
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Could not scan shops' });
     }
   });
 

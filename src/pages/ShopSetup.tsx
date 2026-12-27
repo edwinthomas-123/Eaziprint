@@ -18,6 +18,7 @@ import {
   getDistrictsByState,
   findStateByDistrict,
 } from '../constants/indiaLocations';
+import { collectDeviceSignals, syncShopAccountSignals } from '../utils/deviceSignals';
 import {
   Store,
   Save,
@@ -247,7 +248,19 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           if (data.coverImage) setCover(data.coverImage);
           if (data.logo) setLogo(data.logo);
           if (data.nameboardImage) setNameboard(data.nameboardImage);
-          if (data.referralCode) setReferralCode(String(data.referralCode).toUpperCase());
+          // Existing shops can never add or change a referral code after registration
+          setReferralCode(data.referralCode ? String(data.referralCode).toUpperCase() : '');
+          setReferralAutoApplied(false);
+          try {
+            localStorage.removeItem('eaziprints_referral_code');
+            const params = new URLSearchParams(window.location.search);
+            if (params.has('ref') || params.has('referral')) {
+              params.delete('ref');
+              params.delete('referral');
+              const qs = params.toString();
+              window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+            }
+          } catch (_) {}
           if (data.printers && data.printers.length > 0) {
             const loadedPrinters = data.printers
               .filter((p) => !isFakeMockPrinter(p.name))
@@ -743,7 +756,6 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
       coverImage: cover,
       logo,
       nameboardImage: nameboard,
-      referralCode: referralCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32),
       paperSizes: ['A4'],
       printers: finalPrinters,
       openingHours,
@@ -759,13 +771,14 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
         bwBase: pricing.bwPage16Plus ?? pricing.bwBase ?? 2,
         colorBase: pricing.colorPage16Plus ?? pricing.colorBase ?? 7,
       },
-      ownerId: user.uid,
       updatedAt: Date.now(),
     };
 
     // Only set initial creation fields on brand-new shop registration
-    // (firestore.rules restricts non-admin updates from modifying `status`)
+    // (firestore.rules locks status, ownerId, and referralCode strictly to creation)
     if (!isExistingShop) {
+      shopData.ownerId = user.uid;
+      shopData.referralCode = referralCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
       shopData.status = isSuperAdmin ? 'approved' : 'pending';
       shopData.shopCode = getShopVerificationCode(user.uid);
       // Allow new shops to immediately use the app (QR, printers, dashboard) while awaiting admin verification
@@ -813,10 +826,25 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
 
       if (!isExistingShop) {
         user.getIdToken()
-          .then((token) =>
-            fetch('/api/shops/notify-registered', {
+          .then(async (token) => {
+            const { deviceToken, browserFp } = await collectDeviceSignals();
+            await fetch('/api/shops/notify-registered', {
               method: 'POST',
-              headers: { Authorization: `Bearer ${token}` },
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ deviceToken, browserFp }),
+            }).catch(() => {});
+          })
+          .catch(() => {});
+      } else {
+        user.getIdToken()
+          .then((token) =>
+            syncShopAccountSignals(token, {
+              phone: cleanShopData.phone,
+              district: cleanShopData.district || cleanShopData.city,
+              printers: cleanShopData.printers,
             })
           )
           .catch(() => {});
@@ -1634,43 +1662,45 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
             </div>
           </div>
 
-          {/* OPTIONAL REFERRAL CODE */}
-          <div className="bg-slate-50/70 border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-0.5 max-w-md">
-              <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                <Tag className="w-3.5 h-3.5 text-slate-500" />
-                Referral Code <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
-              </label>
-              <p className="text-xs text-slate-500">
-                {referralAutoApplied && referralCode
-                  ? `Referral code ${referralCode} was applied automatically from your invite link.`
-                  : 'Enter your referral code if you were invited to EaziPrints.'}
-              </p>
+          {/* OPTIONAL REFERRAL CODE — shown strictly during initial shop creation (lifetime once-only) */}
+          {!isExistingShop && (
+            <div className="bg-slate-50/70 border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-0.5 max-w-md">
+                <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5 text-slate-500" />
+                  Referral Code <span className="text-[11px] font-normal text-slate-400">(Optional · One-time only)</span>
+                </label>
+                <p className="text-xs text-slate-500">
+                  {referralAutoApplied && referralCode
+                    ? `Referral code ${referralCode} was applied automatically from your invite link.`
+                    : 'Enter your partner referral code if you were invited to EaziPrints. This cannot be changed after registration.'}
+                </p>
+              </div>
+              <div className="flex flex-col items-start sm:items-end gap-1">
+                <input
+                  type="text"
+                  maxLength={32}
+                  value={referralCode}
+                  onChange={(e) => {
+                    const next = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+                    setReferralCode(next);
+                    setReferralAutoApplied(false);
+                  }}
+                  placeholder="e.g. KL482"
+                  className={`w-full sm:w-52 px-3.5 py-2.5 bg-white border rounded-xl font-mono text-xs font-semibold text-slate-900 uppercase tracking-wider focus:ring-2 focus:ring-slate-900/10 outline-none ${
+                    referralAutoApplied && referralCode
+                      ? 'border-emerald-300 focus:border-emerald-500'
+                      : 'border-slate-200 focus:border-slate-400'
+                  }`}
+                />
+                {referralAutoApplied && referralCode && (
+                  <span className="text-[11px] font-semibold text-emerald-700">
+                    Auto-applied from referral link
+                  </span>
+                )}
+              </div>
             </div>
-            <div className="flex flex-col items-start sm:items-end gap-1">
-              <input
-                type="text"
-                maxLength={32}
-                value={referralCode}
-                onChange={(e) => {
-                  const next = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
-                  setReferralCode(next);
-                  setReferralAutoApplied(false);
-                }}
-                placeholder="e.g. KL482"
-                className={`w-full sm:w-52 px-3.5 py-2.5 bg-white border rounded-xl font-mono text-xs font-semibold text-slate-900 uppercase tracking-wider focus:ring-2 focus:ring-slate-900/10 outline-none ${
-                  referralAutoApplied && referralCode
-                    ? 'border-emerald-300 focus:border-emerald-500'
-                    : 'border-slate-200 focus:border-slate-400'
-                }`}
-              />
-              {referralAutoApplied && referralCode && (
-                <span className="text-[11px] font-semibold text-emerald-700">
-                  Auto-applied from referral link
-                </span>
-              )}
-            </div>
-          </div>
+          )}
 
           {/* SECTION 5: TERMS & CONDITIONS CONSENT */}
           <div className="space-y-3 pt-1">
