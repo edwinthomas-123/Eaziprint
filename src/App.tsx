@@ -126,10 +126,19 @@ function AppContent() {
   const [isAdminUser, setIsAdminUser] = useState(false);
 
   // Ensure mobile scrolling is never left locked after navigating back from payment or modal overlays
+  // and persist any incoming partner referral code (?ref=CODE) across sign-in and page transitions
   useEffect(() => {
     unlockPageScroll(true);
     void trackPageView(location.pathname);
-  }, [location.pathname]);
+    try {
+      const params = new URLSearchParams(location.search);
+      const rawRef = params.get('ref') || params.get('referral') || '';
+      const cleanRef = rawRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+      if (cleanRef.length >= 2) {
+        localStorage.setItem('eaziprints_referral_code', cleanRef);
+      }
+    } catch (_) {}
+  }, [location.pathname, location.search]);
 
   useEffect(() => {
     let active = true;
@@ -419,6 +428,12 @@ function AppContent() {
             <Route path="/pricing" element={<Pricing user={user} />} />
             <Route path="/subscription" element={<Pricing user={user} />} />
             <Route path="/shop-setup" element={<ShopSetup user={user} authLoading={authLoading} />} />
+            <Route
+              path="/r/:code"
+              element={
+                <ReferralRedirectRoute />
+              }
+            />
             <Route path="/order/:orderId/cover" element={<OrderCoverPage />} />
             <Route path="/privacy" element={<PrivacyPolicy />} />
             <Route path="/terms" element={<TermsAndConditions />} />
@@ -462,6 +477,24 @@ function AppContent() {
       {!isWhatsAppInbox && <CookieConsentBanner />}
     </div>
   );
+}
+
+function ReferralRedirectRoute() {
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  useEffect(() => {
+    const rawCode = pathname.split('/r/')[1]?.split('/')[0] || '';
+    const cleanCode = decodeURIComponent(rawCode).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+    if (cleanCode.length >= 2) {
+      try {
+        localStorage.setItem('eaziprints_referral_code', cleanCode);
+      } catch (_) {}
+      navigate(`/shop-setup?ref=${encodeURIComponent(cleanCode)}`, { replace: true });
+    } else {
+      navigate('/shop-setup', { replace: true });
+    }
+  }, [pathname, navigate]);
+  return null;
 }
 
 export default function App() {

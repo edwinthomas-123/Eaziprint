@@ -59,8 +59,12 @@ import {
   isValidPartnerCode,
   isValidUpiId,
   buildPartnerWelcomeMessage,
+  buildPartner23hFollowupMessage,
+  buildPartnerReferralLink,
+  sendWhatsAppImageByRef,
   registerKnownPartnerCodes,
   syncPartnerRecordInMemory,
+  getAllPartnersInMemory,
   removePartnerRecordFromMemory,
   registerPendingShopVerification,
   getPendingShopVerification,
@@ -6959,20 +6963,30 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       return;
     }
 
-    let partnerUpi = '';
+    let partnerDetails: { name?: string; area?: string; upiId?: string } = {
+      name: partner.name || '',
+    };
     if (eventType === 'approved') {
       const memPartner = findPartnerByCode(refCode);
-      partnerUpi = String(memPartner?.upiId || '').trim();
-      if (!partnerUpi && partner.phone) {
+      partnerDetails = {
+        name: String(memPartner?.name || partner.name || '').trim(),
+        area: String(memPartner?.area || '').trim(),
+        upiId: String(memPartner?.upiId || '').trim(),
+      };
+      if ((!partnerDetails.upiId || !partnerDetails.name || !partnerDetails.area) && partner.phone) {
         const pDoc = await getFirestoreDoc('wa_partners', partner.phone, authToken).catch(() => null);
-        partnerUpi = String(pDoc?.upiId || '').trim();
+        if (pDoc) {
+          if (!partnerDetails.name) partnerDetails.name = String(pDoc.name || '').trim();
+          if (!partnerDetails.area) partnerDetails.area = String(pDoc.area || '').trim();
+          if (!partnerDetails.upiId) partnerDetails.upiId = String(pDoc.upiId || '').trim();
+        }
       }
     }
 
     const body =
       eventType === 'signup'
         ? buildReferralSignupMessage(shopName, refCode)
-        : buildReferralApprovedMessage(shopName, refCode, planLabel || '₹499 Paid Plan', partnerUpi);
+        : buildReferralApprovedMessage(shopName, refCode, planLabel || '₹499 Paid Plan', partnerDetails);
 
     dedupSet.add(dedupKey);
     const res = await sendReferralAlertMessage({
@@ -7304,6 +7318,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (!campaign.optInConfirmed) {
         return res.status(400).json({ success: false, error: 'Opt-in confirmation is required before launching.' });
       }
+      // Remember the campaign header image for automatic 23-hour partner follow-ups
+      if (campaign.headerMediaUrl && typeof campaign.headerMediaUrl === 'string') {
+        void rememberCampaignImageForFollowup(campaignId, campaign.headerMediaUrl, req.authToken).catch(() => {});
+      }
       const startRes = await runCampaignWorker({
         fs: fsHelpers,
         campaignId,
@@ -7383,6 +7401,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       if (!phone || !templateName) {
         return res.status(400).json({ success: false, error: 'Recipient phone and templateName are required.' });
+      }
+      if (typeof headerMediaUrl === 'string' && headerMediaUrl.trim()) {
+        void rememberCampaignImageForFollowup(campaignId, headerMediaUrl.trim(), req.authToken).catch(() => {});
       }
 
       const result = await sendSingleCampaignRecipient({
@@ -7813,6 +7834,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           createdAt: Number(p.createdAt) || Date.now(),
           updatedAt: Number(p.updatedAt) || Date.now(),
           ...(p.completedAt ? { completedAt: Number(p.completedAt) } : {}),
+          ...(typeof p.followup23hSentAt === 'number' ? { followup23hSentAt: p.followup23hSentAt } : {}),
+          ...(typeof p.followup23hError === 'string' && p.followup23hError
+            ? { followup23hError: p.followup23hError.slice(0, 240) }
+            : {}),
         });
       }
       const totalKnown = registerKnownPartnerCodes(codes);
@@ -8272,10 +8297,18 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         }
       }
 
-      let partnerUpiId = String(body.partnerUpiId || '').trim().slice(0, 160);
-      if (type === 'approved' && !partnerUpiId) {
+      const partnerDetails: { name?: string; area?: string; upiId?: string } = {
+        name: partnerName === 'Partner' ? '' : partnerName,
+        upiId: String(body.partnerUpiId || '').trim().slice(0, 160),
+        area: String(body.partnerArea || '').trim().slice(0, 140),
+      };
+      if (type === 'approved' && (!partnerDetails.upiId || !partnerDetails.name || !partnerDetails.area)) {
         const pDoc = await getFirestoreDoc('wa_partners', partnerPhone, authToken).catch(() => null);
-        partnerUpiId = String(pDoc?.upiId || '').trim().slice(0, 160);
+        if (pDoc) {
+          if (!partnerDetails.name) partnerDetails.name = String(pDoc.name || '').trim().slice(0, 120);
+          if (!partnerDetails.area) partnerDetails.area = String(pDoc.area || '').trim().slice(0, 140);
+          if (!partnerDetails.upiId) partnerDetails.upiId = String(pDoc.upiId || '').trim().slice(0, 160);
+        }
       }
 
       const msgBody =
@@ -8284,7 +8317,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           : type === 'signup'
           ? buildReferralSignupMessage(shopName, partnerCode)
           : type === 'approved'
-          ? buildReferralApprovedMessage(shopName, partnerCode, planLabel, partnerUpiId)
+          ? buildReferralApprovedMessage(shopName, partnerCode, planLabel, partnerDetails)
           : type === 'spam_locked'
           ? buildReferralSpamLockedMessage(shopName, partnerCode)
           : buildReferralFreeReminderMessage(shopName, partnerCode);
@@ -8663,6 +8696,10 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       console.log(
         `[WA WEBHOOK] Processed event: ${outcome.messagesSaved} msg(s), ${outcome.receiptsSaved} receipt(s), ${outcome.optOutsAdded} opt-out(s), ${outcome.autoRepliesSent} auto-reply(s)`
       );
+      // Opportunistically check for any due 23h partner follow-ups (throttled to max once per 20 min)
+      if (Date.now() - lastPartnerFollowupCheckAt > 20 * 60 * 1000) {
+        void runPartner23hFollowups().catch(() => {});
+      }
       return res.status(200).send('EVENT_RECEIVED');
     } catch (err: any) {
       recordWebhookDiagnostic({
@@ -8688,7 +8725,288 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   }>();
 
   // Clean expired sessions periodically (long-running server only)
+  // ── 23-Hour Automatic Partner Follow-Up Engine (with Campaign Image) ──
+  const rememberedCampaignImageIds = new Set<string>();
+  let lastPartnerFollowupCheckAt = 0;
+
+  async function rememberCampaignImageForFollowup(
+    campaignId: string,
+    rawMediaRef: string,
+    authToken?: string
+  ): Promise<void> {
+    const cleanRef = String(rawMediaRef || '').trim().slice(0, 1000);
+    if (!cleanRef) return;
+    if (!/^meta:[a-zA-Z0-9_-]{3,200}$/.test(cleanRef) && !/^https?:\/\/\S+$/i.test(cleanRef)) return;
+    if (rememberedCampaignImageIds.has(campaignId)) return;
+    rememberedCampaignImageIds.add(campaignId);
+    const updated = setAutoReplyConfig({ partnerFollowup23hImageUrl: cleanRef });
+    await updateFirestoreDoc('wa_business_settings', 'default', {
+      ...updated,
+      partnerFollowup23hImageUrl: cleanRef,
+      updatedAt: Date.now(),
+    }, authToken).catch(() => {});
+  }
+
+  async function fetchCollectionDocsRest(collectionName: string, authToken?: string, pageSize = 200): Promise<any[]> {
+    const out: any[] = [];
+    const headers: Record<string, string> = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.firestoreDatabaseId || '(default)'}/documents/${encodeURIComponent(collectionName)}?pageSize=${pageSize}&key=${config.apiKey}`;
+    try {
+      const resp = await fetch(url, { headers });
+      if (!resp.ok) return out;
+      const data: any = await resp.json().catch(() => null);
+      if (Array.isArray(data?.documents)) {
+        for (const docItem of data.documents) {
+          const decoded = decodeFirestoreDoc(docItem);
+          if (decoded) {
+            const parts = String(docItem.name || '').split('/');
+            out.push({ id: parts[parts.length - 1], ...decoded });
+          }
+        }
+      }
+    } catch {}
+    return out;
+  }
+
+  async function resolveLatestCampaignImageRef(authToken?: string): Promise<string> {
+    const cached = getAutoReplyConfig().partnerFollowup23hImageUrl;
+    if (cached) return cached;
+    const settingsDoc = await getFirestoreDoc('wa_business_settings', 'default', authToken).catch(() => null);
+    if (settingsDoc?.partnerFollowup23hImageUrl) {
+      const merged = setAutoReplyConfig(settingsDoc);
+      if (merged.partnerFollowup23hImageUrl) return merged.partnerFollowup23hImageUrl;
+    }
+    if (authToken) {
+      const campaigns = await fetchCollectionDocsRest('wa_campaigns', authToken, 30);
+      const withImage = campaigns
+        .filter((c) => typeof c?.headerMediaUrl === 'string' && c.headerMediaUrl.trim())
+        .sort((a, b) => Number(b.createdAt || b.updatedAt || 0) - Number(a.createdAt || a.updatedAt || 0));
+      if (withImage[0]?.headerMediaUrl) {
+        const ref = String(withImage[0].headerMediaUrl).trim();
+        setAutoReplyConfig({ partnerFollowup23hImageUrl: ref });
+        return ref;
+      }
+    }
+    return '';
+  }
+
+  async function shopHasReferralCode(code: string): Promise<boolean> {
+    const clean = String(code || '').trim().toUpperCase();
+    if (!clean) return false;
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.firestoreDatabaseId || '(default)'}/documents:runQuery?key=${config.apiKey}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'shops' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'referralCode' },
+                op: 'EQUAL',
+                value: { stringValue: clean },
+              },
+            },
+            limit: 1,
+          },
+        }),
+      });
+      if (!resp.ok) return false;
+      const rows: any[] = await resp.json().catch(() => []);
+      return Array.isArray(rows) && rows.some((r) => Boolean(r?.document));
+    } catch {
+      return false;
+    }
+  }
+
+  async function runPartner23hFollowups(
+    authToken?: string,
+    options?: { forceSinglePhone?: string }
+  ): Promise<{ checked: number; sent: number; skipped: number; failed: number; imageUsed: boolean }> {
+    lastPartnerFollowupCheckAt = Date.now();
+    const settingsDoc = await getFirestoreDoc('wa_business_settings', 'default', authToken).catch(() => null);
+    const cfg = settingsDoc ? setAutoReplyConfig(settingsDoc) : getAutoReplyConfig();
+    if (!cfg.partnerFollowup23hEnabled && !options?.forceSinglePhone) {
+      return { checked: 0, sent: 0, skipped: 0, failed: 0, imageUsed: false };
+    }
+
+    const imageRef = await resolveLatestCampaignImageRef(authToken);
+    const partnerMap = new Map<string, any>();
+    for (const p of getAllPartnersInMemory()) {
+      if (p?.phone) partnerMap.set(p.phone, p);
+    }
+    if (authToken) {
+      const dbPartners = await fetchCollectionDocsRest('wa_partners', authToken, 300);
+      for (const p of dbPartners) {
+        const phone = normalizeWaPhone(p.phone || p.id);
+        if (phone) partnerMap.set(phone, { ...p, phone });
+      }
+    }
+
+    const now = Date.now();
+    const MIN_AGE_MS = 23 * 60 * 60 * 1000;
+    let checked = 0;
+    let sent = 0;
+    let skipped = 0;
+    let failed = 0;
+    const fsHelpers = getWaFirestoreHelpers();
+
+    for (const p of partnerMap.values()) {
+      const phone = normalizeWaPhone(p.phone);
+      const code = String(p.partnerCode || '').trim().toUpperCase();
+      if (!phone || !isValidPartnerCode(code)) continue;
+      if (options?.forceSinglePhone && phone !== normalizeWaPhone(options.forceSinglePhone)) continue;
+      if (p.status === 'paused' || p.step !== 'completed') continue;
+
+      checked++;
+      if (!options?.forceSinglePhone) {
+        if (p.followup23hSentAt) {
+          skipped++;
+          continue;
+        }
+        const createdAt = Number(p.createdAt || p.completedAt || 0);
+        if (!createdAt || now - createdAt < MIN_AGE_MS) {
+          skipped++;
+          continue;
+        }
+      }
+
+      // Skip anyone who has already referred at least 1 shop!
+      const alreadyReferred = await shopHasReferralCode(code);
+      if (alreadyReferred) {
+        skipped++;
+        continue;
+      }
+
+      // Durable cross-instance dedup so 23h reminder is never sent twice
+      const dedupDocId = `p23h_${crypto.createHmac('sha256', SERVER_PROOF_SECRET).update(`${phone}|${code}`).digest('hex').slice(0, 36)}`;
+      if (!options?.forceSinglePhone) {
+        const alreadyDoc = await getFirestoreDoc('processed_webhooks', dedupDocId).catch(() => null);
+        if (alreadyDoc) {
+          skipped++;
+          continue;
+        }
+      }
+
+      const caption = buildPartner23hFollowupMessage(cfg, { name: p.name, partnerCode: code });
+      const sendRes = imageRef
+        ? await sendWhatsAppImageByRef({ to: phone, mediaRef: imageRef, caption })
+        : await sendWhatsAppTextMessage({ to: phone, body: caption });
+
+      const sentAt = Date.now();
+      const updatedPartner = {
+        phone,
+        name: String(p.name || '').slice(0, 120),
+        area: String(p.area || '').slice(0, 140),
+        upiId: String(p.upiId || '').slice(0, 160),
+        partnerCode: code,
+        step: 'completed' as const,
+        status: 'active' as const,
+        source: (p.source || 'whatsapp_reply') as 'whatsapp_button' | 'whatsapp_reply' | 'admin_manual',
+        createdAt: Number(p.createdAt || sentAt),
+        updatedAt: sentAt,
+        completedAt: Number(p.completedAt || p.createdAt || sentAt),
+        ...(sendRes.ok
+          ? { followup23hSentAt: sentAt }
+          : {
+              followup23hSentAt: sentAt,
+              followup23hError: String(sendRes.errorMessage || sendRes.errorCode || 'Send failed').slice(0, 240),
+            }),
+        serverProof: fsHelpers.generateProof(`wa_partner:${phone}:completed:${code}:${sentAt}`),
+      };
+
+      await updateFirestoreDoc('wa_partners', phone, updatedPartner, authToken).catch(() => {});
+      syncPartnerRecordInMemory(updatedPartner);
+
+      const convMsgId = sanitizeWaMessageId(sendRes.wamid || `out_p23h_${sentAt}_${phone.slice(-4)}`);
+      await updateFirestoreDoc(
+        `wa_conversations/${phone}/messages`,
+        convMsgId,
+        {
+          id: convMsgId,
+          wamid: sendRes.wamid || convMsgId,
+          direction: 'out',
+          type: imageRef ? 'image' : 'text',
+          body: caption.slice(0, 4096),
+          status: sendRes.ok ? 'sent' : 'failed',
+          ...(sendRes.ok ? {} : { errorMessage: String(sendRes.errorMessage || 'Failed').slice(0, 240) }),
+          sentBy: 'Partner 23h Follow-Up Bot',
+          timestamp: sentAt,
+          serverProof: fsHelpers.generateProof(`wa_msg:${phone}:${convMsgId}:${sentAt}`),
+        },
+        authToken
+      ).catch(() => {});
+
+      if (sendRes.ok) {
+        sent++;
+        await updateFirestoreDoc('processed_webhooks', dedupDocId, {
+          eventId: dedupDocId,
+          event: 'partner_followup_23h',
+          processedAt: sentAt,
+          serverProof: signServerRecordProof('p23h', dedupDocId),
+        }).catch(() => {});
+      } else {
+        failed++;
+      }
+    }
+
+    return { checked, sent, skipped, failed, imageUsed: Boolean(imageRef) };
+  }
+
+  // Cron endpoint for automatic 23h partner follow-ups (secured via CRON_SECRET or Super Admin token)
+  app.all('/api/cron/partner-followup', async (req: any, res) => {
+    try {
+      const authHeader = String(req.headers.authorization || '').trim();
+      const cronSecret = String(process.env.CRON_SECRET || '').trim();
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      let authorized = false;
+      let adminToken: string | undefined;
+
+      if (cronSecret && token && timingSafeEqualStr(token, cronSecret)) {
+        authorized = true;
+      } else if (token) {
+        const verified = await verifyFirebaseIdToken(token);
+        if (verified?.email) {
+          const lowerEmail = verified.email.trim().toLowerCase();
+          const isAdmin =
+            isSuperAdminEmail(lowerEmail) ||
+            Boolean((await getFirestoreDoc('admin_roles', lowerEmail, token).catch(() => null))?.active);
+          if (isAdmin) {
+            authorized = true;
+            adminToken = token;
+          }
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({ success: false, error: 'Unauthorized' });
+      }
+      const summary = await runPartner23hFollowups(adminToken);
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Follow-up cron failed' });
+    }
+  });
+
+  // Admin 1-click trigger for 23h partner follow-ups (or sending immediately to one partner)
+  app.post('/api/admin/whatsapp/partners/run-23h-followups', async (req: any, res) => {
+    try {
+      const phone = req.body?.phone ? normalizeWaPhone(req.body.phone) || undefined : undefined;
+      const summary = await runPartner23hFollowups(req.authToken, phone ? { forceSinglePhone: phone } : undefined);
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to run 23h follow-ups' });
+    }
+  });
+
   if (!isServerless) {
+    const partnerFollowupTimer = setInterval(() => {
+      void runPartner23hFollowups().catch(() => {});
+    }, 15 * 60 * 1000);
+    partnerFollowupTimer.unref?.();
+
     const sessionCleanupTimer = setInterval(() => {
       const now = Date.now();
       for (const [code, sess] of pendingDeviceSessions.entries()) {

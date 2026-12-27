@@ -102,7 +102,38 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
   const [logo, setLogo] = useState<string | null>(null);
   const [cover, setCover] = useState<string | null>(null);
   const [nameboard, setNameboard] = useState<string | null>(null);
-  const [referralCode, setReferralCode] = useState('');
+  const [referralCode, setReferralCode] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = (params.get('ref') || params.get('referral') || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 32);
+      if (fromUrl.length >= 2) {
+        localStorage.setItem('eaziprints_referral_code', fromUrl);
+        return fromUrl;
+      }
+      const fromStorage = (localStorage.getItem('eaziprints_referral_code') || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 32);
+      return fromStorage.length >= 2 ? fromStorage : '';
+    } catch (_) {
+      return '';
+    }
+  });
+  const [referralAutoApplied, setReferralAutoApplied] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = (params.get('ref') || params.get('referral') || '').trim();
+      const fromStorage = (localStorage.getItem('eaziprints_referral_code') || '').trim();
+      return fromUrl.length >= 2 || fromStorage.length >= 2;
+    } catch (_) {
+      return false;
+    }
+  });
   const [uploadingMedia, setUploadingMedia] = useState<'logo' | 'cover' | 'nameboard' | null>(null);
 
   const [printers, setPrinters] = useState<
@@ -279,12 +310,35 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
               if (draft.upiId) setUpiId(String(draft.upiId).toLowerCase().replace(/[^a-z0-9@._-]/g, ''));
               if (draft.upiName) setUpiName(String(draft.upiName));
               if (draft.referralCode) {
-                setReferralCode(String(draft.referralCode).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32));
+                setReferralCode((prev) =>
+                  prev || String(draft.referralCode).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32)
+                );
               }
               if (typeof draft.termsAccepted === 'boolean') setTermsAccepted(draft.termsAccepted);
               if (Array.isArray(draft.printers) && draft.printers.length > 0) {
                 restoredPrinters = draft.printers.filter((p: any) => p?.name && !isFakeMockPrinter(p.name));
               }
+            }
+          } catch (_) {}
+
+          // Ensure a fresh ?ref= link or stored referral code always fills the Referral Code box on new shop signup
+          try {
+            const params = new URLSearchParams(window.location.search);
+            const urlRef = (params.get('ref') || params.get('referral') || '')
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9_-]/g, '')
+              .slice(0, 32);
+            const storedRef = (localStorage.getItem('eaziprints_referral_code') || '')
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9_-]/g, '')
+              .slice(0, 32);
+            const effectiveRef = urlRef.length >= 2 ? urlRef : storedRef.length >= 2 ? storedRef : '';
+            if (effectiveRef) {
+              setReferralCode(effectiveRef);
+              setReferralAutoApplied(true);
+              localStorage.setItem('eaziprints_referral_code', effectiveRef);
             }
           } catch (_) {}
 
@@ -752,6 +806,7 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
         }
         if (!isExistingShop) {
           localStorage.setItem('autoPrintEnabled', 'true');
+          localStorage.removeItem('eaziprints_referral_code');
         }
         localStorage.removeItem(getDraftKey(user.uid));
       } catch (_) {}
@@ -806,6 +861,14 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
           <p className="text-sm text-slate-500 mt-2 max-w-md mx-auto">
             Sign in with your Google account to register your print shop, set your rates, and get your counter QR code.
           </p>
+          {referralCode && (
+            <div className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+              <Tag className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Partner referral code <strong className="font-mono tracking-wider">{referralCode}</strong> will be applied automatically after sign-in.
+              </span>
+            </div>
+          )}
         </div>
         <p className="text-xs text-slate-600 max-w-md mx-auto border-y border-slate-100 py-3 tabular-nums">
           <span className="font-semibold text-slate-900">1000+ shops already registered all over India</span>{' '}
@@ -1579,19 +1642,34 @@ export function ShopSetup({ user, authLoading }: { user: User | null; authLoadin
                 Referral Code <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
               </label>
               <p className="text-xs text-slate-500">
-                Enter your referral code if you were invited to EaziPrints.
+                {referralAutoApplied && referralCode
+                  ? `Referral code ${referralCode} was applied automatically from your invite link.`
+                  : 'Enter your referral code if you were invited to EaziPrints.'}
               </p>
             </div>
-            <input
-              type="text"
-              maxLength={32}
-              value={referralCode}
-              onChange={(e) =>
-                setReferralCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32))
-              }
-              placeholder="e.g. EP1024"
-              className="w-full sm:w-52 px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl font-mono text-xs font-semibold text-slate-900 uppercase tracking-wider focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 outline-none"
-            />
+            <div className="flex flex-col items-start sm:items-end gap-1">
+              <input
+                type="text"
+                maxLength={32}
+                value={referralCode}
+                onChange={(e) => {
+                  const next = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+                  setReferralCode(next);
+                  setReferralAutoApplied(false);
+                }}
+                placeholder="e.g. KL482"
+                className={`w-full sm:w-52 px-3.5 py-2.5 bg-white border rounded-xl font-mono text-xs font-semibold text-slate-900 uppercase tracking-wider focus:ring-2 focus:ring-slate-900/10 outline-none ${
+                  referralAutoApplied && referralCode
+                    ? 'border-emerald-300 focus:border-emerald-500'
+                    : 'border-slate-200 focus:border-slate-400'
+                }`}
+              />
+              {referralAutoApplied && referralCode && (
+                <span className="text-[11px] font-semibold text-emerald-700">
+                  Auto-applied from referral link
+                </span>
+              )}
+            </div>
           </div>
 
           {/* SECTION 5: TERMS & CONDITIONS CONSENT */}

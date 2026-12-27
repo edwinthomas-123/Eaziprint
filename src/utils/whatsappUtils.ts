@@ -99,6 +99,9 @@ export interface WaAutomationConfig {
   partnerCommissionInfo: string;
   partnerAskDetailsText: string;
   partnerSuccessTemplate: string;
+  partnerFollowup23hEnabled?: boolean;
+  partnerFollowup23hText?: string;
+  partnerFollowup23hImageUrl?: string;
   enquiryRepliesEnabled: boolean;
   enquiryRules: WaEnquiryRule[];
   fallbackEnquiryEnabled: boolean;
@@ -130,6 +133,14 @@ export interface WaPartnerRecord {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  followup23hSentAt?: number;
+  followup23hError?: string;
+}
+
+export function buildPartnerReferralLink(code: string): string {
+  const clean = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!clean) return '';
+  return `https://www.eaziprints.com/shop-setup?ref=${encodeURIComponent(clean)}`;
 }
 
 export const INDIA_MARKETING_RATE_INR = 0.8631;

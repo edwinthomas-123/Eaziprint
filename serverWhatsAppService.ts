@@ -1339,6 +1339,8 @@ export interface WaPartnerRecord {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  followup23hSentAt?: number;
+  followup23hError?: string;
 }
 
 export interface WaAutoReplyConfig {
@@ -1353,6 +1355,9 @@ export interface WaAutoReplyConfig {
   partnerCommissionInfo: string;
   partnerAskDetailsText: string;
   partnerSuccessTemplate: string;
+  partnerFollowup23hEnabled: boolean;
+  partnerFollowup23hText: string;
+  partnerFollowup23hImageUrl: string;
   enquiryRepliesEnabled: boolean;
   enquiryRules: WaEnquiryRule[];
   fallbackEnquiryEnabled: boolean;
@@ -1483,11 +1488,22 @@ export const DEFAULT_ENQUIRY_RULES: WaEnquiryRule[] = [
   },
 ];
 
+export const PARTNER_REFERRAL_BASE_URL = 'https://www.eaziprints.com/shop-setup?ref=';
+
+export function buildPartnerReferralLink(code: string): string {
+  const clean = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!clean) return 'https://www.eaziprints.com/shop-setup';
+  return `${PARTNER_REFERRAL_BASE_URL}${encodeURIComponent(clean)}`;
+}
+
 export const DEFAULT_PARTNER_ASK_DETAILS_TEXT =
-  '*Become an EaziPrints Partner!* 🤝\n\nTo generate your unique 5-character *Partner Code*, please reply with:\n\n1. *Area / City* (e.g. Kochi)\n2. *Full Name* (e.g. Rahul Nair)\n\nYou can send both in one message like:\n_Kochi, Rahul Nair_\n\n_(We will ask for your UPI ID only after your first ₹400 commission is approved.)_\n\n(Reply *CANCEL* anytime to exit.)';
+  '*Become an EaziPrints Partner!* 🤝\n\nReply *PARTNER* anytime to receive your instant Partner Code & personal referral link.\n\n_(We send ₹400 directly to your UPI ID after a referred shop upgrades to a ₹499+ paid plan. We ask for your Name, Place & UPI ID only after your first shop pays!)_';
 
 export const DEFAULT_PARTNER_SUCCESS_TEMPLATE =
-  '🎉 *Welcome to EaziPrints Partners, {{NAME}}!*\n\nYour unique *Partner Code* is:\n*{{CODE}}*\n_(Area: {{AREA}})_\n\n📺 *Shop Setup Video (Share with shops):*\n{{VIDEO_URL}}\n\n💼 *What Partners Do:*\n1. Introduce EaziPrints to Print Shops, Xerox / Photostat & DTP centers you visit.\n2. Help them register using the setup video above.\n3. {{COMMISSION_INFO}}\n\n📝 *Where Shops Enter Your Code:*\nVisit https://eaziprints.com -> *Register Shop* -> enter *{{CODE}}* in the *Referral Code (Optional)* box.\n\nSave this message and reply *SUPPORT* anytime if you need help!';
+  '🎉 *Welcome to EaziPrints Partners!*\n\nYour unique *Partner Code* is:\n*{{CODE}}*\n\n🔗 *Your Personal Referral Link (Share with print shops):*\n{{REF_LINK}}\n_(When a shop opens your link, they go straight to Shop Setup with your code filled in automatically — all credit goes to you!)_\n\n📺 *Shop Setup Video:*\n{{VIDEO_URL}}\n\n💰 *How Payout Works:*\nWe send *₹400 directly to your UPI ID* after a referred shop changes to a *₹499+ paid plan*. Once your first shop pays, we will ask for your *Name, Place & UPI ID* right here!\n\nSave this message and reply *SUPPORT* anytime if you need help.';
+
+export const DEFAULT_PARTNER_FOLLOWUP_23H_TEXT =
+  '⏰ *You are losing ₹400!*\n\nYour Partner Code *{{CODE}}* hasn\'t referred any print shop yet.\n\nShare your personal link with any Print Shop, Xerox, or DTP center right now:\n{{REF_LINK}}\n\nWhen they register using your link, your code fills in automatically — and we send *₹400 directly to your UPI ID* after they change to a *₹499+ paid plan*! 💰';
 
 export const DEFAULT_SETUP_VIDEO_URL = 'https://youtu.be/ouVW9A6F_J8';
 
@@ -1503,9 +1519,12 @@ const DEFAULT_AUTO_REPLY_CONFIG: WaAutoReplyConfig = {
   partnerFlowEnabled: true,
   partnerVideoUrl: DEFAULT_SETUP_VIDEO_URL,
   partnerCommissionInfo:
-    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.',
+    'We send ₹400 directly to your UPI ID after a referred shop changes to a ₹499+ paid plan.',
   partnerAskDetailsText: DEFAULT_PARTNER_ASK_DETAILS_TEXT,
   partnerSuccessTemplate: DEFAULT_PARTNER_SUCCESS_TEMPLATE,
+  partnerFollowup23hEnabled: true,
+  partnerFollowup23hText: DEFAULT_PARTNER_FOLLOWUP_23H_TEXT,
+  partnerFollowup23hImageUrl: '',
   enquiryRepliesEnabled: true,
   enquiryRules: DEFAULT_ENQUIRY_RULES.map((r) => ({ ...r, keywords: [...r.keywords] })),
   fallbackEnquiryEnabled: true,
@@ -1744,7 +1763,17 @@ export function syncPartnerRecordInMemory(record: Partial<WaPartnerRecord> & { p
     ...(record.completedAt ?? existing?.completedAt
       ? { completedAt: record.completedAt ?? existing?.completedAt }
       : {}),
+    ...(record.followup23hSentAt ?? existing?.followup23hSentAt
+      ? { followup23hSentAt: record.followup23hSentAt ?? existing?.followup23hSentAt }
+      : {}),
+    ...(record.followup23hError ?? existing?.followup23hError
+      ? { followup23hError: String(record.followup23hError ?? existing?.followup23hError).slice(0, 240) }
+      : {}),
   });
+}
+
+export function getAllPartnersInMemory(): WaPartnerRecord[] {
+  return Array.from(partnerSessions.values());
 }
 
 export function removePartnerRecordFromMemory(phone: string): void {
@@ -1970,18 +1999,44 @@ export function buildReferralApprovedMessage(
   shopName: string,
   code: string,
   planLabel: string = '₹499 Paid Plan',
-  existingUpi?: string
+  existingUpiOrPartner?: string | { name?: string; area?: string; upiId?: string }
 ): string {
   const cleanName = String(shopName || 'your referred shop').trim().slice(0, 120);
   const cleanCode = String(code || '').trim().toUpperCase();
-  const cleanUpi = String(existingUpi || '').trim();
-  const upiLine = cleanUpi
-    ? `Your *₹400 commission* will be credited directly to your UPI (*${cleanUpi}*) within *24 hours*. (Reply with a new UPI ID if you'd like us to use a different one.)`
-    : `Please reply here with your *UPI ID / GPay ID* (e.g. _rahul@okicici_ or _9876543210@ybl_) so we can send your *₹400 commission* directly within *24 hours*.`;
+  const partnerName =
+    typeof existingUpiOrPartner === 'object' && existingUpiOrPartner
+      ? String(existingUpiOrPartner.name || '').trim()
+      : '';
+  const partnerArea =
+    typeof existingUpiOrPartner === 'object' && existingUpiOrPartner
+      ? String(existingUpiOrPartner.area || '').trim()
+      : '';
+  const cleanUpi =
+    typeof existingUpiOrPartner === 'string'
+      ? existingUpiOrPartner.trim()
+      : String(existingUpiOrPartner?.upiId || '').trim();
+
+  const missing: string[] = [];
+  if (!cleanUpi) missing.push('*UPI ID* (e.g. rahul@okicici)');
+  if (typeof existingUpiOrPartner === 'object' && existingUpiOrPartner) {
+    if (!partnerName) missing.push('*Name*');
+    if (!partnerArea) missing.push('*Place / City*');
+  }
+
+  const payoutNote =
+    'We send money directly to your *UPI ID* after a referred shop changes to a *paid plan (₹499 or above)*.';
+
+  const actionLine =
+    missing.length === 0
+      ? `Your *₹400 commission* will be credited directly to your UPI (*${cleanUpi}*) within *24 hours*. (Reply with a new UPI ID if you'd like us to use a different one.)`
+      : missing.length === 3
+      ? `Please reply here with your *Name, Place, and UPI ID* so we can send your *₹400 commission* directly within *24 hours*:\n_Rahul Nair, Kochi, rahul@okicici_`
+      : `Please reply here with your ${missing.join(' & ')} so we can send your *₹400 commission* directly within *24 hours*.`;
+
   return [
     `🎉 *Congratulations! Your ₹400 is Approved!*`,
     `Your referred shop *${cleanName}* (Code: *${cleanCode}*) upgraded to the *${planLabel}*.`,
-    `${upiLine}\n\nThank you for partnering with EaziPrints!`,
+    `${payoutNote}\n\n${actionLine}\n\nThank you for partnering with EaziPrints!`,
   ].join('\n\n');
 }
 
@@ -2043,20 +2098,26 @@ export function buildPartnerWelcomeMessage(
   partner: { name?: string; area?: string; upiId?: string; partnerCode: string }
 ): string {
   const videoUrl = resolveEffectiveVideoUrl(cfg);
+  const cleanCode = (partner.partnerCode || '').trim().toUpperCase();
+  const refLink = buildPartnerReferralLink(cleanCode);
   const commissionInfo =
     (cfg.partnerCommissionInfo || '').trim() ||
-    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
+    'We send ₹400 directly to your UPI ID after a referred shop changes to a ₹499+ paid plan.';
   const template = (cfg.partnerSuccessTemplate || '').trim() || DEFAULT_PARTNER_SUCCESS_TEMPLATE;
   const cleanUpi = (partner.upiId || '').trim();
-  return template
+  let rendered = template
     .replace(/\{\{\s*NAME\s*\}\}/gi, (partner.name || 'Partner').trim())
     .replace(/\{\{\s*AREA\s*\}\}/gi, (partner.area || '-').trim())
     .replace(/\s*\|\s*UPI:\s*\{\{\s*UPI\s*\}\}/gi, cleanUpi ? ` | UPI: ${cleanUpi}` : '')
     .replace(/\{\{\s*UPI\s*\}\}/gi, cleanUpi || 'Shared after approval')
-    .replace(/\{\{\s*CODE\s*\}\}/gi, (partner.partnerCode || '').trim().toUpperCase())
+    .replace(/\{\{\s*CODE\s*\}\}/gi, cleanCode)
+    .replace(/\{\{\s*REF_LINK\s*\}\}/gi, refLink)
     .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
-    .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, commissionInfo)
-    .slice(0, 4096);
+    .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, commissionInfo);
+  if (!template.includes('{{REF_LINK}}') && !rendered.includes(refLink)) {
+    rendered += `\n\n🔗 *Your Personal Referral Link:*\n${refLink}`;
+  }
+  return rendered.slice(0, 4096);
 }
 
 export function buildPartnerExistingMessage(
@@ -2064,25 +2125,43 @@ export function buildPartnerExistingMessage(
   partner: { name?: string; area?: string; upiId?: string; partnerCode: string }
 ): string {
   const videoUrl = resolveEffectiveVideoUrl(cfg);
-  const name = (partner.name || 'Partner').trim();
+  const name = (partner.name || '').trim();
   const area = (partner.area || '').trim();
   const upi = (partner.upiId || '').trim();
   const code = (partner.partnerCode || '').trim().toUpperCase();
+  const refLink = buildPartnerReferralLink(code);
   const metaParts: string[] = [];
-  if (area) metaParts.push(`Area: ${area}`);
+  if (area) metaParts.push(`Place: ${area}`);
   if (upi) metaParts.push(`UPI: ${upi}`);
   const metaLine = metaParts.length ? `\n_(${metaParts.join(' | ')})_` : '';
   return [
-    `👋 *You're already registered, ${name}!*`,
-    `Your existing *Partner Code* is:\n*${code}*${metaLine}`,
-    `📺 *Shop Setup Video (Share with shops):*\n${videoUrl}`,
-    `📝 *Where Shops Enter Your Code:*\nhttps://eaziprints.com -> *Register Shop* -> enter *${code}* in *Referral Code*.`,
-    upi
-      ? `Need to update your UPI or Area? Reply with a new *UPI ID* or *SUPPORT*.`
-      : `We'll ask for your *UPI ID* after your first ₹400 commission is approved (or reply with it anytime).`,
+    `👋 *You're already registered${name ? `, ${name}` : ''}!*`,
+    `Your unique *Partner Code* is:\n*${code}*${metaLine}`,
+    `🔗 *Your Personal Referral Link (Share with shops):*\n${refLink}\n_(Your referral code fills in automatically — all credit goes to you!)_`,
+    `📺 *Shop Setup Video:*\n${videoUrl}`,
+    `💰 We send *₹400 directly to your UPI ID* after a referred shop changes to a *₹499+ paid plan*.${upi ? '' : ' Once your first shop pays, we will ask for your Name, Place & UPI ID here!'}`,
   ]
     .join('\n\n')
     .slice(0, 4096);
+}
+
+export function buildPartner23hFollowupMessage(
+  cfg: WaAutoReplyConfig,
+  partner: { name?: string; partnerCode: string }
+): string {
+  const cleanCode = (partner.partnerCode || '').trim().toUpperCase();
+  const refLink = buildPartnerReferralLink(cleanCode);
+  const videoUrl = resolveEffectiveVideoUrl(cfg);
+  const template = (cfg.partnerFollowup23hText || '').trim() || DEFAULT_PARTNER_FOLLOWUP_23H_TEXT;
+  let rendered = template
+    .replace(/\{\{\s*NAME\s*\}\}/gi, (partner.name || 'Partner').trim())
+    .replace(/\{\{\s*CODE\s*\}\}/gi, cleanCode)
+    .replace(/\{\{\s*REF_LINK\s*\}\}/gi, refLink)
+    .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl);
+  if (!rendered.includes(refLink)) {
+    rendered += `\n\n${refLink}`;
+  }
+  return rendered.slice(0, 1024);
 }
 
 function isPartnerTriggerMessage(text: string): boolean {
@@ -2313,11 +2392,32 @@ export function setAutoReplyConfig(partial: Partial<WaAutoReplyConfig>): WaAutoR
         typeof partial.partnerSuccessTemplate === 'string'
           ? partial.partnerSuccessTemplate.slice(0, 2000)
           : autoReplyConfigCache.partnerSuccessTemplate;
-      // Auto-migrate legacy saved default template showing UPI upfront
-      if (raw.includes('_(Area: {{AREA}} | UPI: {{UPI}})_')) {
-        return raw.replace('_(Area: {{AREA}} | UPI: {{UPI}})_', '_(Area: {{AREA}})_');
+      // Auto-migrate legacy saved templates that lacked personal referral link or showed UPI upfront
+      if (
+        raw.includes('_(Area: {{AREA}} | UPI: {{UPI}})_') ||
+        raw.includes('Visit https://eaziprints.com -> *Register Shop*')
+      ) {
+        return DEFAULT_PARTNER_SUCCESS_TEMPLATE;
       }
       return raw;
+    })(),
+    partnerFollowup23hEnabled:
+      typeof partial.partnerFollowup23hEnabled === 'boolean'
+        ? partial.partnerFollowup23hEnabled
+        : autoReplyConfigCache.partnerFollowup23hEnabled,
+    partnerFollowup23hText:
+      typeof partial.partnerFollowup23hText === 'string'
+        ? partial.partnerFollowup23hText.slice(0, 1024)
+        : autoReplyConfigCache.partnerFollowup23hText,
+    partnerFollowup23hImageUrl: (() => {
+      const raw =
+        typeof partial.partnerFollowup23hImageUrl === 'string'
+          ? partial.partnerFollowup23hImageUrl.trim().slice(0, 1000)
+          : autoReplyConfigCache.partnerFollowup23hImageUrl;
+      if (!raw) return '';
+      if (/^meta:[a-zA-Z0-9_-]{3,200}$/.test(raw)) return raw;
+      if (/^https?:\/\/\S+$/i.test(raw)) return raw;
+      return autoReplyConfigCache.partnerFollowup23hImageUrl;
     })(),
     enquiryRepliesEnabled:
       typeof partial.enquiryRepliesEnabled === 'boolean'
@@ -2583,6 +2683,75 @@ export async function sendWhatsAppMediaMessage(params: {
       errorMessage: String(err?.message || 'Network error sending media').slice(0, 380),
     };
   }
+}
+
+export async function sendWhatsAppImageByRef(params: {
+  to: string;
+  mediaRef: string;
+  caption?: string;
+}): Promise<{
+  ok: boolean;
+  wamid?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  const ref = String(params.mediaRef || '').trim();
+  const caption = String(params.caption || '').trim().slice(0, 1024);
+  if (ref.startsWith('meta:')) {
+    const mediaId = ref.slice(5).trim();
+    if (mediaId) {
+      return sendWhatsAppMediaMessage({
+        to: params.to,
+        mediaType: 'image',
+        mediaId,
+        caption,
+      });
+    }
+  }
+  if (/^https?:\/\/\S+$/i.test(ref)) {
+    const cfg = getWhatsAppEnvConfig();
+    if (!cfg.configured) {
+      return { ok: false, errorCode: 'NOT_CONFIGURED', errorMessage: 'WhatsApp Cloud API not configured.' };
+    }
+    const normalizedTo = normalizeWaPhone(params.to);
+    if (!normalizedTo) {
+      return { ok: false, errorCode: 'INVALID_PHONE', errorMessage: 'Invalid recipient phone number.' };
+    }
+    try {
+      const url = `https://graph.facebook.com/${cfg.graphVersion}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: normalizedTo,
+          type: 'image',
+          image: {
+            link: ref,
+            ...(caption ? { caption } : {}),
+          },
+        }),
+      });
+      const data: any = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          errorCode: String(data?.error?.code || resp.status),
+          errorMessage: String(
+            data?.error?.error_data?.details || data?.error?.message || `Meta API HTTP ${resp.status}`
+          ).slice(0, 380),
+        };
+      }
+      return { ok: true, wamid: String(data?.messages?.[0]?.id || '') };
+    } catch (err: any) {
+      return { ok: false, errorCode: 'NETWORK_ERROR', errorMessage: err?.message || 'Failed to send image URL' };
+    }
+  }
+  return sendWhatsAppTextMessage({ to: params.to, body: caption });
 }
 
 export async function downloadMediaFromMeta(mediaId: string): Promise<{
@@ -3074,6 +3243,8 @@ export async function handleMetaWebhookEvents(params: {
             createdAt: rec.createdAt,
             updatedAt: rec.updatedAt,
             ...(rec.completedAt ? { completedAt: rec.completedAt } : {}),
+            ...(rec.followup23hSentAt ? { followup23hSentAt: rec.followup23hSentAt } : {}),
+            ...(rec.followup23hError ? { followup23hError: rec.followup23hError.slice(0, 240) } : {}),
           });
           if (!ok) {
             errors.push(`partner_write_failed:${rec.phone}`);
@@ -3210,24 +3381,43 @@ export async function handleMetaWebhookEvents(params: {
               continue;
             }
 
+            // INSTANT Partner Code + Personal Referral Link generation (zero friction — no upfront form!)
             const source: 'whatsapp_button' | 'whatsapp_reply' =
               reason === 'quick_reply_button' ? 'whatsapp_button' : 'whatsapp_reply';
-            const started: WaPartnerRecord = {
+            const newCode = generateUniquePartnerCode();
+            const instantPartner: WaPartnerRecord = {
               phone: fromPhone,
               name: existingSession?.name || '',
               area: existingSession?.area || '',
               upiId: existingSession?.upiId || '',
-              partnerCode: '',
-              step: 'awaiting_details',
+              partnerCode: newCode,
+              step: 'completed',
               status: 'active',
               source,
               createdAt: existingSession?.createdAt || now,
               updatedAt: now,
+              completedAt: now,
             };
-            partnerSessions.set(fromPhone, started);
-            await persistPartnerDoc(started);
-            const askMsg = (ar.partnerAskDetailsText || DEFAULT_PARTNER_ASK_DETAILS_TEXT).trim();
-            await sendAndMirrorAutoReply(askMsg, 'Partner Bot');
+            partnerSessions.set(fromPhone, instantPartner);
+            await persistPartnerDoc(instantPartner);
+            const welcomeMsg = buildPartnerWelcomeMessage(ar, instantPartner);
+            await sendAndMirrorAutoReply(welcomeMsg, 'Partner Bot');
+            const refLink = buildPartnerReferralLink(newCode);
+            const noteProof = fs.generateProof(`wa_conv:${fromPhone}:${Date.now()}`);
+            await upsertConversationWithIncrement({
+              fs,
+              phone: fromPhone,
+              fields: {
+                phone: fromPhone,
+                ...(instantPartner.name ? { contactName: instantPartner.name.slice(0, 160) } : {}),
+                ...(instantPartner.area ? { city: instantPartner.area.slice(0, 120) } : {}),
+                notes: `Partner Code: ${newCode} | Link: ${refLink}${instantPartner.upiId ? ` | UPI: ${instantPartner.upiId}` : ''}`.slice(0, 2000),
+                status: 'open',
+                lastMessageAt: Date.now(),
+                serverProof: noteProof,
+                updatedAt: Date.now(),
+              },
+            });
             continue;
           }
 
@@ -3316,7 +3506,7 @@ export async function handleMetaWebhookEvents(params: {
             continue;
           }
 
-          // 3b. Capture UPI ID when a completed partner replies with it (e.g. after ₹400 commission approval)
+          // 3b. Capture Name, Place & UPI ID when a completed partner replies (e.g. after ₹400 commission approval)
           const capturedUpi = extractPayoutUpiFromReply(cleanIncomingText);
           if (capturedUpi) {
             let completedPartner: WaPartnerRecord | null =
@@ -3343,8 +3533,20 @@ export async function handleMetaWebhookEvents(params: {
               }
             }
             if (completedPartner) {
+              // Parse optional Name and Place sent alongside the UPI ID (e.g. "Rahul Nair, Kochi, rahul@okicici")
+              const parsedPayout = parsePartnerDetailsFromMessage(cleanIncomingText, {
+                area: '',
+                name: '',
+                upiId: capturedUpi,
+                step: 'awaiting_details',
+              });
+              // Support both "Name, Place, UPI" and "Place, Name, UPI" — prefer labeled values if provided
+              const nextName = (parsedPayout.name || completedPartner.name || '').trim().slice(0, 120);
+              const nextArea = (parsedPayout.area || completedPartner.area || '').trim().slice(0, 140);
               const withUpi: WaPartnerRecord = {
                 ...completedPartner,
+                name: nextName,
+                area: nextArea,
                 upiId: capturedUpi,
                 updatedAt: Date.now(),
               };
@@ -3356,17 +3558,20 @@ export async function handleMetaWebhookEvents(params: {
                 phone: fromPhone,
                 fields: {
                   phone: fromPhone,
-                  contactName: (withUpi.name || '').slice(0, 160),
-                  city: (withUpi.area || '').slice(0, 120),
-                  notes: `Partner Code: ${withUpi.partnerCode} | UPI: ${capturedUpi}${withUpi.area ? ` | Area: ${withUpi.area}` : ''}`.slice(0, 2000),
+                  ...(withUpi.name ? { contactName: withUpi.name.slice(0, 160) } : {}),
+                  ...(withUpi.area ? { city: withUpi.area.slice(0, 120) } : {}),
+                  notes: `Partner Code: ${withUpi.partnerCode} | UPI: ${capturedUpi}${withUpi.name ? ` | Name: ${withUpi.name}` : ''}${withUpi.area ? ` | Place: ${withUpi.area}` : ''}`.slice(0, 2000),
                   status: 'open',
                   lastMessageAt: Date.now(),
                   serverProof: noteProof,
                   updatedAt: Date.now(),
                 },
               });
+              const savedLines = [`UPI: *${capturedUpi}*`];
+              if (withUpi.name) savedLines.push(`Name: *${withUpi.name}*`);
+              if (withUpi.area) savedLines.push(`Place: *${withUpi.area}*`);
               await sendAndMirrorAutoReply(
-                `✅ *UPI ID Saved!*\n\nWe've linked *${capturedUpi}* to your partner account (*${withUpi.partnerCode}*).\nOur team will transfer your approved commission directly to this UPI within *24 hours*. Thank you for partnering with EaziPrints!`,
+                `✅ *Payout Details Saved!*\n\n${savedLines.join('\n')}\nPartner Code: *${withUpi.partnerCode}*\n\nWe send money directly to your UPI ID after a referred shop changes to a *₹499+ paid plan*. Thank you for partnering with EaziPrints!`,
                 'Partner Bot'
               );
               continue;

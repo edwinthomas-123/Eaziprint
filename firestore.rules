@@ -478,6 +478,7 @@ service cloud.firestore {
       return data.keys().hasOnly([
           'greetingEnabled', 'greetingText', 'awayEnabled', 'awayText', 'hoursStart', 'hoursEnd',
           'partnerFlowEnabled', 'partnerVideoUrl', 'partnerCommissionInfo', 'partnerAskDetailsText', 'partnerSuccessTemplate',
+          'partnerFollowup23hEnabled', 'partnerFollowup23hText', 'partnerFollowup23hImageUrl',
           'enquiryRepliesEnabled', 'enquiryRules', 'fallbackEnquiryEnabled', 'fallbackEnquiryText',
           'expiryReminderEnabled', 'expiryReminderText', 'expiryReminderTemplateName', 'expiryReminderTemplateLang',
           'updatedAt'
@@ -493,6 +494,9 @@ service cloud.firestore {
         (!('partnerCommissionInfo' in data) || (data.partnerCommissionInfo is string && data.partnerCommissionInfo.size() <= 500)) &&
         (!('partnerAskDetailsText' in data) || (data.partnerAskDetailsText is string && data.partnerAskDetailsText.size() <= 1500)) &&
         (!('partnerSuccessTemplate' in data) || (data.partnerSuccessTemplate is string && data.partnerSuccessTemplate.size() <= 2000)) &&
+        (!('partnerFollowup23hEnabled' in data) || data.partnerFollowup23hEnabled is bool) &&
+        (!('partnerFollowup23hText' in data) || (data.partnerFollowup23hText is string && data.partnerFollowup23hText.size() <= 1024)) &&
+        (!('partnerFollowup23hImageUrl' in data) || (data.partnerFollowup23hImageUrl is string && data.partnerFollowup23hImageUrl.size() <= 1000 && (data.partnerFollowup23hImageUrl == '' || data.partnerFollowup23hImageUrl.matches('^https?://.*') || data.partnerFollowup23hImageUrl.matches('^meta:[a-zA-Z0-9_-]{3,200}$')))) &&
         (!('enquiryRepliesEnabled' in data) || data.enquiryRepliesEnabled is bool) &&
         (!('enquiryRules' in data) || (data.enquiryRules is list && data.enquiryRules.size() <= 25)) &&
         (!('fallbackEnquiryEnabled' in data) || data.fallbackEnquiryEnabled is bool) &&
@@ -525,7 +529,8 @@ service cloud.firestore {
       return data.keys().hasAll(['phone', 'step', 'status', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'phone', 'name', 'area', 'upiId', 'partnerCode', 'step', 'status',
-          'source', 'notes', 'serverProof', 'createdAt', 'updatedAt', 'completedAt'
+          'source', 'notes', 'serverProof', 'createdAt', 'updatedAt', 'completedAt',
+          'followup23hSentAt', 'followup23hError'
         ]) &&
         isValidWaPhone(data.phone) && data.phone == phone &&
         (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
@@ -539,7 +544,9 @@ service cloud.firestore {
         (!('serverProof' in data) || (data.serverProof is string && data.serverProof.size() == 64)) &&
         data.createdAt is number &&
         data.updatedAt is number &&
-        (!('completedAt' in data) || data.completedAt is number);
+        (!('completedAt' in data) || data.completedAt is number) &&
+        (!('followup23hSentAt' in data) || data.followup23hSentAt is number) &&
+        (!('followup23hError' in data) || (data.followup23hError is string && data.followup23hError.size() <= 240));
     }
 
     function isValidWaPartnerLookupPayload(data, lookupId) {

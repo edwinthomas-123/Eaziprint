@@ -12,6 +12,7 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  Link2,
   Loader2,
   Pause,
   Play,
@@ -42,6 +43,7 @@ import {
   WaAutomationConfig,
   WaEnquiryRule,
   WaPartnerRecord,
+  buildPartnerReferralLink,
   downloadCsv,
   isValidPartnerCode,
   isValidUpiId,
@@ -93,17 +95,22 @@ function renderPreviewTemplate(
   sample: { name: string; area: string; upi: string; code: string }
 ): string {
   const videoUrl = sanitizeHttpUrl(cfg.partnerVideoUrl) || 'https://youtu.be/ouVW9A6F_J8';
+  const refLink = buildPartnerReferralLink(sample.code);
   const comm =
     (cfg.partnerCommissionInfo || '').trim() ||
-    'Once a shop subscribes and pays, your commission is credited directly to your UPI / GPay within 24 hours.';
-  return (cfg.partnerSuccessTemplate || '')
+    'We send ₹400 directly to your UPI ID after a referred shop changes to a paid plan (₹499 or above).';
+  const raw = cfg.partnerSuccessTemplate || '';
+  const hasRefLink = /\{\{\s*REF_LINK\s*\}\}/i.test(raw);
+  const rendered = raw
     .replace(/\{\{\s*NAME\s*\}\}/gi, sample.name)
     .replace(/\{\{\s*AREA\s*\}\}/gi, sample.area)
     .replace(/\s*\|\s*UPI:\s*\{\{\s*UPI\s*\}\}/gi, sample.upi ? ` | UPI: ${sample.upi}` : '')
-    .replace(/\{\{\s*UPI\s*\}\}/gi, sample.upi || 'Shared after approval')
+    .replace(/\{\{\s*UPI\s*\}\}/gi, sample.upi || 'Asked after first ₹499+ payment')
     .replace(/\{\{\s*CODE\s*\}\}/gi, sample.code)
+    .replace(/\{\{\s*REF_LINK\s*\}\}/gi, refLink)
     .replace(/\{\{\s*VIDEO_URL\s*\}\}/gi, videoUrl)
     .replace(/\{\{\s*COMMISSION_INFO\s*\}\}/gi, comm);
+  return hasRefLink ? rendered : `${rendered}\n\n🔗 *Your Referral Link:* ${refLink}`;
 }
 
 export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
@@ -130,6 +137,8 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
   const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'in_progress' | 'paused'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [resendingPhone, setResendingPhone] = useState<string | null>(null);
+  const [runningFollowups, setRunningFollowups] = useState(false);
+  const [sendingFollowupPhone, setSendingFollowupPhone] = useState<string | null>(null);
   const [confirmDeletePhone, setConfirmDeletePhone] = useState<string | null>(null);
 
   // Add / Edit Partner modal
@@ -328,6 +337,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
           shopId: shop.id,
           partnerPhone: partner.phone,
           partnerName: partner.name || 'Partner',
+          partnerArea: partner.area || '',
           partnerCode: partner.partnerCode || '',
           partnerUpiId: partner.upiId || '',
           shopName: shop.name || 'Print Shop',
@@ -543,12 +553,49 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
     }
   };
 
+  const handleRun23hFollowups = async (singlePhone?: string) => {
+    if (singlePhone) setSendingFollowupPhone(singlePhone);
+    else setRunningFollowups(true);
+    try {
+      const headers = await getAdminHeaders();
+      const resp = await fetch('/api/admin/whatsapp/partners/run-23h-followups', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(singlePhone ? { phone: singlePhone } : {}),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Could not run 23h follow-ups');
+      }
+      if (singlePhone) {
+        if (data.sent > 0) {
+          toast.success(data.imageUsed ? 'Sent 23h reminder with campaign image!' : 'Sent 23h reminder message!');
+        } else if (data.failed > 0) {
+          toast.error('Failed to deliver 23h reminder on WhatsApp');
+        } else {
+          toast.success('Skipped (partner already referred a shop)');
+        }
+      } else {
+        toast.success(
+          `23h Follow-Ups: Sent ${data.sent} · Skipped ${data.skipped} · Failed ${data.failed}${data.imageUsed ? ' (with image)' : ''}`
+        );
+      }
+      await loadPartnersAndShops();
+    } catch (err: any) {
+      toast.error(err?.message || '23h follow-up failed');
+    } finally {
+      if (singlePhone) setSendingFollowupPhone(null);
+      else setRunningFollowups(false);
+    }
+  };
+
   const handleExportCsv = () => {
-    const headers = ['Partner Code', 'Name', 'Phone', 'Area', 'UPI ID', 'Step', 'Status', 'Shops Referred', 'Source', 'Updated At'];
+    const headers = ['Partner Code', 'Referral Link', 'Name', 'Phone', 'Area', 'UPI ID', 'Step', 'Status', 'Shops Referred', '23h Reminder', 'Source', 'Updated At'];
     const rows = filteredPartners.map((p) => {
       const code = String(p.partnerCode || '').toUpperCase();
       return [
         code,
+        code ? buildPartnerReferralLink(code) : '',
         p.name || '',
         p.phone,
         p.area || '',
@@ -556,6 +603,11 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
         STEP_LABELS[p.step] || p.step,
         p.status,
         code ? shopRefCounts[code] || 0 : 0,
+        p.followup23hSentAt
+          ? p.followup23hError
+            ? `Failed: ${p.followup23hError}`
+            : new Date(p.followup23hSentAt).toLocaleString('en-IN')
+          : 'Not sent',
         SOURCE_LABELS[p.source || ''] || p.source || '',
         p.updatedAt ? new Date(p.updatedAt).toLocaleString('en-IN') : '',
       ];
@@ -693,6 +745,20 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
             <>
               <button
                 type="button"
+                onClick={() => handleRun23hFollowups()}
+                disabled={runningFollowups || loading}
+                className="h-9 px-3 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                title="Send the ₹400 reminder + campaign image to eligible partners with 0 referrals after 23 hours"
+              >
+                {runningFollowups ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <BellRing className="w-3.5 h-3.5" />
+                )}
+                <span>Run 23h Follow-Ups</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleExportCsv}
                 disabled={filteredPartners.length === 0}
                 className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -760,7 +826,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
               <Users className="w-8 h-8 text-slate-300 mx-auto" />
               <p className="text-sm font-semibold text-slate-700">No partners yet</p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                When a printer technician clicks <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong> on WhatsApp, the bot asks only for their Area &amp; Name, generates a unique 5-character code (2 letters + 3 digits), and asks for their UPI ID only after their ₹400 commission is approved.
+                When a printer technician clicks <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong> on WhatsApp, the bot <strong>instantly</strong> creates their unique 5-character code and personal Shop Setup link. If they still have 0 referrals after 23 hours, a reminder with your campaign image goes out automatically. Name, Place &amp; UPI ID are requested only after a referred shop pays for a ₹499+ plan.
               </p>
             </div>
           ) : (
@@ -794,22 +860,39 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                         <tr className={`hover:bg-slate-50/70 transition ${isExpanded ? 'bg-slate-50/60' : ''}`}>
                           <td className="py-3 px-4 whitespace-nowrap">
                             {code ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <span className="font-mono font-bold text-sm tracking-wider text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
-                                  {code}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(code, `code_${p.phone}`)}
-                                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                                  title="Copy partner code"
-                                >
-                                  {copiedId === `code_${p.phone}` ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                  ) : (
-                                    <Copy className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
+                              <div className="space-y-1">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <span className="font-mono font-bold text-sm tracking-wider text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
+                                    {code}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(code, `code_${p.phone}`)}
+                                    className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                    title="Copy partner code"
+                                  >
+                                    {copiedId === `code_${p.phone}` ? (
+                                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </div>
+                                <div>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(buildPartnerReferralLink(code), `link_${p.phone}`)}
+                                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 hover:text-emerald-800 hover:underline cursor-pointer"
+                                    title={buildPartnerReferralLink(code)}
+                                  >
+                                    {copiedId === `link_${p.phone}` ? (
+                                      <Check className="w-3 h-3" />
+                                    ) : (
+                                      <Link2 className="w-3 h-3" />
+                                    )}
+                                    <span>{copiedId === `link_${p.phone}` ? 'Link copied' : 'Copy link'}</span>
+                                  </button>
+                                </div>
                               </div>
                             ) : (
                               <span className="text-slate-400 italic">Pending</span>
@@ -845,19 +928,31 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                             )}
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
-                            {p.status === 'paused' ? (
-                              <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
-                                Paused
-                              </span>
-                            ) : p.step === 'completed' ? (
-                              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                                Code Issued
-                              </span>
-                            ) : (
-                              <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
-                                {STEP_LABELS[p.step] || p.step}
-                              </span>
-                            )}
+                            <div className="space-y-1">
+                              {p.status === 'paused' ? (
+                                <span className="inline-block text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
+                                  Paused
+                                </span>
+                              ) : p.step === 'completed' ? (
+                                <span className="inline-block text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                  Code Issued
+                                </span>
+                              ) : (
+                                <span className="inline-block text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                                  {STEP_LABELS[p.step] || p.step}
+                                </span>
+                              )}
+                              {shopCount > 0 ? (
+                                <p className="text-[10px] font-medium text-emerald-700">Referred</p>
+                              ) : p.followup23hSentAt ? (
+                                <p
+                                  className={`text-[10px] font-medium ${p.followup23hError ? 'text-rose-600' : 'text-slate-500'}`}
+                                  title={p.followup23hError || `Sent ${new Date(p.followup23hSentAt).toLocaleString('en-IN')}`}
+                                >
+                                  {p.followup23hError ? '23h failed' : '23h sent'}
+                                </p>
+                              ) : null}
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-center">
                             <button
@@ -912,7 +1007,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                   type="button"
                                   disabled={resendingPhone === p.phone}
                                   onClick={() => handleResendCode(p)}
-                                  title="Send / Resend Partner Code + Setup Video on WhatsApp"
+                                  title="Send / Resend Partner Code + Personal Referral Link on WhatsApp"
                                   className="h-7 px-2 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                 >
                                   {resendingPhone === p.phone ? (
@@ -922,6 +1017,21 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                                   )}
                                   <span>Send</span>
                                 </button>
+                                {code && shopCount === 0 && p.status !== 'paused' && (
+                                  <button
+                                    type="button"
+                                    disabled={sendingFollowupPhone === p.phone}
+                                    onClick={() => handleRun23hFollowups(p.phone)}
+                                    title="Send the ₹400 reminder + campaign image now"
+                                    className="p-1.5 rounded-md border border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {sendingFollowupPhone === p.phone ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <BellRing className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(p)}
@@ -1219,9 +1329,9 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
               <div className="lg:col-span-3 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
                 <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">PARTNER UP Two-Step Flow</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Instant Partner Code &amp; Referral Link Flow</h3>
                     <p className="text-xs text-slate-500 mt-1">
-                      Triggered when a technician taps the <strong>PARTNER UP</strong> button or replies <strong>PARTNER</strong>. Step 1 asks only for Area &amp; Name (no UPI upfront). Step 2 generates a unique 5-char code (e.g. <span className="font-mono font-semibold">KL482</span>) and sends the setup video &amp; referral instructions. Their UPI ID is collected automatically only after their ₹400 commission is approved.
+                      The moment a technician taps <strong>PARTNER UP</strong> or replies <strong>PARTNER</strong>, the bot instantly generates their unique 5-char code (e.g. <span className="font-mono font-semibold">KL482</span>) and personal Shop Setup link (zero upfront form). Name, Place &amp; UPI ID are requested automatically only after a referred shop pays for a <strong>₹499+</strong> plan.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer">
@@ -1281,7 +1391,7 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
 
                 <label className="block space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-700">Step 2 — Send Partner Code, Video &amp; Instructions</span>
+                    <span className="text-xs font-semibold text-slate-700">Instant Welcome — Partner Code, Personal Link &amp; Video</span>
                   </div>
                   <textarea
                     rows={10}
@@ -1290,14 +1400,64 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
                     className="w-full p-3 rounded-lg border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
                   />
                   <p className="text-[11px] text-slate-500">
-                    Placeholders: <code className="bg-slate-100 px-1 rounded">{'{{NAME}}'}</code>{' '}
-                    <code className="bg-slate-100 px-1 rounded">{'{{AREA}}'}</code>{' '}
-                    <code className="bg-slate-100 px-1 rounded">{'{{UPI}}'}</code>{' '}
-                    <code className="bg-slate-100 px-1 rounded">{'{{CODE}}'}</code>{' '}
+                    Placeholders: <code className="bg-slate-100 px-1 rounded">{'{{CODE}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{REF_LINK}}'}</code>{' '}
                     <code className="bg-slate-100 px-1 rounded">{'{{VIDEO_URL}}'}</code>{' '}
-                    <code className="bg-slate-100 px-1 rounded">{'{{COMMISSION_INFO}}'}</code>
+                    <code className="bg-slate-100 px-1 rounded">{'{{COMMISSION_INFO}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{NAME}}'}</code>{' '}
+                    <code className="bg-slate-100 px-1 rounded">{'{{AREA}}'}</code>
                   </p>
                 </label>
+
+                <div className="border-t border-slate-100 pt-5 space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-900">23-Hour Auto Follow-Up (No Referral Yet)</h4>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        If a partner still has 0 referred shops 23 hours after getting their code, this reminder goes out automatically inside Meta&apos;s free 24-hour window with your latest campaign image.
+                      </p>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.partnerFollowup23hEnabled !== false}
+                        onChange={(e) => setConfig({ ...config, partnerFollowup23hEnabled: e.target.checked })}
+                        className="w-4 h-4 accent-emerald-600"
+                      />
+                      <span>{config.partnerFollowup23hEnabled !== false ? 'ON' : 'OFF'}</span>
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-semibold text-slate-700">23h Reminder Message</span>
+                    <textarea
+                      rows={6}
+                      value={config.partnerFollowup23hText || ''}
+                      onChange={(e) => setConfig({ ...config, partnerFollowup23hText: e.target.value })}
+                      placeholder="You are losing ₹400! Share your link {{REF_LINK}} with a nearby print shop..."
+                      className="w-full p-3 rounded-lg border border-slate-200 text-xs leading-relaxed focus:outline-none focus:border-emerald-600"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      Placeholders: <code className="bg-slate-100 px-1 rounded">{'{{CODE}}'}</code>{' '}
+                      <code className="bg-slate-100 px-1 rounded">{'{{REF_LINK}}'}</code>{' '}
+                      <code className="bg-slate-100 px-1 rounded">{'{{NAME}}'}</code>
+                    </p>
+                  </label>
+
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-semibold text-slate-700">Campaign Image Ref (auto-filled when you start a campaign)</span>
+                    <input
+                      type="text"
+                      value={config.partnerFollowup23hImageUrl || ''}
+                      onChange={(e) => setConfig({ ...config, partnerFollowup23hImageUrl: e.target.value })}
+                      placeholder="meta:MEDIA_ID or https://..."
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs font-mono focus:outline-none focus:border-emerald-600"
+                    />
+                    <p className="text-[11px] text-slate-400">
+                      Automatically captures the image from your started WhatsApp campaign. Leave blank to auto-pick the newest campaign image.
+                    </p>
+                  </label>
+                </div>
 
                 <div className="pt-2">
                   <button
@@ -1314,18 +1474,18 @@ export function AdminWaPartnersTab({ getAdminHeaders }: Props) {
 
               {/* Live Preview */}
               <div className="lg:col-span-2 bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4 h-fit">
-                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">Live WhatsApp Preview (Step 2)</p>
+                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">Live WhatsApp Preview (Instant Reply)</p>
                 <div className="bg-[#e7ffdb] border border-emerald-200 rounded-2xl rounded-tr-sm p-4 shadow-xs text-xs text-slate-900 whitespace-pre-wrap leading-relaxed break-words">
                   {renderPreviewTemplate(config, {
-                    name: 'Rahul Nair',
-                    area: 'Kochi',
+                    name: 'Partner',
+                    area: '',
                     upi: '',
                     code: 'KL482',
                   })}
                 </div>
                 <div className="text-[11px] text-slate-500 space-y-1">
-                  <p>• Every code is guaranteed unique and strictly <strong>5 characters: 2 uppercase letters + 3 digits</strong> (e.g. <span className="font-mono">KL482</span>, <span className="font-mono">EZ105</span>).</p>
-                  <p>• Shops enter that code in <strong>Shop Registration → Referral Code (Optional)</strong>.</p>
+                  <p>• Every code is guaranteed unique and strictly <strong>5 characters: 2 uppercase letters + 3 digits</strong> (e.g. <span className="font-mono">KL482</span>).</p>
+                  <p>• Sharing <span className="font-mono break-all">{buildPartnerReferralLink('KL482')}</span> opens Shop Setup directly with the code auto-filled even after Google Sign-In.</p>
                 </div>
               </div>
             </div>

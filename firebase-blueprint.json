@@ -502,6 +502,9 @@
         "partnerCommissionInfo": { "type": "string", "maxLength": 500 },
         "partnerAskDetailsText": { "type": "string", "maxLength": 1500 },
         "partnerSuccessTemplate": { "type": "string", "maxLength": 2000 },
+        "partnerFollowup23hEnabled": { "type": "boolean" },
+        "partnerFollowup23hText": { "type": "string", "maxLength": 1024 },
+        "partnerFollowup23hImageUrl": { "type": "string", "maxLength": 1000 },
         "enquiryRepliesEnabled": { "type": "boolean" },
         "enquiryRules": { "type": "array", "maxItems": 25 },
         "fallbackEnquiryEnabled": { "type": "boolean" },
@@ -547,7 +550,9 @@
         "serverProof": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" },
-        "completedAt": { "type": "number" }
+        "completedAt": { "type": "number" },
+        "followup23hSentAt": { "type": "number" },
+        "followup23hError": { "type": "string", "maxLength": 240 }
       },
       "required": ["phone", "step", "status", "createdAt", "updatedAt"]
     },

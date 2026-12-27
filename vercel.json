@@ -39,5 +39,11 @@
       "source": "/(.*)",
       "destination": "/index.html"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/partner-followup",
+      "schedule": "0 9 * * *"
+    }
   ]
 }
