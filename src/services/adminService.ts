@@ -53,6 +53,7 @@ export interface GlobalPlatformStats {
   planBreakdown: {
     free: number;
     starter: number;
+    growth: number;
     business: number;
     business_annual: number;
     business_plus: number;
@@ -404,6 +405,7 @@ export const adminService = {
     const planBreakdown = {
       free: 0,
       starter: 0,
+      growth: 0,
       business: 0,
       business_annual: 0,
       business_plus: 0

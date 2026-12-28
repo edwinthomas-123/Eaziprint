@@ -230,7 +230,12 @@ function isSuperAdminEmail(email?: string): boolean {
   return Boolean(email && SUPER_ADMIN_EMAILS.has(email.trim().toLowerCase()));
 }
 
-function signOrderPaymentProof(orderId: string, shopId: string, paymentRef: string, mode: 'PAID' | 'DEMO'): string {
+function signOrderPaymentProof(
+  orderId: string,
+  shopId: string,
+  paymentRef: string,
+  mode: 'PAID' | 'DEMO' | 'DIRECT_HANDOVER'
+): string {
   return crypto
     .createHmac('sha256', SERVER_PROOF_SECRET)
     .update(`order|${orderId}|${shopId}|${paymentRef}|${mode}`)
@@ -248,6 +253,10 @@ function verifyOrderPaymentProof(order: any): boolean {
   if (order.testModeNoPayment === true) {
     const expectedDemo = signOrderPaymentProof(orderId, shopId, 'ADMIN_DEMO', 'DEMO');
     return timingSafeEqualStr(order.paymentProof, expectedDemo);
+  }
+  if (order.paymentMode === 'direct_handover' && order.paymentRef) {
+    const expectedCash = signOrderPaymentProof(orderId, shopId, String(order.paymentRef), 'DIRECT_HANDOVER');
+    return timingSafeEqualStr(order.paymentProof, expectedCash);
   }
   if (order.razorpayPaymentId) {
     const expectedPaid = signOrderPaymentProof(orderId, shopId, String(order.razorpayPaymentId), 'PAID');
@@ -366,8 +375,14 @@ function signServerRecordProof(kind: string, id: string): string {
     .digest('hex');
 }
 
-const FREE_PLATFORM_FEE_ORDER_LIMIT = 20;
+const FREE_PLATFORM_FEE_ORDER_LIMIT = 0;
+const AUTOMATIC_PG_FEE_RATE = 0.025; // 2.50% payment gateway & processing fee
+const DIRECT_HANDOVER_FEE_RATE = 0.035; // 3.50% platform service charge for direct shop handover
 const countedPaidOrderIds = new Set<string>();
+
+function getShopPaymentCollectionMode(shop: any): 'automatic_pg' | 'direct_handover' {
+  return shop?.paymentCollectionMode === 'direct_handover' ? 'direct_handover' : 'automatic_pg';
+}
 
 function signShopOrderCountProof(shopId: string, paidOrderCount: number): string {
   return signServerRecordProof('shop_paid_orders', `${shopId}:${paidOrderCount}`);
@@ -390,8 +405,8 @@ function getVerifiedShopPaidOrderCount(shop: any): number {
   return count;
 }
 
-function isShopInFreePlatformFeeQuota(shop: any): boolean {
-  return getVerifiedShopPaidOrderCount(shop) < FREE_PLATFORM_FEE_ORDER_LIMIT;
+function isShopInFreePlatformFeeQuota(_shop: any): boolean {
+  return false;
 }
 
 async function incrementShopPaidOrderCountIfNeeded(order: any): Promise<void> {
@@ -514,13 +529,15 @@ function computeAuthoritativeOrderPrice(
 
   const shopNetAmount = Number(rawPrices.reduce((s, p) => s + p, 0).toFixed(2));
   const waiveFee = Boolean(options?.waivePlatformFee);
+  const collectionMode = getShopPaymentCollectionMode(shop);
+  const feeRate = collectionMode === 'direct_handover' ? DIRECT_HANDOVER_FEE_RATE : AUTOMATIC_PG_FEE_RATE;
   const platformFeeAmount =
-    waiveFee || shopNetAmount <= 25
+    waiveFee || shopNetAmount <= 0
       ? 0
-      : Math.max(1, Math.ceil(Number((shopNetAmount * 0.035).toFixed(6))));
+      : Math.max(1, Math.ceil(Number((shopNetAmount * feeRate).toFixed(6))));
   const totalCustomerPrice = Number((shopNetAmount + platformFeeAmount).toFixed(2));
 
-  // Distribute hidden adjustment evenly across documents (even slots)
+  // Distribute rounded fee evenly across documents (even slots)
   const docCount = rawPrices.length;
   const evenCount = docCount >= 2 && docCount % 2 === 1 ? docCount - 1 : docCount;
   const targetIndices = Array.from({ length: evenCount }, (_, i) => i);
@@ -2231,8 +2248,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     const now = Date.now();
     const rawPlan = (shop.plan || shop.subscription?.plan || 'free').toLowerCase();
-    let plan: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus' =
-      ['free', 'starter', 'business', 'business_annual', 'business_plus'].includes(rawPlan)
+    let plan: 'free' | 'starter' | 'growth' | 'business' | 'business_annual' | 'business_plus' =
+      ['free', 'starter', 'growth', 'business', 'business_annual', 'business_plus'].includes(rawPlan)
         ? (rawPlan as any)
         : 'free';
 
@@ -2253,59 +2270,34 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
     }
 
-    const FREE_TRIAL_DAYS = 7;
-    const FREE_TRIAL_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
-    const FREE_MONTHLY_ORDER_LIMIT = 10;
+    const FREE_DAILY_ORDER_LIMIT = 10;
     const INTRO_COUPON_CODE = 'WELCOME199';
     const INTRO_OFFER_PRICE = 199;
-    const BUSINESS_REGULAR_PRICE = 499;
+    const BUSINESS_REGULAR_PRICE = 399;
 
     const nowDate = new Date(now);
-    const calendarStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
-    const calendarEnd = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
+    const calendarDayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+    const calendarDayEnd = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), 23, 59, 59, 999).getTime();
+    const calendarMonthStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
+    const calendarMonthEnd = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
 
     const isPendingVerification = shop?.status === 'pending';
 
-    let periodStart = calendarStart;
-    let periodEnd = calendarEnd;
-    let trialEnd = now + FREE_TRIAL_MS;
-    let isTrialExpired = false;
-    let trialDaysRemaining = 0;
+    // Free plan uses a daily window (10 orders/day); paid plans use the current calendar month window
+    let periodStart = plan === 'free' ? calendarDayStart : calendarMonthStart;
+    let periodEnd = plan === 'free' ? calendarDayEnd : calendarMonthEnd;
+    const trialEnd = 0;
+    const isTrialExpired = plan === 'free';
+    const trialDaysRemaining = 0;
+    const orderLimitPeriod: 'day' | 'month' = plan === 'free' ? 'day' : 'month';
 
-    if (plan === 'free') {
-      const adminGranted = Boolean(shop.subscription?.adminGranted);
-      const subStart = Number(shop.subscription?.periodStart || 0);
-      const subEnd = Number(shop.subscription?.periodEnd || 0);
-      let trialStart: number;
-      if (adminGranted && subEnd > 0) {
-        trialStart = subStart > 0 ? subStart : subEnd - FREE_TRIAL_MS;
-        trialEnd = subEnd;
-      } else {
-        const createdMs = Number(shop.createdAt || 0);
-        trialStart = createdMs > 0 ? createdMs : subStart > 0 ? subStart : now;
-        trialEnd = trialStart + FREE_TRIAL_MS;
-      }
-      isTrialExpired = !isPendingVerification && now > trialEnd;
-      trialDaysRemaining = now <= trialEnd ? Math.max(1, Math.ceil((trialEnd - now) / (24 * 60 * 60 * 1000))) : 0;
-
-      // During the first 7 days, track against the trial window; after 7 days, reset cleanly every calendar month (10 free orders/month).
-      if (isTrialExpired) {
-        periodStart = calendarStart;
-        periodEnd = calendarEnd;
-      } else {
-        periodStart = trialStart;
-        periodEnd = trialEnd;
-      }
-    } else if (shop.subscription?.periodStart && shop.subscription?.periodEnd) {
-      periodStart = Number(shop.subscription.periodStart);
-      periodEnd = Number(shop.subscription.periodEnd);
-    }
-
-    // Count ONLY successfully printed paid orders toward plan limits (failed/unpaid attempts never consume trial or monthly quota)
-    const isSuccessfulPrintOrder = (o: any): boolean => {
+    // Count paid or confirmed direct-handover orders (cancelled or abandoned online attempts never consume quota)
+    const isBillableQuotaOrder = (o: any): boolean => {
       if (!o || o.status === 'Cancelled') return false;
       const isPaid = o.paymentStatus === 'PAID' || (o.testModeNoPayment === true && o.status !== 'Waiting');
-      if (!isPaid) return false;
+      const isConfirmedDirect = o.paymentMode === 'direct_handover' && o.status !== 'Uploaded';
+      if (!isPaid && !isConfirmedDirect) return false;
+      if (isConfirmedDirect) return true;
       if (o.autoPrinted === true || Number(o.printedAt || 0) > 0) return true;
       return (
         o.status === 'Printing Started' ||
@@ -2317,13 +2309,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
     let ordersUsed = 0;
     try {
-      const orders = await queryFirestoreOrders(shopId, periodStart, 300, authToken);
+      const orders = await queryFirestoreOrders(shopId, periodStart, 600, authToken);
       for (const o of orders) {
-        if (isSuccessfulPrintOrder(o)) {
+        if (isBillableQuotaOrder(o)) {
           ordersUsed++;
         }
       }
-      // When authenticated as the shop owner/admin, also sync lifetime paidOrderCount for the 20-order fee-free quota
+      // When authenticated as the shop owner/admin, keep lifetime paidOrderCount synced for analytics
       if (authToken) {
         const allOrders = periodStart > 0 ? await queryFirestoreOrders(shopId, undefined, 500, authToken) : orders;
         const paidRealCount = allOrders.filter(
@@ -2354,49 +2346,60 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     }
 
     const PLAN_LIMITS: Record<string, number | null> = {
-      free: isTrialExpired ? FREE_MONTHLY_ORDER_LIMIT : null, // Unlimited during first 7 days, then 10 orders/month free
-      starter: 200,
-      business: null,        // UNLIMITED
-      business_annual: null, // UNLIMITED (Full Year)
-      business_plus: null    // UNLIMITED + VIP Special Support
+      free: FREE_DAILY_ORDER_LIMIT, // 10 orders/day
+      starter: 400,                 // 400 orders/month
+      growth: 500,                  // 500 orders/month
+      business: null,               // Unlimited
+      business_annual: null,        // Unlimited (legacy yearly)
+      business_plus: null           // Unlimited (legacy VIP)
+    };
+
+    const PRINTER_LIMITS: Record<string, number> = {
+      free: 1,
+      starter: 2,
+      growth: 3,
+      business: 10,
+      business_annual: 10,
+      business_plus: 10
     };
 
     const orderLimit = isPendingVerification ? null : PLAN_LIMITS[plan];
+    const printerLimit = PRINTER_LIMITS[plan] ?? 1;
+    const printersUsed = Array.isArray(shop.printers) ? shop.printers.length : 0;
     const isLimitReached = orderLimit !== null ? ordersUsed >= orderLimit : false;
     const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
 
-    const introOfferAlreadyUsed = Boolean(
-      shop.subscription?.introOfferUsed ||
-        (shop.subscription?.couponCode &&
-          String(shop.subscription.couponCode).toUpperCase() === INTRO_COUPON_CODE)
-    );
     const welcomeOffer = {
-      eligible: plan === 'free' && !isPendingVerification && isTrialExpired && !introOfferAlreadyUsed,
+      eligible: false,
       couponCode: INTRO_COUPON_CODE,
       offerPrice: INTRO_OFFER_PRICE,
       regularPrice: BUSINESS_REGULAR_PRICE,
-      discountAmount: BUSINESS_REGULAR_PRICE - INTRO_OFFER_PRICE,
-      trialExpired: isTrialExpired,
-      alreadyUsed: introOfferAlreadyUsed,
+      discountAmount: 0,
+      trialExpired: true,
+      alreadyUsed: Boolean(shop.subscription?.introOfferUsed),
     };
 
     const PLAN_NAMES: Record<string, string> = {
-      free: isTrialExpired ? 'Free Plan (10 Orders/Month)' : 'Free Trial (15 Days Unlimited)',
-      starter: 'Starter',
-      business: 'Business Unlimited',
-      business_annual: 'Business Yearly (1 Year)',
-      business_plus: 'Business Plus (VIP Support)'
+      free: 'Free Plan (10 Orders/Day)',
+      starter: 'Starter (₹99/mo billed annually)',
+      growth: 'Growth (₹199/mo billed annually)',
+      business: 'Unlimited (₹399/mo billed annually)',
+      business_annual: 'Unlimited (Legacy Yearly)',
+      business_plus: 'Business Plus (VIP)'
     };
 
-    const businessPlusPrice = Math.max(499, Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 1499));
+    const businessPlusPrice = Math.max(1188, Number(shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || 17988));
 
     return {
       shopId,
       plan,
       planName: PLAN_NAMES[plan] || 'Free Plan',
       orderLimit,
+      orderLimitPeriod,
       ordersUsed,
       ordersRemaining,
+      printerLimit,
+      printersUsed,
       isLimitReached,
       isTrialExpired,
       trialDaysRemaining,
@@ -2644,8 +2647,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(403).json({
           allowed: false,
           error: usage.plan === 'free'
-            ? `Monthly free limit reached (${usage.ordersUsed} / ${usage.orderLimit} orders used this month). Claim your WELCOME199 offer to get Business Unlimited (₹499/mo) for ₹199 first month!`
-            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
+            ? `Daily free limit reached (${usage.ordersUsed} / ${usage.orderLimit} orders used today). Upgrade to Starter (₹99/mo billed annually) for 400 orders/month and 2 printers!`
+            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan. Please upgrade to accept additional orders.`,
           usage
         });
       }
@@ -2693,14 +2696,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           allowed: false,
           limitReached: true,
           error: usage.plan === 'free'
-            ? `This shop has used all ${usage.orderLimit} free orders for this month. The shop owner can upgrade to continue accepting orders.`
-            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} successful prints used on the ${usage.planName} plan.`,
+            ? `This shop has used all ${usage.orderLimit} free orders for today. The shop owner can upgrade to continue accepting orders.`
+            : `Monthly print limit reached: ${usage.ordersUsed} / ${usage.orderLimit} orders used on the ${usage.planName} plan.`,
           usage
         });
       }
 
-      // Compute authoritative price strictly on server using shop's Firestore pricing & 20-order fee-free quota
-      const waivePlatformFee = isShopInFreePlatformFeeQuota({ ...shop, id: orderData.shopId });
+      // Compute authoritative price strictly on server using shop's Firestore pricing & paymentCollectionMode
+      const collectionMode = getShopPaymentCollectionMode(shop);
+      const waivePlatformFee = false;
       const computed = computeAuthoritativeOrderPrice(shop, orderData.files, { waivePlatformFee });
       if (computed.totalCustomerPrice <= 0) {
         return res.status(400).json({ error: 'Order price must be greater than zero.' });
@@ -2795,6 +2799,17 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         finalOrder.settlementStatus = 'NOT_APPLICABLE';
         finalOrder.paidAt = nowMs;
         finalOrder.paymentProof = signOrderPaymentProof(orderId, orderData.shopId, 'ADMIN_DEMO', 'DEMO');
+      } else if (collectionMode === 'direct_handover') {
+        // Direct counter handover mode: NEVER link or initiate online payment gateway
+        finalOrder.status = 'Waiting';
+        finalOrder.paymentStatus = 'PAYMENT_PENDING';
+        finalOrder.paymentMode = 'direct_handover';
+        finalOrder.testModeNoPayment = false;
+        finalOrder.price = computed.totalCustomerPrice;
+        finalOrder.shopNetAmount = computed.shopNetAmount;
+        finalOrder.platformFeeAmount = computed.platformFeeAmount;
+        finalOrder.platformFeeWaived = false;
+        finalOrder.settlementStatus = 'NOT_APPLICABLE';
       } else {
         finalOrder.status = 'Waiting';
         finalOrder.paymentStatus = 'PAYMENT_PENDING';
@@ -2870,6 +2885,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         price: finalOrder.price,
         estimatedPrice: computed.totalCustomerPrice,
         isDemoFree: isGenuineAdminDemo,
+        paymentCollectionMode: collectionMode,
         payment: paymentPayload,
         serverDispatched: demoDispatch.dispatched,
         printerName: demoDispatch.printerName || '',
@@ -2892,23 +2908,23 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     try {
       const { shopId } = req.params;
       const { plan, businessPlusPrice } = req.body;
-      const validPlans = ['free', 'starter', 'business', 'business_annual', 'business_plus'];
+      const validPlans = ['free', 'starter', 'growth', 'business', 'business_annual', 'business_plus'];
       if (!validPlans.includes(plan)) {
         return res.status(400).json({ error: 'Invalid plan selected' });
       }
 
-      const isAnnual = plan === 'business_annual';
+      const isAnnual = plan !== 'free';
       const nowMs = Date.now();
       const periodEnd =
         plan === 'free'
-          ? nowMs + 15 * 24 * 60 * 60 * 1000
-          : nowMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+          ? nowMs + 365 * 24 * 60 * 60 * 1000
+          : nowMs + 365 * 24 * 60 * 60 * 1000;
       const updateData: any = {
         plan,
         subscription: {
           plan,
           billingCycle: isAnnual ? 'yearly' : 'monthly',
-          autopay: plan === 'business',
+          autopay: plan !== 'free',
           periodStart: nowMs,
           periodEnd,
           updatedAt: nowMs,
@@ -3020,12 +3036,12 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       if (event === 'subscription.charged' || event === 'subscription.activated' || event === 'subscription.authenticated') {
         const shopId = String(subEntity?.notes?.shopId || notes.shopId || '').trim();
         const planId = String(subEntity?.notes?.planId || notes.planId || '').toLowerCase().trim();
-        if (shopId && subEntity && ['starter', 'business', 'business_annual', 'business_plus'].includes(planId)) {
+        if (shopId && subEntity && ['starter', 'growth', 'business', 'business_annual', 'business_plus'].includes(planId)) {
           const existingShopDoc = await getFirestoreDoc('shops', shopId);
           const existingSub = existingShopDoc?.subscription || {};
           const now = Date.now();
-          const isAnnual = planId === 'business_annual';
-          const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+          const isAnnual = true;
+          const periodEnd = now + 365 * 24 * 60 * 60 * 1000;
 
           // For activated/authenticated events without payment entity, verify a real paid invoice exists on Razorpay first
           let verifiedPaymentId = paymentEntity?.id ? String(paymentEntity.id) : '';
@@ -3115,13 +3131,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
               console.log(`[Razorpay Webhook] Autopay ${event} activated for shop ${shopId} (${planId}).`);
 
               const planLabel =
-                planId === 'business_annual'
-                  ? '₹4,999 Yearly Plan'
-                  : planId === 'business'
-                  ? '₹499 Paid Plan'
+                planId === 'business' || planId === 'business_annual'
+                  ? 'Unlimited Yearly Plan (₹4,788/yr)'
+                  : planId === 'growth'
+                  ? 'Growth Yearly Plan (₹2,388/yr)'
                   : planId === 'business_plus'
-                  ? 'Business Plus Plan'
-                  : 'Starter Plan';
+                  ? 'Business Plus VIP Plan'
+                  : 'Starter Yearly Plan (₹1,188/yr)';
 
               if (
                 existingShopDoc?.referralCode &&
@@ -3149,16 +3165,16 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         if (notes.purpose === 'PrintHub Subscription' || notes.planId) {
           const shopId = notes.shopId;
           const planId = String(notes.planId || '').toLowerCase();
-          if (shopId && ['starter', 'business', 'business_annual', 'business_plus'].includes(planId)) {
+          if (shopId && ['starter', 'growth', 'business', 'business_annual', 'business_plus'].includes(planId)) {
             const now = Date.now();
-            const isAnnual = planId === 'business_annual';
-            const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+            const isAnnual = true;
+            const periodEnd = now + 365 * 24 * 60 * 60 * 1000;
             const updateData: any = {
               plan: planId,
               subscription: {
                 plan: planId,
-                billingCycle: isAnnual ? 'yearly' : 'monthly',
-                autopay: planId === 'business' || planId === 'starter' || planId === 'business_plus',
+                billingCycle: 'yearly',
+                autopay: true,
                 periodStart: now,
                 periodEnd,
                 updatedAt: now,
@@ -3188,7 +3204,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
                   shop: shopDoc || { id: shopId, name: 'Partner Print Shop' },
                   planId,
                   amount: Number(paymentEntity.amount || 0) / 100,
-                  isAutopay: planId === 'business' || planId === 'starter' || planId === 'business_plus',
+                  isAutopay: true,
                   transactionId: paymentEntity.id,
                   periodEnd,
                 })
@@ -3359,26 +3375,29 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
     wantAutopay: boolean;
   } | null => {
     if (planId === 'starter') {
-      return { price: 99, planName: 'Starter Plan', billingCycle: 'monthly', wantAutopay: true };
+      return { price: 1188, planName: 'Starter Plan (₹99/mo billed annually)', billingCycle: 'yearly', wantAutopay: true };
+    }
+    if (planId === 'growth') {
+      return { price: 2388, planName: 'Growth Plan (₹199/mo billed annually)', billingCycle: 'yearly', wantAutopay: true };
     }
     if (planId === 'business') {
-      return { price: 499, planName: 'Business Unlimited Plan', billingCycle: 'monthly', wantAutopay: true };
+      return { price: 4788, planName: 'Unlimited Plan (₹399/mo billed annually)', billingCycle: 'yearly', wantAutopay: true };
     }
     if (planId === 'business_annual') {
-      return { price: 4999, planName: 'Business Yearly Unlimited (1 Year)', billingCycle: 'yearly', wantAutopay: true };
+      return { price: 4788, planName: 'Unlimited Plan (₹399/mo billed annually)', billingCycle: 'yearly', wantAutopay: true };
     }
     if (planId === 'business_plus') {
-      const dbPrice = Number(shop?.businessPlusPrice || shop?.subscription?.customBusinessPlusPrice || 1499);
-      const safePrice = !isNaN(dbPrice) && dbPrice >= 499 ? dbPrice : 1499;
-      return { price: safePrice, planName: 'Business Plus (VIP Support)', billingCycle: 'monthly', wantAutopay: true };
+      const dbPrice = Number(shop?.businessPlusPrice || shop?.subscription?.customBusinessPlusPrice || 17988);
+      const safePrice = !isNaN(dbPrice) && dbPrice >= 4788 ? dbPrice : 17988;
+      return { price: safePrice, planName: 'Business Plus VIP (Billed Annually)', billingCycle: 'yearly', wantAutopay: true };
     }
     return null;
   };
 
-  const REFERRAL_MIN_PLAN_PRICE = 499;
+  const REFERRAL_MIN_PLAN_PRICE = 4788;
   const isPlanEligibleForReferralCommission = (planId: string, shop?: any): boolean => {
     const clean = String(planId || '').toLowerCase().trim();
-    if (!clean || clean === 'free' || clean === 'starter') return false;
+    if (!clean || clean === 'free' || clean === 'starter' || clean === 'growth') return false;
     const spec = getAuthoritativePlanPrice(clean, shop);
     if (!spec) return false;
     return Number(spec.price || 0) >= REFERRAL_MIN_PLAN_PRICE;
@@ -3386,8 +3405,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
   const WELCOME_COUPON_CODE = 'WELCOME199';
   const WELCOME_FIRST_MONTH_PRICE = 199;
-  const WELCOME_REGULAR_PRICE = 499;
-  const FREE_TRIAL_MS_CONST = 15 * 24 * 60 * 60 * 1000;
+  const WELCOME_REGULAR_PRICE = 399;
+  const FREE_TRIAL_MS_CONST = 0;
 
   const isShopEligibleForWelcomeOffer = (shop: any, nowMs: number = Date.now()): {
     eligible: boolean;
@@ -3497,25 +3516,9 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       const now = Date.now();
-      const normalizedCoupon = typeof couponCode === 'string' ? couponCode.trim().toUpperCase() : '';
-      const offerEligibility = isShopEligibleForWelcomeOffer(existingShop, now);
-
-      // Auto-apply WELCOME199 whenever an eligible post-trial free shop selects Business Unlimited
-      let introOfferApplied = false;
-      if (planId === 'business' && offerEligibility.eligible) {
-        if (!normalizedCoupon || normalizedCoupon === WELCOME_COUPON_CODE) {
-          introOfferApplied = true;
-        }
-      } else if (normalizedCoupon === WELCOME_COUPON_CODE && planId === 'business' && !offerEligibility.eligible) {
-        return res.status(400).json({
-          error: offerEligibility.alreadyUsed
-            ? 'The WELCOME199 first-month offer has already been redeemed for this shop.'
-            : 'WELCOME199 unlocks automatically after your 7-day unlimited free trial ends.'
-        });
-      }
-
+      const introOfferApplied = false;
       const regularPrice = planSpec.price;
-      const chargePrice = introOfferApplied ? WELCOME_FIRST_MONTH_PRICE : regularPrice;
+      const chargePrice = regularPrice;
       const { planName, billingCycle, wantAutopay } = planSpec;
 
       // Mandatory Autopay for ALL paid plans: resolve or dynamically provision a Razorpay Subscription Plan ID
@@ -3786,8 +3789,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       }
 
       const isAutopay = true;
-      const isAnnual = planId === 'business_annual';
-      const periodEnd = now + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+      const isAnnual = true;
+      const periodEnd = now + 365 * 24 * 60 * 60 * 1000;
       const preserveIntroUsed = serverConfirmedIntroOffer || Boolean(existingShop?.subscription?.introOfferUsed);
 
       const saved = await writeVerifiedShopPlanUpdate({
@@ -3850,13 +3853,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
 
       // Await partner WhatsApp referral alert & email BEFORE returning so serverless runtimes never freeze mid-send
       const planLabel =
-        planId === 'business_annual'
-          ? '₹4,999 Yearly Plan'
-          : planId === 'business'
-          ? '₹499 Paid Plan'
+        planId === 'business' || planId === 'business_annual'
+          ? 'Unlimited Yearly Plan (₹4,788/yr)'
+          : planId === 'growth'
+          ? 'Growth Yearly Plan (₹2,388/yr)'
           : planId === 'business_plus'
-          ? 'Business Plus Plan'
-          : 'Starter Plan';
+          ? 'Business Plus VIP Plan'
+          : 'Starter Yearly Plan (₹1,188/yr)';
 
       const sideEffects: Promise<any>[] = [
         sendPartnerSubscriptionConfirmationEmail({
@@ -4004,8 +4007,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         const claimedBy = await getSubscriptionPaymentClaimShopId(paidPaymentId);
         if (claimedBy && claimedBy !== shopId) continue;
 
-        const isAnnual = planId === 'business_annual';
-        const periodEnd = paidAtMs + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000;
+        const isAnnual = true;
+        const periodEnd = paidAtMs + 365 * 24 * 60 * 60 * 1000;
         if (now > periodEnd + 3 * 24 * 60 * 60 * 1000) continue; // Ignore expired past cycles
 
         // Already correctly activated with valid proof? Just ensure referral alert was delivered & return success!
@@ -4015,13 +4018,13 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
           Number(existingShop?.subscription?.periodEnd || 0) >= periodEnd - 60_000;
 
         const planLabel =
-          planId === 'business_annual'
-            ? '₹4,999 Yearly Plan'
-            : planId === 'business'
-            ? '₹499 Paid Plan'
+          planId === 'business' || planId === 'business_annual'
+            ? 'Unlimited Yearly Plan (₹4,788/yr)'
+            : planId === 'growth'
+            ? 'Growth Yearly Plan (₹2,388/yr)'
             : planId === 'business_plus'
-            ? 'Business Plus Plan'
-            : 'Starter Plan';
+            ? 'Business Plus VIP Plan'
+            : 'Starter Yearly Plan (₹1,188/yr)';
 
         if (alreadyValid) {
           if (existingShop?.referralCode && isPlanEligibleForReferralCommission(planId, existingShop)) {
@@ -4177,7 +4180,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       res.json({
         success: true,
         settings: {
-          razorpayEnabled: shop?.razorpayEnabled !== false,
+          paymentCollectionMode: getShopPaymentCollectionMode(shop),
+          razorpayEnabled: shop?.razorpayEnabled !== false && getShopPaymentCollectionMode(shop) !== 'direct_handover',
           razorpayKeyId: shop?.razorpayKeyId || privateSettings?.razorpayKeyId || '',
           hasRazorpaySecret: hasSecret,
           upiEnabled: Boolean(shop?.upiEnabled),
@@ -4197,6 +4201,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const authToken = (req as any).authToken;
       const ownerId = (req as any).user?.uid || shopId;
       const {
+        paymentCollectionMode,
         razorpayEnabled,
         razorpayKeyId,
         razorpayKeySecret,
@@ -4207,15 +4212,35 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         cashOnCounterEnabled
       } = req.body;
 
+      // Validate paymentCollectionMode strictly
+      const nextMode: 'automatic_pg' | 'direct_handover' | undefined =
+        paymentCollectionMode === 'direct_handover'
+          ? 'direct_handover'
+          : paymentCollectionMode === 'automatic_pg'
+          ? 'automatic_pg'
+          : undefined;
+
       // 1. Save public non-sensitive flags to public shops collection
       const publicUpdateData: any = {
-        razorpayEnabled: Boolean(razorpayEnabled),
         razorpayKeyId: (razorpayKeyId || '').trim(),
         hasConfiguredRazorpay: Boolean(razorpayKeyId && razorpayKeyId.trim()),
         upiEnabled: Boolean(upiEnabled),
         upiId: (upiId || '').trim(),
-        cashOnCounterEnabled: cashOnCounterEnabled !== false
+        updatedAt: Date.now()
       };
+      if (nextMode) {
+        publicUpdateData.paymentCollectionMode = nextMode;
+        if (nextMode === 'direct_handover') {
+          publicUpdateData.razorpayEnabled = false;
+          publicUpdateData.cashOnCounterEnabled = true;
+        } else {
+          publicUpdateData.razorpayEnabled = razorpayEnabled !== false;
+          publicUpdateData.cashOnCounterEnabled = cashOnCounterEnabled === true;
+        }
+      } else {
+        publicUpdateData.razorpayEnabled = Boolean(razorpayEnabled);
+        publicUpdateData.cashOnCounterEnabled = cashOnCounterEnabled !== false;
+      }
       if (typeof upiName === 'string') {
         publicUpdateData.upiName = upiName.trim();
       }
@@ -4691,6 +4716,15 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         return res.status(404).json({ error: 'Assigned print shop not found.' });
       }
 
+      // Strictly block online PG checkout for direct-handover shops
+      if (getShopPaymentCollectionMode(shop) === 'direct_handover') {
+        releaseOrderLock(orderId);
+        return res.status(400).json({
+          error: 'This shop collects payment directly at the counter. Online payment is disabled.',
+          directHandoverOnly: true,
+        });
+      }
+
       // Stop collecting customer payments whenever the shop's printer is offline, out of paper, jammed, or crashed
       if (!printerReadiness.ready) {
         releaseOrderLock(orderId);
@@ -4705,8 +4739,8 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
         releaseOrderLock(orderId);
         return res.status(403).json({
           error: planUsage.plan === 'free'
-            ? `This shop has reached its monthly limit of ${planUsage.orderLimit} free orders. The shop owner can upgrade to accept new orders.`
-            : `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} successful prints used on the ${planUsage.planName} plan).`,
+            ? `This shop has reached its daily limit of ${planUsage.orderLimit} free orders. The shop owner can upgrade to accept new orders.`
+            : `Shop has reached its monthly print limit (${planUsage.ordersUsed} / ${planUsage.orderLimit} orders used on the ${planUsage.planName} plan).`,
           limitReached: true,
           upgradeRequired: true,
           usage: planUsage
@@ -4717,10 +4751,7 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
       const creds = await getShopPaymentCredentials(shopId, shop);
 
       // 7. Recalculate server-authoritative price from shop.pricing + order.files (never trust tampered price)
-      const currentPaidCnt = getVerifiedShopPaidOrderCount({ ...shop, id: shopId });
-      const waivePlatformFee =
-        currentPaidCnt < FREE_PLATFORM_FEE_ORDER_LIMIT ||
-        (order.platformFeeWaived === true && currentPaidCnt <= FREE_PLATFORM_FEE_ORDER_LIMIT + 2);
+      const waivePlatformFee = false;
       const serverComputed = computeAuthoritativeOrderPrice(shop, order.files, { waivePlatformFee });
       const authoritativePrice = Math.max(Number(order.price) || 0, serverComputed.totalCustomerPrice);
       if (authoritativePrice <= 0) {
@@ -4870,6 +4901,184 @@ The final image must be clean, high quality, centered, and perfectly suitable fo
   // Support both canonical /api/orders/:orderId/create-payment and legacy /api/shops/:shopId/create-order-payment
   app.post('/api/orders/:orderId/create-payment', handleCreateOrderPayment);
   app.post('/api/shops/:shopId/create-order-payment', handleCreateOrderPayment);
+
+  // Confirm a Direct Handover (Pay at Shop) order without invoking online PG
+  app.post('/api/orders/:orderId/confirm-direct-handover', async (req, res) => {
+    try {
+      const orderId = String(req.params.orderId || '').trim();
+      if (!orderId || !/^[a-zA-Z0-9_-]{4,80}$/.test(orderId)) {
+        return res.status(400).json({ success: false, error: 'Invalid order ID.' });
+      }
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) {
+        return res.status(404).json({ success: false, error: 'Order not found.' });
+      }
+      const shopId = String(order.shopId || '').trim();
+      const [shop, printerReadiness, planUsage] = await Promise.all([
+        getFirestoreDoc('shops', shopId),
+        checkShopPrinterReadiness(shopId),
+        calculateShopPlanUsage(shopId),
+      ]);
+      if (!shop) {
+        return res.status(404).json({ success: false, error: 'Print shop not found.' });
+      }
+      if (getShopPaymentCollectionMode(shop) !== 'direct_handover') {
+        return res.status(400).json({
+          success: false,
+          error: 'This shop requires online payment before printing.',
+        });
+      }
+      if (!printerReadiness.ready) {
+        return res.status(503).json({
+          success: false,
+          printerUnavailable: true,
+          error: printerReadiness.message,
+        });
+      }
+      if (planUsage.isLimitReached && order.paymentMode !== 'direct_handover') {
+        return res.status(403).json({
+          success: false,
+          limitReached: true,
+          error: planUsage.plan === 'free'
+            ? `This shop has reached its daily limit of ${planUsage.orderLimit} free orders.`
+            : `Shop has reached its monthly limit of ${planUsage.orderLimit} orders.`,
+        });
+      }
+      if (order.paymentStatus === 'PAID') {
+        return res.json({ success: true, orderId, alreadyConfirmed: true, price: Number(order.price || 0) });
+      }
+
+      const computed = computeAuthoritativeOrderPrice(shop, order.files || [], { waivePlatformFee: false });
+      const nowMs = Date.now();
+      await updateFirestoreDoc('orders', orderId, {
+        status: 'Waiting',
+        paymentStatus: 'PAYMENT_PENDING',
+        paymentMode: 'direct_handover',
+        settlementStatus: 'NOT_APPLICABLE',
+        price: computed.totalCustomerPrice,
+        shopNetAmount: computed.shopNetAmount,
+        platformFeeAmount: computed.platformFeeAmount,
+        platformFeeWaived: false,
+        updatedAt: nowMs,
+      });
+
+      return res.json({
+        success: true,
+        orderId,
+        token: order.token,
+        price: computed.totalCustomerPrice,
+        shopNetAmount: computed.shopNetAmount,
+        platformFeeAmount: computed.platformFeeAmount,
+        paymentMode: 'direct_handover',
+        message: 'Order placed! Please pay directly at the shop counter to collect your prints.',
+      });
+    } catch (err: any) {
+      console.error('Confirm direct handover order error:', err);
+      return res.status(500).json({ success: false, error: err?.message || 'Could not confirm order.' });
+    }
+  });
+
+  // Shop Owner confirms physical cash/payment handover at the counter and optionally dispatches print
+  app.post('/api/orders/:orderId/mark-cash-collected', async (req, res) => {
+    try {
+      const authHeader = String(req.headers.authorization || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      const verifiedUser = await verifyFirebaseIdToken(idToken);
+      if (!verifiedUser?.uid) {
+        return res.status(401).json({ success: false, error: 'Invalid authentication token.' });
+      }
+
+      const orderId = String(req.params.orderId || '').trim();
+      if (!orderId || !/^[a-zA-Z0-9_-]{4,80}$/.test(orderId)) {
+        return res.status(400).json({ success: false, error: 'Invalid order ID.' });
+      }
+
+      const order = await getFirestoreDoc('orders', orderId);
+      if (!order) {
+        return res.status(404).json({ success: false, error: 'Order not found.' });
+      }
+      const shopId = String(order.shopId || '').trim();
+      const shop = await getFirestoreDoc('shops', shopId);
+      if (!shop) {
+        return res.status(404).json({ success: false, error: 'Shop not found.' });
+      }
+
+      const isAdmin = isSuperAdminEmail(verifiedUser.email);
+      const isOwner = shopId === verifiedUser.uid || shop.ownerId === verifiedUser.uid;
+      if (!isOwner && !isAdmin) {
+        return res.status(403).json({ success: false, error: 'Forbidden: You do not own this print shop.' });
+      }
+
+      if (order.paymentMode !== 'direct_handover' && getShopPaymentCollectionMode(shop) !== 'direct_handover') {
+        return res.status(400).json({
+          success: false,
+          error: 'Only direct-handover (Pay at Shop) orders can be marked as cash collected.',
+        });
+      }
+
+      if (order.paymentStatus === 'PAID') {
+        return res.json({
+          success: true,
+          orderId,
+          alreadyPaid: true,
+          serverDispatched: Boolean(order.printJobDispatched),
+        });
+      }
+
+      const nowMs = Date.now();
+      const paymentRef = `CASH_${orderId.slice(0, 10)}_${nowMs.toString(36).toUpperCase()}`;
+      const hasStaged =
+        !order.printJobDispatched &&
+        ((Array.isArray(order.stagedPrintGroups) && order.stagedPrintGroups.length > 0) ||
+          (Array.isArray(order.stagedPageDocIds) && order.stagedPageDocIds.length > 0));
+      const cleanOrderIdForJob = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+
+      const updateFields: Record<string, any> = {
+        paymentStatus: 'PAID',
+        paymentMode: 'direct_handover',
+        settlementStatus: 'NOT_APPLICABLE',
+        status: 'Payment Complete',
+        paidAt: nowMs,
+        amountPaid: Number(order.price || 0),
+        paymentRef,
+        paymentProof: signOrderPaymentProof(orderId, shopId, paymentRef, 'DIRECT_HANDOVER'),
+        updatedAt: nowMs,
+        ...(hasStaged
+          ? { printJobDispatched: true, printJobId: `oj_${cleanOrderIdForJob}`, printJobQueuedAt: nowMs }
+          : {}),
+      };
+
+      const saved = await updateFirestoreDoc('orders', orderId, updateFields);
+      if (!saved) {
+        return res.status(500).json({ success: false, error: 'Could not update order payment status.' });
+      }
+
+      void incrementShopPaidOrderCountIfNeeded({ ...order, id: orderId, shopId }).catch(() => {});
+
+      let dispatchRes: { dispatched: boolean; printerName?: string } = { dispatched: false };
+      if (hasStaged && req.body?.dispatchPrint !== false) {
+        dispatchRes = await dispatchStagedOrderOnServer(
+          { ...order, ...updateFields, id: orderId, shopId },
+          { alreadyClaimedLock: true }
+        );
+      }
+
+      return res.json({
+        success: true,
+        orderId,
+        paymentRef,
+        serverDispatched: dispatchRes.dispatched,
+        printerName: dispatchRes.printerName || '',
+        message: 'Cash handover confirmed. Ready to print!',
+      });
+    } catch (err: any) {
+      console.error('Mark cash collected error:', err);
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to mark cash collected.' });
+    }
+  });
 
   // ==========================================
   // SECURE FAST ORDER PAYMENT VERIFICATION

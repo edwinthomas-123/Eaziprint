@@ -1,42 +1,71 @@
-import { PrintOrder } from '../types';
+import { PaymentCollectionMode, PrintOrder } from '../types';
 
-export const PLATFORM_PROCESSING_RATE = 0.035; // 3.50%
-export const PLATFORM_FEE_MIN_ORDER_AMOUNT = 25; // No extra charge on orders <= ₹25
-export const FREE_PLATFORM_FEE_ORDER_LIMIT = 20;
+export const AUTOMATIC_PG_FEE_RATE = 0.025; // 2.50% payment gateway & processing fee
+export const DIRECT_HANDOVER_FEE_RATE = 0.035; // 3.50% platform service fee for direct counter handover
+export const PLATFORM_PROCESSING_RATE = AUTOMATIC_PG_FEE_RATE;
+export const PLATFORM_FEE_MIN_ORDER_AMOUNT = 0; // Applied with round-up across all paid orders
+export const FREE_PLATFORM_FEE_ORDER_LIMIT = 0;
+
+export function getShopPaymentCollectionMode(
+  shop?: { paymentCollectionMode?: string | null } | null
+): PaymentCollectionMode {
+  return shop?.paymentCollectionMode === 'direct_handover' ? 'direct_handover' : 'automatic_pg';
+}
+
+export function getPlatformFeeRateForMode(mode?: PaymentCollectionMode | null): number {
+  return mode === 'direct_handover' ? DIRECT_HANDOVER_FEE_RATE : AUTOMATIC_PG_FEE_RATE;
+}
+
+export function getPlatformFeeLabelForMode(mode?: PaymentCollectionMode | null): string {
+  return mode === 'direct_handover'
+    ? 'Platform service charge (3.5%, rounded)'
+    : 'Payment gateway & processing fee (2.5%, rounded)';
+}
 
 export function isShopInFreePlatformFeeQuota(
-  shop?: { paidOrderCount?: number } | null
+  _shop?: { paidOrderCount?: number } | null
 ): boolean {
-  const count = Math.max(0, Math.floor(Number(shop?.paidOrderCount || 0)));
-  return count < FREE_PLATFORM_FEE_ORDER_LIMIT;
+  // Fee applies across all paid orders per updated pricing policy
+  return false;
 }
 
 /**
- * Calculates 3.50% of the base print total and rounds UP to the next whole rupee.
- * Strictly returns ₹0 for orders at or below ₹25.
+ * Calculates the rounded-up whole-rupee fee for any order total > 0:
+ * - automatic_pg: 2.50% rounded UP to the next whole rupee
+ * - direct_handover: 3.50% rounded UP to the next whole rupee
  */
-export function calculateRoundedPlatformFee(basePrice: number): number {
+export function calculateRoundedPlatformFee(
+  basePrice: number,
+  mode: PaymentCollectionMode = 'automatic_pg'
+): number {
   const safeBase = Number(basePrice) || 0;
-  if (safeBase <= PLATFORM_FEE_MIN_ORDER_AMOUNT) return 0;
-  const rawFee = Number((safeBase * PLATFORM_PROCESSING_RATE).toFixed(6));
+  if (safeBase <= 0) return 0;
+  const rate = getPlatformFeeRateForMode(mode);
+  const rawFee = Number((safeBase * rate).toFixed(6));
   return Math.max(1, Math.ceil(rawFee));
 }
 
 /**
- * Distributes the rounded-up whole-rupee adjustment evenly across uploaded documents
- * in whole-rupee increments so each document stays a clean price and no separate fee is shown.
- * When waivePlatformFee is true (shop's first 20 paid orders), collects zero extra fee.
+ * Distributes the rounded-up whole-rupee fee evenly across uploaded documents
+ * in whole-rupee increments so each document and the total reconcile cleanly.
  */
 export function applyPlatformPriceDistribution(
   rawFilePrices: number[],
-  options?: { waivePlatformFee?: boolean }
+  options?: { waivePlatformFee?: boolean; paymentCollectionMode?: PaymentCollectionMode }
 ): {
   rawFilePrices: number[];
   adjustedFilePrices: number[];
   shopNetTotal: number;
   platformFee: number;
   customerTotal: number;
+  feeRate: number;
+  feeLabel: string;
+  paymentCollectionMode: PaymentCollectionMode;
 } {
+  const mode: PaymentCollectionMode =
+    options?.paymentCollectionMode === 'direct_handover' ? 'direct_handover' : 'automatic_pg';
+  const feeRate = getPlatformFeeRateForMode(mode);
+  const feeLabel = getPlatformFeeLabelForMode(mode);
   const cleanRaw = rawFilePrices.map((p) => Math.max(0, Number(p) || 0));
   const shopNetTotal = Number(cleanRaw.reduce((sum, p) => sum + p, 0).toFixed(2));
 
@@ -47,6 +76,9 @@ export function applyPlatformPriceDistribution(
       shopNetTotal: 0,
       platformFee: 0,
       customerTotal: 0,
+      feeRate,
+      feeLabel,
+      paymentCollectionMode: mode,
     };
   }
 
@@ -57,10 +89,13 @@ export function applyPlatformPriceDistribution(
       shopNetTotal,
       platformFee: 0,
       customerTotal: shopNetTotal,
+      feeRate,
+      feeLabel,
+      paymentCollectionMode: mode,
     };
   }
 
-  const platformFee = calculateRoundedPlatformFee(shopNetTotal);
+  const platformFee = calculateRoundedPlatformFee(shopNetTotal, mode);
   if (platformFee <= 0) {
     return {
       rawFilePrices: cleanRaw,
@@ -68,6 +103,9 @@ export function applyPlatformPriceDistribution(
       shopNetTotal,
       platformFee: 0,
       customerTotal: shopNetTotal,
+      feeRate,
+      feeLabel,
+      paymentCollectionMode: mode,
     };
   }
   const count = cleanRaw.length;
@@ -87,6 +125,9 @@ export function applyPlatformPriceDistribution(
     shopNetTotal,
     platformFee,
     customerTotal,
+    feeRate,
+    feeLabel,
+    paymentCollectionMode: mode,
   };
 }
 
@@ -96,6 +137,7 @@ const NON_PLATFORM_PAYMENT_MODES = new Set([
   'cash',
   'cash_on_counter',
   'cod',
+  'direct_handover',
   'direct_upi',
   'offline',
   'manual',
@@ -283,10 +325,11 @@ export function getNextSundayLabel(now = new Date()): string {
   });
 }
 
-export const FREE_TRIAL_DAYS = 7;
-export const FREE_TRIAL_DURATION_MS = FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000;
-export const FREE_MONTHLY_ORDER_LIMIT = 10;
-export const BUSINESS_REGULAR_MONTHLY_PRICE = 499;
+export const FREE_TRIAL_DAYS = 0;
+export const FREE_TRIAL_DURATION_MS = 0;
+export const FREE_DAILY_ORDER_LIMIT = 10;
+export const FREE_MONTHLY_ORDER_LIMIT = 10; // Kept as legacy alias for older imports
+export const BUSINESS_REGULAR_MONTHLY_PRICE = 399;
 export const BUSINESS_INTRO_COUPON_CODE = 'WELCOME199';
 export const BUSINESS_INTRO_FIRST_MONTH_PRICE = 199;
 export const EXPRESS_SETTLEMENT_FEE_INR = 5;
@@ -365,8 +408,7 @@ export function getWelcomeOfferStatus(
       (shop?.subscription?.couponCode &&
         String(shop.subscription.couponCode).toUpperCase() === BUSINESS_INTRO_COUPON_CODE)
   );
-  const isPending = shop?.status === 'pending';
-  const eligible = currentPlan === 'free' && !isPending && trial.isExpired && !alreadyUsed;
+  const eligible = false;
 
   return {
     eligible,
@@ -374,7 +416,7 @@ export function getWelcomeOfferStatus(
     offerPrice: BUSINESS_INTRO_FIRST_MONTH_PRICE,
     regularPrice: BUSINESS_REGULAR_MONTHLY_PRICE,
     discountAmount: BUSINESS_REGULAR_MONTHLY_PRICE - BUSINESS_INTRO_FIRST_MONTH_PRICE,
-    trialExpired: trial.isExpired,
+    trialExpired: true,
     alreadyUsed,
   };
 }

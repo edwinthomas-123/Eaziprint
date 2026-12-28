@@ -100,7 +100,7 @@ service cloud.firestore {
           'id', 'name', 'ownerId', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
           'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'referralCode', 'paperSizes', 'printers',
           'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
-          'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt', 'pricing',
+          'cashOnCounterEnabled', 'paymentCollectionMode', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt', 'pricing',
           'plan', 'subscription', 'businessPlusPrice', 'status', 'approvedAt', 'approvedBy',
           'rejectionReason', 'isOpen', 'rating', 'testDemoUntil', 'settlementHistory',
           'adminVerificationRequest', 'adminRequestDismissedId', 'autoPrintEnabled',
@@ -132,6 +132,7 @@ service cloud.firestore {
         (!('isOpen' in data) || data.isOpen is bool) &&
         (!('razorpayEnabled' in data) || data.razorpayEnabled is bool) &&
         (!('cashOnCounterEnabled' in data) || data.cashOnCounterEnabled is bool) &&
+        (!('paymentCollectionMode' in data) || (data.paymentCollectionMode is string && data.paymentCollectionMode in ['automatic_pg', 'direct_handover'])) &&
         (!('autoPrintEnabled' in data) || data.autoPrintEnabled is bool) &&
         (!('services' in data) || (data.services is list && data.services.size() <= 20)) &&
         (!('paperSizes' in data) || (data.paperSizes is list && data.paperSizes.size() <= 10)) &&
@@ -145,7 +146,7 @@ service cloud.firestore {
         (!('whatsappVerifiedAt' in data) || data.whatsappVerifiedAt is number) &&
         (!('whatsappVerifyProof' in data) || (data.whatsappVerifyProof is string && data.whatsappVerifyProof.size() == 64)) &&
         (!('lastExpiryReminderAt' in data) || data.lastExpiryReminderAt is number) &&
-        (!('plan' in data) || (data.plan is string && data.plan in ['free', 'starter', 'business', 'business_annual', 'business_plus'])) &&
+        (!('plan' in data) || (data.plan is string && data.plan in ['free', 'starter', 'growth', 'business', 'business_annual', 'business_plus'])) &&
         (!('status' in data) || (data.status is string && data.status in ['pending', 'approved', 'rejected']));
     }
 
@@ -709,7 +710,7 @@ service cloud.firestore {
               'name', 'phone', 'email', 'address', 'city', 'district', 'state', 'pinCode',
               'mapLink', 'location', 'services', 'coverImage', 'logo', 'nameboardImage', 'paperSizes', 'printers',
               'openingHours', 'workingDays', 'razorpayEnabled', 'razorpayKeyId', 'hasConfiguredRazorpay',
-              'cashOnCounterEnabled', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
+              'cashOnCounterEnabled', 'paymentCollectionMode', 'upiId', 'upiName', 'upiEnabled', 'termsAccepted', 'termsAcceptedAt',
               'pricing', 'plan', 'subscription', 'isOpen', 'adminRequestDismissedId',
               'autoPrintEnabled', 'bridgeOnline', 'lastBridgePing', 'shopCode', 'updatedAt'
             ]) &&
@@ -722,7 +723,7 @@ service cloud.firestore {
             (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId) &&
             (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription', 'updatedAt']) &&
-            incoming().plan in ['starter', 'business', 'business_annual', 'business_plus'] &&
+            incoming().plan in ['starter', 'growth', 'business', 'business_annual', 'business_plus'] &&
             hasValidPaidPlanProof()
           ) || (
             !isAuthenticated() &&

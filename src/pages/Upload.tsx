@@ -36,7 +36,7 @@ import {
 } from '../utils/pendingPayment';
 import {
   applyPlatformPriceDistribution,
-  isShopInFreePlatformFeeQuota,
+  getShopPaymentCollectionMode,
 } from '../utils/pricingAdjustment';
 import {
   PdfSheetPreview,
@@ -584,10 +584,13 @@ export function Upload() {
       return sheetPrice * sheets * settings.copies;
     });
 
-    const waivePlatformFee = isShopInFreePlatformFeeQuota(shop);
+    const paymentCollectionMode = getShopPaymentCollectionMode(shop);
     return {
       rawFilePrices: raw,
-      priceDistribution: applyPlatformPriceDistribution(raw, { waivePlatformFee }),
+      priceDistribution: applyPlatformPriceDistribution(raw, {
+        waivePlatformFee: false,
+        paymentCollectionMode,
+      }),
     };
   }, [shop, uploadFiles]);
 
@@ -625,6 +628,8 @@ export function Upload() {
         price: priceDistribution.customerTotal,
         shopNetAmount: priceDistribution.shopNetTotal,
         platformFeeAmount: priceDistribution.platformFee,
+        paymentCollectionMode: priceDistribution.paymentCollectionMode,
+        feeLabel: priceDistribution.feeLabel,
       },
     });
   };
@@ -1221,6 +1226,13 @@ export function Upload() {
                       </span>
                     )}
                   </div>
+                  {!isFreeDemoActive && priceDistribution.platformFee > 0 && (
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {priceDistribution.paymentCollectionMode === 'direct_handover'
+                        ? 'Pay at shop · Incl. 3.5% fee (rounded)'
+                        : 'Incl. 2.5% fee (rounded)'}
+                    </p>
+                  )}
                 </div>
 
                 <div className="w-full sm:w-auto flex flex-col gap-2.5 sm:min-w-[230px]">
@@ -1251,7 +1263,13 @@ export function Upload() {
                       </>
                     ) : (
                       <>
-                        <span>{isFreeDemoActive ? 'Review & Print' : 'Review & Pay'}</span>
+                        <span>
+                          {isFreeDemoActive
+                            ? 'Review & Print'
+                            : priceDistribution.paymentCollectionMode === 'direct_handover'
+                            ? 'Review & Order'
+                            : 'Review & Pay'}
+                        </span>
                         <ChevronRight className="w-4 h-4" />
                       </>
                     )}

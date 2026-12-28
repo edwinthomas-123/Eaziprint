@@ -1218,10 +1218,10 @@ export function MasterAdmin({ user }: { user: User | null }) {
           <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs space-y-1">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Active Subscription Plans</span>
             <div className="text-2xl font-black text-slate-900">
-              {stats.planBreakdown.starter + stats.planBreakdown.business + (stats.planBreakdown.business_annual || 0) + stats.planBreakdown.business_plus} <span className="text-xs font-normal text-slate-500">paid</span>
+              {stats.planBreakdown.starter + (stats.planBreakdown.growth || 0) + stats.planBreakdown.business + (stats.planBreakdown.business_annual || 0) + stats.planBreakdown.business_plus} <span className="text-xs font-normal text-slate-500">paid</span>
             </div>
             <p className="text-[11px] text-slate-500">
-              {stats.planBreakdown.business_annual || 0} Yearly • {stats.planBreakdown.business} Business • {stats.planBreakdown.business_plus} VIP
+              {stats.planBreakdown.starter} Starter • {stats.planBreakdown.growth || 0} Growth • {stats.planBreakdown.business + (stats.planBreakdown.business_annual || 0)} Unlimited
             </p>
           </div>
         </div>
@@ -1401,31 +1401,36 @@ export function MasterAdmin({ user }: { user: User | null }) {
           {stats && (
             <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xs p-6 space-y-4">
               <h2 className="font-bold text-sm text-slate-900">Partner Subscription Distribution</h2>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
-                  <span className="text-xs text-slate-500 font-semibold block">Free Trial</span>
+                  <span className="text-xs text-slate-500 font-semibold block">Free</span>
                   <span className="text-2xl font-black text-slate-900">{stats.planBreakdown.free}</span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">7 days unlimited</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">10/day • 1 printer</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 text-center">
-                  <span className="text-xs text-blue-800 font-semibold block">Starter (₹99)</span>
+                  <span className="text-xs text-blue-800 font-semibold block">Starter (₹99/mo)</span>
                   <span className="text-2xl font-black text-blue-900">{stats.planBreakdown.starter}</span>
-                  <span className="text-[10px] text-blue-600 block mt-0.5">200 orders/mo</span>
+                  <span className="text-[10px] text-blue-600 block mt-0.5">400/mo • 2 printers</span>
+                </div>
+                <div className="p-4 rounded-2xl bg-violet-50 border border-violet-200 text-center">
+                  <span className="text-xs text-violet-800 font-semibold block">Growth (₹199/mo)</span>
+                  <span className="text-2xl font-black text-violet-900">{stats.planBreakdown.growth || 0}</span>
+                  <span className="text-[10px] text-violet-600 block mt-0.5">500/mo • 3 printers</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-indigo-50 border border-indigo-200 text-center">
-                  <span className="text-xs text-indigo-800 font-semibold block">Business (₹499)</span>
+                  <span className="text-xs text-indigo-800 font-semibold block">Unlimited (₹399/mo)</span>
                   <span className="text-2xl font-black text-indigo-900">{stats.planBreakdown.business}</span>
-                  <span className="text-[10px] text-indigo-600 block mt-0.5">Unlimited • Auto-Renew</span>
+                  <span className="text-[10px] text-indigo-600 block mt-0.5">Unlimited • 10 printers</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-center">
-                  <span className="text-xs text-emerald-800 font-semibold block">Yearly (₹4,999/yr)</span>
+                  <span className="text-xs text-emerald-800 font-semibold block">Legacy Yearly</span>
                   <span className="text-2xl font-black text-emerald-900">{stats.planBreakdown.business_annual || 0}</span>
-                  <span className="text-[10px] text-emerald-700 block mt-0.5">Unlimited • 1 Year</span>
+                  <span className="text-[10px] text-emerald-700 block mt-0.5">Unlimited • 10 printers</span>
                 </div>
                 <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-center">
-                  <span className="text-xs text-amber-800 font-semibold block">VIP Plus (₹1,499+)</span>
+                  <span className="text-xs text-amber-800 font-semibold block">VIP Plus</span>
                   <span className="text-2xl font-black text-amber-900">{stats.planBreakdown.business_plus}</span>
-                  <span className="text-[10px] text-amber-600 block mt-0.5">Special Support</span>
+                  <span className="text-[10px] text-amber-600 block mt-0.5">Custom Annual</span>
                 </div>
               </div>
             </div>
@@ -1608,11 +1613,12 @@ export function MasterAdmin({ user }: { user: User | null }) {
                   className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white cursor-pointer"
                 >
                   <option value="all">All Plans</option>
-                  <option value="free">Free</option>
-                  <option value="starter">Starter (₹99)</option>
-                  <option value="business">Business Unlimited (₹499)</option>
-                  <option value="business_annual">Business Yearly (₹4,999/yr)</option>
-                  <option value="business_plus">Business Plus VIP (₹1,499)</option>
+                  <option value="free">Free (10/day)</option>
+                  <option value="starter">Starter (₹99/mo • ₹1,188/yr)</option>
+                  <option value="growth">Growth (₹199/mo • ₹2,388/yr)</option>
+                  <option value="business">Unlimited (₹399/mo • ₹4,788/yr)</option>
+                  <option value="business_annual">Legacy Yearly (₹4,788/yr)</option>
+                  <option value="business_plus">VIP Plus (Custom)</option>
                 </select>
               </div>
             </div>
@@ -1711,6 +1717,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
                             currentPlan === 'business_annual' ? 'bg-emerald-100 text-emerald-900 border-emerald-300' :
                             currentPlan === 'business_plus' ? 'bg-amber-100 text-amber-900 border-amber-300' :
                             currentPlan === 'business' ? 'bg-indigo-100 text-indigo-900 border-indigo-200' :
+                            currentPlan === 'growth' ? 'bg-violet-100 text-violet-900 border-violet-200' :
                             currentPlan === 'starter' ? 'bg-blue-100 text-blue-900 border-blue-200' :
                             'bg-slate-100 text-slate-700 border-slate-200'
                           }`}>
@@ -2903,7 +2910,7 @@ export function MasterAdmin({ user }: { user: User | null }) {
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Select Subscription Tier</label>
                 <div className="space-y-2">
-                  {(['free', 'starter', 'business', 'business_annual', 'business_plus'] as SubscriptionPlanId[]).map((planKey) => {
+                  {(['free', 'starter', 'growth', 'business', 'business_annual', 'business_plus'] as SubscriptionPlanId[]).map((planKey) => {
                     const plan = PARTNER_PLANS[planKey];
                     const isSelected = selectedPlan === planKey;
 

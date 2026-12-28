@@ -7,9 +7,7 @@ import { Shop, SubscriptionPlanId, PARTNER_PLANS, isShopVerifiedForPricing } fro
 import toast from 'react-hot-toast';
 import { openRazorpayModal } from '../utils/razorpay';
 import {
-  getWelcomeOfferStatus,
-  FREE_MONTHLY_ORDER_LIMIT,
-  BUSINESS_INTRO_COUPON_CODE,
+  FREE_DAILY_ORDER_LIMIT,
 } from '../utils/pricingAdjustment';
 import {
   Check, HelpCircle, ArrowLeft, Settings,
@@ -103,7 +101,6 @@ export function Pricing({ user }: { user: User | null }) {
   }, [user]);
 
   const currentPlanId: SubscriptionPlanId = (shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId;
-  const welcomeOffer = getWelcomeOfferStatus(shop);
 
   const handleSelectPlan = async (planId: SubscriptionPlanId) => {
     if (!user) {
@@ -161,12 +158,9 @@ export function Pricing({ user }: { user: User | null }) {
       return;
     }
 
-    // Paid plans: Route through Razorpay gateway (with Auto-Renew on ₹499/mo & WELCOME199 ₹199 first month when eligible)
-    const applyWelcomeCoupon = planId === 'business' && welcomeOffer.eligible;
+    // Paid plans: Route through Razorpay gateway (ALL paid plans billed annually)
     const toastId = toast.loading(
-      applyWelcomeCoupon
-        ? `Applying ${welcomeOffer.couponCode} (₹${welcomeOffer.offerPrice} first month)...`
-        : `Initiating secure checkout for ${PARTNER_PLANS[planId].name}...`
+      `Initiating annual checkout for ${PARTNER_PLANS[planId].name}...`
     );
 
     try {
@@ -184,7 +178,6 @@ export function Pricing({ user }: { user: User | null }) {
           planId,
           shopId: targetShopId,
           customPrice: planId === 'business_plus' ? businessPlusPrice : undefined,
-          ...(applyWelcomeCoupon ? { couponCode: BUSINESS_INTRO_COUPON_CODE } : {})
         })
       });
 
@@ -201,11 +194,7 @@ export function Pricing({ user }: { user: User | null }) {
 
       toast.dismiss(toastId);
 
-      const cycleLabel = orderData.billingCycle === 'yearly' ? 'yr' : 'mo';
-      const regularPrice = orderData.regularPrice || orderData.price;
-      const checkoutDescription = orderData.introOfferApplied
-        ? `${PARTNER_PLANS[planId].name} • ₹${orderData.price} 1st mo (${orderData.couponCode}), then ₹${regularPrice}/mo Auto-Pay`
-        : `${PARTNER_PLANS[planId].name} (₹${orderData.price}/${cycleLabel}) • Auto-Pay Enabled`;
+      const checkoutDescription = `${PARTNER_PLANS[planId].name} (₹${Number(orderData.price || PARTNER_PLANS[planId].price).toLocaleString('en-IN')}/year) • Auto-Pay Enabled`;
 
       const checkoutResult = await openRazorpayModal({
         key: orderData.keyId,
@@ -220,13 +209,11 @@ export function Pricing({ user }: { user: User | null }) {
           contact: shop.phone?.replace(/\D/g, '').slice(-10) || undefined
         },
         theme: {
-          color: planId === 'business_annual' ? '#059669' : '#4f46e5'
+          color: planId === 'business' || planId === 'business_annual' ? '#059669' : '#4f46e5'
         },
         handler: async (response) => {
           const verifyToast = toast.loading(
-            orderData.introOfferApplied
-              ? `Activating ₹${orderData.price} offer & ₹${regularPrice}/mo Auto-Pay...`
-              : 'Verifying payment & activating Auto-Pay mandate...'
+            'Verifying payment & activating annual plan...'
           );
           try {
             const freshToken = await user.getIdToken();
@@ -407,10 +394,10 @@ export function Pricing({ user }: { user: User | null }) {
           Simple pricing for print shops
         </p>
         <h1 className="text-3xl sm:text-5xl font-bold text-slate-950 tracking-tight leading-[1.12]">
-          Run your counter for <span className="text-emerald-700">₹499/month</span> instead of ₹20,000/month staff.
+          Automate your print shop starting at <span className="text-emerald-700">₹99/month</span> billed annually.
         </h1>
         <p className="text-sm sm:text-base text-slate-600 leading-relaxed max-w-2xl mx-auto">
-          Customers scan your QR, upload files, pay online, and print automatically. No staff needed, no manual counting, and unlimited orders every month.
+          Start free with 10 orders/day and 1 printer. Upgrade anytime to Starter, Growth, or Unlimited — all paid plans are billed annually with zero hidden monthly surprises.
         </p>
         <p className="text-xs sm:text-sm text-slate-600 tabular-nums pt-1">
           <span className="font-semibold text-slate-900">1000+ shops already registered all over India</span>{' '}
@@ -435,409 +422,110 @@ export function Pricing({ user }: { user: User | null }) {
         <div className="p-5 space-y-2.5 bg-slate-50/50">
           <div className="flex items-baseline justify-between gap-3">
             <span className="text-xs font-semibold text-emerald-700">EaziPrints Unlimited</span>
-            <span className="text-base font-bold text-slate-900 tabular-nums">₹499 / mo</span>
+            <span className="text-base font-bold text-slate-900 tabular-nums">₹399 / mo <span className="text-[11px] font-medium text-slate-500">(₹4,788/yr)</span></span>
           </div>
           <ul className="space-y-1.5 text-xs text-slate-700">
-            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Save ₹2,34,000+ every year on labor</li>
-            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Customers upload, calculate &amp; pay via QR</li>
-            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Auto-prints &amp; cleans files nightly</li>
+            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Save ₹2,35,000+ every year on labor</li>
+            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Unlimited orders &amp; up to 10 printers</li>
+            <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> Online PG or Pay-at-Shop collection modes</li>
           </ul>
         </div>
       </div>
 
-      {/* Post-Trial Offer */}
-      {welcomeOffer.eligible && (
-        <div className="rounded-2xl border border-amber-300 bg-amber-50/50 p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-1.5 max-w-2xl">
-            <p className="text-xs font-semibold text-amber-800">
-              Intro offer · Coupon {welcomeOffer.couponCode} auto-applied
-            </p>
-            <h2 className="text-xl font-bold text-slate-900 tracking-tight">
-              First month of Business Unlimited for ₹{welcomeOffer.offerPrice}
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-              Save ₹{welcomeOffer.discountAmount} on your first month. Auto-Pay renews at ₹{welcomeOffer.regularPrice}/month after 30 days — cancel anytime, or stay on Free with {FREE_MONTHLY_ORDER_LIMIT} orders/month.
-            </p>
-          </div>
-
-          <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0 min-w-[220px]">
-            <div className="flex items-baseline gap-2 sm:justify-end tabular-nums">
-              <span className="text-sm text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
-              <span className="text-3xl font-bold text-slate-900">₹{welcomeOffer.offerPrice}</span>
-              <span className="text-xs text-slate-500">/ 1st mo</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => handleSelectPlan('business')}
-              disabled={upgradingPlan !== null}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {upgradingPlan === 'business' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <span>Claim ₹{welcomeOffer.offerPrice} offer</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Yearly Unlimited Pass */}
-      <div className={`rounded-2xl bg-slate-900 text-white p-6 sm:p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-6 ${
-        currentPlanId === 'business_annual' ? 'ring-2 ring-emerald-500' : ''
-      }`}>
-        <div className="space-y-2.5 max-w-2xl">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-semibold text-emerald-400">Best value</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="text-slate-300">2 months free (save ₹989/year)</span>
-            {currentPlanId === 'business_annual' && (
-              <>
-                <span aria-hidden="true" className="text-slate-600">·</span>
-                <span className="font-semibold text-white">Active plan</span>
-              </>
-            )}
-          </div>
-
-          <h2 className="text-2xl font-bold tracking-tight text-white">
-            Business Yearly Unlimited
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Every unlimited feature locked in for 365 days — multi-printer routing, nightly auto-cleanup, Sunday UPI payouts, and 100+ free tools at an effective ₹417/month.
-          </p>
-        </div>
-
-        <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end gap-3 shrink-0 min-w-[230px]">
-          <div className="text-left lg:text-right tabular-nums">
-            <span className="text-xs text-slate-400 line-through mr-2">₹5,988</span>
-            <span className="text-4xl font-bold text-white">₹4,999</span>
-            <span className="text-xs text-slate-400"> / year</span>
-            <p className="text-[11px] text-slate-400 mt-0.5">Auto-Pay · UPI or Card</p>
-          </div>
-
-          {currentPlanId === 'business_annual' ? (
-            <button
-              disabled
-              className="w-full sm:w-auto lg:w-full bg-white/10 text-emerald-300 font-semibold py-2.5 px-5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
-            >
-              <CheckCircle2 className="w-4 h-4" /> Current plan
-            </button>
-          ) : (
-            <button
-              onClick={() => handleSelectPlan('business_annual')}
-              disabled={upgradingPlan !== null}
-              className="w-full sm:w-auto lg:w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2.5 px-5 rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-2"
-            >
-              {upgradingPlan === 'business_annual' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <span>Start yearly pass</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Monthly Plan Grid */}
+      {/* Annual Plans Grid */}
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
-          <h2 className="text-lg font-bold text-slate-900 tracking-tight">Monthly plans</h2>
-          <p className="text-xs text-slate-500">All paid plans require UPI or Card Auto-Pay. Cancel anytime.</p>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">Annual plans</h2>
+          <p className="text-xs text-slate-500">All paid plans are billed once per year via UPI or Card Auto-Pay. Cancel anytime.</p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 items-stretch">
-          {/* Free */}
-          <div className={`bg-white rounded-2xl border p-6 flex flex-col justify-between transition-colors ${
-            currentPlanId === 'free' ? 'border-slate-900' : 'border-slate-200 hover:border-slate-300'
-          }`}>
-            <div className="space-y-5">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">Free</span>
-                  {currentPlanId === 'free' && (
-                    <span className="text-xs font-medium text-emerald-700">Current</span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-500">7 days unlimited, then {FREE_MONTHLY_ORDER_LIMIT}/mo free.</p>
-              </div>
+          {(['free', 'starter', 'growth', 'business'] as SubscriptionPlanId[]).map((planId) => {
+            const plan = PARTNER_PLANS[planId];
+            const isCurrent =
+              currentPlanId === planId ||
+              (planId === 'business' && currentPlanId === 'business_annual');
+            const isUnlimited = planId === 'business';
+            const monthlyDisplay = plan.monthlyEquivalent ?? (plan.price > 0 ? Math.round(plan.price / 12) : 0);
 
-              <div className="space-y-1 tabular-nums">
-                <div className="flex items-baseline gap-1">
-                  <span className="text-3xl font-bold text-slate-950">₹0</span>
-                  <span className="text-slate-500 text-xs">/ forever</span>
-                </div>
-                <p className="text-xs text-slate-500">No Auto-Pay required</p>
-              </div>
-
-              <ul className="space-y-2.5 text-xs text-slate-600 pt-4 border-t border-slate-100">
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>7 days unlimited orders</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Then {FREE_MONTHLY_ORDER_LIMIT} orders/month free</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Counter QR ordering portal</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>100+ free PDF &amp; print tools</span>
-                </li>
-              </ul>
-            </div>
-
-            <div className="pt-6">
-              {currentPlanId === 'free' ? (
-                <button
-                  disabled
-                  className="w-full bg-slate-100 text-slate-500 font-semibold py-2.5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Current plan
-                </button>
-              ) : (
-                <button
-                  onClick={() => handleSelectPlan('free')}
-                  disabled={upgradingPlan !== null}
-                  className="w-full bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
-                >
-                  Switch to Free
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Starter */}
-          <div className={`bg-white rounded-2xl border p-6 flex flex-col justify-between transition-colors ${
-            currentPlanId === 'starter' ? 'border-slate-900' : 'border-slate-200 hover:border-slate-300'
-          }`}>
-            <div className="space-y-5">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">Starter</span>
-                  {currentPlanId === 'starter' && (
-                    <span className="text-xs font-medium text-emerald-700">Current</span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-500">Up to 200 orders/month.</p>
-              </div>
-
-              <div className="space-y-1 tabular-nums">
-                <div className="flex items-baseline gap-1">
-                  <span className="text-3xl font-bold text-slate-950">₹99</span>
-                  <span className="text-slate-500 text-xs">/ month</span>
-                </div>
-                <p className="text-xs text-slate-500">Auto-Pay · UPI or Card</p>
-              </div>
-
-              <ul className="space-y-2.5 text-xs text-slate-600 pt-4 border-t border-slate-100">
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Up to 200 orders per month</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Windows 1-click auto-print relay</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Custom rates &amp; bulk discounts</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Weekly Sunday UPI payouts</span>
-                </li>
-              </ul>
-            </div>
-
-            <div className="pt-6">
-              {currentPlanId === 'starter' ? (
-                <button
-                  disabled
-                  className="w-full bg-slate-100 text-slate-500 font-semibold py-2.5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Current plan
-                </button>
-              ) : (
-                <button
-                  onClick={() => handleSelectPlan('starter')}
-                  disabled={upgradingPlan !== null}
-                  className="w-full bg-white hover:bg-slate-50 border border-slate-300 text-slate-900 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
-                >
-                  {upgradingPlan === 'starter' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : 'Choose Starter'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Business Unlimited */}
-          <div className={`bg-white rounded-2xl border p-6 flex flex-col justify-between transition-colors ${
-            currentPlanId === 'business' ? 'border-slate-900 ring-1 ring-slate-900' : 'border-slate-900'
-          }`}>
-            <div className="space-y-5">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">Business Unlimited</span>
-                  <span className="text-xs font-medium text-emerald-700">
-                    {currentPlanId === 'business' ? 'Current' : 'Popular'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500">Unlimited orders &amp; full automation.</p>
-              </div>
-
-              <div className="space-y-1 tabular-nums">
-                {welcomeOffer.eligible ? (
-                  <>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-sm text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
-                      <span className="text-3xl font-bold text-slate-950">₹{welcomeOffer.offerPrice}</span>
-                      <span className="text-slate-500 text-xs">/ 1st mo</span>
-                    </div>
-                    <p className="text-xs text-emerald-700">
-                      {welcomeOffer.couponCode} applied · Then ₹{welcomeOffer.regularPrice}/mo
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex items-baseline gap-1">
-                      <span className="text-3xl font-bold text-slate-950">₹499</span>
-                      <span className="text-slate-500 text-xs">/ month</span>
-                    </div>
-                    <p className="text-xs text-slate-500">Auto-Pay · UPI or Card</p>
-                  </>
-                )}
-              </div>
-
-              <ul className="space-y-2.5 text-xs text-slate-700 pt-4 border-t border-slate-100">
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Unlimited print orders</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Full QR self-service &amp; auto-billing</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Nightly automatic file cleanup</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Multi-printer B&amp;W / Color routing</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Sunday UPI payouts &amp; reports</span>
-                </li>
-              </ul>
-            </div>
-
-            <div className="pt-6 space-y-2">
-              {currentPlanId === 'business' ? (
-                <button
-                  disabled
-                  className="w-full bg-slate-100 text-slate-500 font-semibold py-2.5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Current plan
-                </button>
-              ) : (
-                <button
-                  onClick={() => handleSelectPlan('business')}
-                  disabled={upgradingPlan !== null}
-                  className="w-full bg-slate-900 hover:bg-slate-800 text-white font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
-                >
-                  {upgradingPlan === 'business' ? (
-                    <Loader2 className="w-4 h-4 animate-spin mx-auto" />
-                  ) : welcomeOffer.eligible ? (
-                    `Claim ₹${welcomeOffer.offerPrice} offer`
-                  ) : (
-                    'Choose Business'
-                  )}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => handleSelectPlan('business_annual')}
-                disabled={upgradingPlan !== null || currentPlanId === 'business_annual'}
-                className="w-full text-[11px] font-medium text-emerald-700 hover:text-emerald-800 text-center cursor-pointer disabled:opacity-50"
+            return (
+              <div
+                key={planId}
+                className={`bg-white rounded-2xl border p-6 flex flex-col justify-between transition-colors ${
+                  isUnlimited || isCurrent || highlightedPlan === planId
+                    ? 'border-slate-900 ring-1 ring-slate-900/10'
+                    : 'border-slate-200 hover:border-slate-300'
+                }`}
               >
-                Or ₹4,999/year (save ₹989)
-              </button>
-            </div>
-          </div>
+                <div className="space-y-5">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{plan.name}</span>
+                      {isCurrent ? (
+                        <span className="text-xs font-semibold text-emerald-700">Current</span>
+                      ) : isUnlimited ? (
+                        <span className="text-xs font-semibold text-emerald-700">Best value</span>
+                      ) : null}
+                    </div>
+                    <p className="text-xs text-slate-500 min-h-[32px]">{plan.description}</p>
+                  </div>
 
-          {/* Business Plus */}
-          <div className={`bg-white rounded-2xl border p-6 flex flex-col justify-between transition-colors ${
-            currentPlanId === 'business_plus' || highlightedPlan === 'business_plus'
-              ? 'border-slate-900 ring-1 ring-slate-900'
-              : 'border-slate-200 hover:border-slate-300'
-          }`}>
-            <div className="space-y-5">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">Business Plus</span>
-                  <span className="text-xs font-medium text-slate-500">
-                    {currentPlanId === 'business_plus' ? 'Current' : 'VIP'}
-                  </span>
+                  <div className="space-y-1 tabular-nums">
+                    <div className="flex items-baseline gap-1">
+                      <span className="text-3xl font-bold text-slate-950">₹{monthlyDisplay.toLocaleString('en-IN')}</span>
+                      <span className="text-slate-500 text-xs">{planId === 'free' ? '/ forever' : '/ month'}</span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {planId === 'free'
+                        ? 'No Auto-Pay required'
+                        : `Billed ₹${plan.price.toLocaleString('en-IN')} annually`}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-800 pt-1">
+                      {plan.orderLimitLabel} · {plan.printerLimitLabel}
+                    </p>
+                  </div>
+
+                  <ul className="space-y-2.5 text-xs text-slate-600 pt-4 border-t border-slate-100">
+                    {plan.features.map((feat, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
-                <p className="text-xs text-slate-500">Unlimited plus dedicated support.</p>
-              </div>
 
-              <div className="space-y-1 tabular-nums">
-                <div className="flex items-baseline gap-1">
-                  <span className="text-3xl font-bold text-slate-950">₹{businessPlusPrice.toLocaleString('en-IN')}</span>
-                  <span className="text-slate-500 text-xs">/ month</span>
+                <div className="pt-6">
+                  {isCurrent ? (
+                    <button
+                      disabled
+                      className="w-full bg-slate-100 text-slate-500 font-semibold py-2.5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Current plan
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => handleSelectPlan(planId)}
+                      disabled={upgradingPlan !== null}
+                      className={`w-full font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer ${
+                        isUnlimited
+                          ? 'bg-slate-900 hover:bg-slate-800 text-white'
+                          : 'bg-white hover:bg-slate-50 border border-slate-300 text-slate-900'
+                      }`}
+                    >
+                      {upgradingPlan === planId ? (
+                        <Loader2 className="w-4 h-4 animate-spin mx-auto" />
+                      ) : planId === 'free' ? (
+                        'Switch to Free'
+                      ) : (
+                        `Choose ${plan.name} (₹${plan.price.toLocaleString('en-IN')}/yr)`
+                      )}
+                    </button>
+                  )}
                 </div>
-                <p className="text-xs text-slate-500">Auto-Pay · UPI or Card</p>
               </div>
-
-              <ul className="space-y-2.5 text-xs text-slate-600 pt-4 border-t border-slate-100">
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Everything in Business Unlimited</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Dedicated VIP app support line</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>1-on-1 remote printer setup</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>Multi-counter &amp; branch access</span>
-                </li>
-              </ul>
-            </div>
-
-            <div className="pt-6">
-              {currentPlanId === 'business_plus' ? (
-                <button
-                  disabled
-                  className="w-full bg-slate-100 text-slate-500 font-semibold py-2.5 rounded-xl text-xs cursor-default flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Current plan
-                </button>
-              ) : (
-                <button
-                  onClick={() => handleSelectPlan('business_plus')}
-                  disabled={upgradingPlan !== null}
-                  className="w-full bg-white hover:bg-slate-50 border border-slate-300 text-slate-900 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
-                >
-                  {upgradingPlan === 'business_plus' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : 'Choose Business Plus'}
-                </button>
-              )}
-            </div>
-          </div>
+            );
+          })}
         </div>
       </div>
 
@@ -848,7 +536,7 @@ export function Pricing({ user }: { user: User | null }) {
             Built to replace manual counter work
           </h2>
           <p className="text-xs sm:text-sm text-slate-500">
-            Both ₹499/month and ₹4,999/year include full hands-free automation.
+            All paid plans include annual billing, automatic or pay-at-shop modes, and QR self-service.
           </p>
         </div>
 
@@ -873,59 +561,53 @@ export function Pricing({ user }: { user: User | null }) {
         <div className="px-6 py-5 border-b border-slate-100">
           <h3 className="text-base font-bold text-slate-900 tracking-tight">Compare plans</h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Every paid plan uses Razorpay UPI or Card Auto-Pay.
+            Every paid plan is billed annually via Razorpay UPI or Card Auto-Pay.
           </p>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs min-w-[720px]">
+          <table className="w-full text-left border-collapse text-xs min-w-[680px]">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 font-medium">
                 <th className="py-3 px-6">Feature</th>
                 <th className="py-3 px-3 text-center">Free</th>
                 <th className="py-3 px-3 text-center">Starter</th>
-                <th className="py-3 px-3 text-center text-slate-900 font-semibold">Business</th>
-                <th className="py-3 px-3 text-center text-emerald-700 font-semibold">Yearly</th>
-                <th className="py-3 px-3 text-center">VIP Plus</th>
+                <th className="py-3 px-3 text-center">Growth</th>
+                <th className="py-3 px-3 text-center text-emerald-700 font-semibold">Unlimited</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700 tabular-nums">
               <tr>
                 <td className="py-3.5 px-6 font-medium text-slate-900">Order limit</td>
-                <td className="py-3.5 px-3 text-center">15d ∞, then {FREE_MONTHLY_ORDER_LIMIT}/mo</td>
-                <td className="py-3.5 px-3 text-center">200 / mo</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-slate-900">Unlimited</td>
+                <td className="py-3.5 px-3 text-center">{FREE_DAILY_ORDER_LIMIT} / day</td>
+                <td className="py-3.5 px-3 text-center">400 / month</td>
+                <td className="py-3.5 px-3 text-center">500 / month</td>
                 <td className="py-3.5 px-3 text-center font-semibold text-emerald-700">Unlimited</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-slate-900">Unlimited</td>
               </tr>
               <tr>
-                <td className="py-3.5 px-6 font-medium text-slate-900">Effective monthly cost</td>
+                <td className="py-3.5 px-6 font-medium text-slate-900">Connected printers</td>
+                <td className="py-3.5 px-3 text-center">1 printer</td>
+                <td className="py-3.5 px-3 text-center">2 printers</td>
+                <td className="py-3.5 px-3 text-center">3 printers</td>
+                <td className="py-3.5 px-3 text-center font-semibold text-emerald-700">10 printers</td>
+              </tr>
+              <tr>
+                <td className="py-3.5 px-6 font-medium text-slate-900">Monthly equivalent</td>
                 <td className="py-3.5 px-3 text-center">₹0</td>
-                <td className="py-3.5 px-3 text-center">₹99</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-slate-900">₹499</td>
-                <td className="py-3.5 px-3 text-center font-semibold text-emerald-700">₹417</td>
-                <td className="py-3.5 px-3 text-center">₹{businessPlusPrice}</td>
+                <td className="py-3.5 px-3 text-center">₹99 / mo</td>
+                <td className="py-3.5 px-3 text-center">₹199 / mo</td>
+                <td className="py-3.5 px-3 text-center font-semibold text-emerald-700">₹399 / mo</td>
               </tr>
               <tr>
-                <td className="py-3.5 px-6 font-medium text-slate-900">Auto-Pay billing</td>
-                <td className="py-3.5 px-3 text-center text-slate-400">Not needed</td>
-                <td className="py-3.5 px-3 text-center">Monthly</td>
-                <td className="py-3.5 px-3 text-center">Monthly</td>
-                <td className="py-3.5 px-3 text-center">Yearly</td>
-                <td className="py-3.5 px-3 text-center">Monthly</td>
+                <td className="py-3.5 px-6 font-medium text-slate-900">Annual billing total</td>
+                <td className="py-3.5 px-3 text-center text-slate-400">Free forever</td>
+                <td className="py-3.5 px-3 text-center font-medium">₹1,188 / year</td>
+                <td className="py-3.5 px-3 text-center font-medium">₹2,388 / year</td>
+                <td className="py-3.5 px-3 text-center font-semibold text-emerald-700">₹4,788 / year</td>
               </tr>
               <tr>
-                <td className="py-3.5 px-6 font-medium text-slate-900">QR self-service &amp; auto-print</td>
-                <td className="py-3.5 px-3 text-center text-slate-400">Basic</td>
+                <td className="py-3.5 px-6 font-medium text-slate-900">Online PG &amp; Pay-at-Shop modes</td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-                <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-                <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-                <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-              </tr>
-              <tr>
-                <td className="py-3.5 px-6 font-medium text-slate-900">Multi-printer B&amp;W / Color routing</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
@@ -936,15 +618,6 @@ export function Pricing({ user }: { user: User | null }) {
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
                 <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-                <td className="py-3.5 px-3 text-center"><Check className="w-4 h-4 text-emerald-600 mx-auto" /></td>
-              </tr>
-              <tr>
-                <td className="py-3.5 px-6 font-medium text-slate-900">Dedicated VIP app support</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
-                <td className="py-3.5 px-3 text-center text-slate-300">—</td>
-                <td className="py-3.5 px-3 text-center font-medium text-slate-900">Included</td>
               </tr>
             </tbody>
           </table>
@@ -1009,27 +682,27 @@ export function Pricing({ user }: { user: User | null }) {
         </h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-x-10 gap-y-5 text-xs text-slate-600">
           <div className="space-y-1">
-            <h4 className="font-semibold text-slate-900 text-sm">Is ₹499/month truly unlimited?</h4>
+            <h4 className="font-semibold text-slate-900 text-sm">How does annual billing work?</h4>
             <p className="leading-relaxed">
-              Yes. Both ₹499/month and ₹4,999/year include unlimited print orders with no monthly caps, even during exam rush weeks.
+              Starter (₹99/mo → ₹1,188/year), Growth (₹199/mo → ₹2,388/year), and Unlimited (₹399/mo → ₹4,788/year) are all billed annually via Razorpay UPI or Card Auto-Pay. You can cancel anytime.
             </p>
           </div>
           <div className="space-y-1">
-            <h4 className="font-semibold text-slate-900 text-sm">Why choose the ₹4,999 yearly plan?</h4>
+            <h4 className="font-semibold text-slate-900 text-sm">What happens on the Free plan?</h4>
             <p className="leading-relaxed">
-              Paying ₹499/month for 12 months costs ₹5,988. The yearly pass saves ₹989 — effectively ₹417/month for the exact same features.
+              The Free plan stays ₹0 forever with up to 10 orders per day and 1 connected printer. Upgrade anytime as your shop grows.
             </p>
           </div>
           <div className="space-y-1">
-            <h4 className="font-semibold text-slate-900 text-sm">How does Autopay work on paid plans?</h4>
+            <h4 className="font-semibold text-slate-900 text-sm">How do Online PG and Pay-at-Shop modes work?</h4>
             <p className="leading-relaxed">
-              Every paid plan (Starter, Business Unlimited, Business Yearly, and Business Plus) requires an active Razorpay UPI or Card Autopay mandate. You can cancel anytime.
+              Automatic Online PG collects payment online before auto-printing (2.5% payment gateway &amp; processing fee, rounded up). Pay-at-Shop disables online checkout so customers pay directly at your counter (3.5% platform service charge, rounded up).
             </p>
           </div>
           <div className="space-y-1">
-            <h4 className="font-semibold text-slate-900 text-sm">How does this replace a ₹20,000/month employee?</h4>
+            <h4 className="font-semibold text-slate-900 text-sm">How many printers can I connect?</h4>
             <p className="leading-relaxed">
-              Customers scan your QR, upload PDFs, pick color and copies, and pay online upfront — no manual WhatsApp downloads or page counting.
+              Free allows 1 printer, Starter allows 2 printers, Growth allows 3 printers, and Unlimited supports up to 10 connected printers.
             </p>
           </div>
         </div>

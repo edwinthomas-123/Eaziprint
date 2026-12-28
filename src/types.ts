@@ -153,6 +153,7 @@ export type Shop = {
   upiName?: string;
   upiEnabled?: boolean;
   cashOnCounterEnabled?: boolean;
+  paymentCollectionMode?: PaymentCollectionMode;
   termsAccepted?: boolean;
   termsAcceptedAt?: number;
   adminVerificationRequest?: AdminVerificationRequest | null;
@@ -165,11 +166,11 @@ export type Shop = {
   createdAt?: number;
   updatedAt?: number;
   settlementHistory?: ShopSettlementRecord[];
-  plan?: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+  plan?: SubscriptionPlanId;
   paidOrderCount?: number;
   businessPlusPrice?: number;
   subscription?: {
-    plan: 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+    plan: SubscriptionPlanId;
     periodStart?: number;
     periodEnd?: number;
     ordersThisMonth?: number;
@@ -368,19 +369,39 @@ export type UserProfile = {
   displayName?: string;
 };
 
-export type SubscriptionPlanId = 'free' | 'starter' | 'business' | 'business_annual' | 'business_plus';
+export type PaymentCollectionMode = 'automatic_pg' | 'direct_handover';
+
+export type SubscriptionPlanId = 'free' | 'starter' | 'growth' | 'business' | 'business_annual' | 'business_plus';
+
+export const PLAN_PRINTER_LIMITS: Record<SubscriptionPlanId, number> = {
+  free: 1,
+  starter: 2,
+  growth: 3,
+  business: 10,
+  business_annual: 10,
+  business_plus: 10,
+};
+
+export function getPlanPrinterLimit(planId?: string | null): number {
+  const clean = String(planId || 'free').toLowerCase() as SubscriptionPlanId;
+  return PLAN_PRINTER_LIMITS[clean] ?? 1;
+}
 
 export interface PartnerPlan {
   id: SubscriptionPlanId;
   name: string;
-  price: number;
+  price: number; // Exact amount billed per cycle (annual total for paid plans)
+  monthlyEquivalent?: number;
   priceLabel: string;
   billingCycle: 'monthly' | 'yearly';
   autoRenew?: boolean;
   badge?: string;
   savingsLabel?: string;
   orderLimit: number | null; // null represents Unlimited
+  orderLimitPeriod: 'day' | 'month';
   orderLimitLabel: string;
+  printerLimit: number;
+  printerLimitLabel: string;
   description: string;
   popular?: boolean;
   features: string[];
@@ -392,111 +413,150 @@ export const PARTNER_PLANS: Record<SubscriptionPlanId, PartnerPlan> = {
     id: 'free',
     name: 'Free Plan',
     price: 0,
-    priceLabel: '₹0 (7 Days Unlimited, then 10/mo)',
+    monthlyEquivalent: 0,
+    priceLabel: '₹0 (10 orders/day)',
     billingCycle: 'monthly',
-    badge: '7 Days Free • Then 10/mo',
+    badge: '10 Orders/Day • 1 Printer',
     orderLimit: 10,
-    orderLimitLabel: '7 days unlimited, then 10 orders/month',
-    description: '7 days free with unlimited orders, then continue free with up to 10 orders every month.',
+    orderLimitPeriod: 'day',
+    orderLimitLabel: '10 orders/day',
+    printerLimit: 1,
+    printerLimitLabel: '1 printer',
+    description: 'Start free with up to 10 orders every day and 1 connected printer.',
     features: [
-      '7 days FREE with UNLIMITED orders',
-      'Then 10 FREE orders every month forever',
+      'Up to 10 print orders every day',
+      '1 connected printer',
       'Counter QR code order portal',
       'Windows 1-Click Auto-Print Connector',
-      '100+ free PDF tools & live pickup queue'
+      '100+ free PDF & print tools included'
     ],
-    upgradeMessage: 'After 7 days, continue with 10 free orders/month or claim Business Unlimited (₹499/mo) for just ₹199 first month with code WELCOME199.'
+    upgradeMessage: 'Upgrade to Starter (₹99/mo, billed annually) for 400 orders/month and 2 printers.'
   },
   starter: {
     id: 'starter',
     name: 'Starter',
-    price: 99,
-    priceLabel: '₹99/month',
-    billingCycle: 'monthly',
+    price: 1188,
+    monthlyEquivalent: 99,
+    priceLabel: '₹99/mo (₹1,188/year)',
+    billingCycle: 'yearly',
     autoRenew: true,
-    badge: 'Auto-Pay Required',
-    orderLimit: 200,
-    orderLimitLabel: '200 orders/month',
-    description: 'For small neighborhood stationery & photocopy counters.',
+    badge: 'Billed Annually • 2 Printers',
+    savingsLabel: '₹1,188 billed yearly',
+    orderLimit: 400,
+    orderLimitPeriod: 'month',
+    orderLimitLabel: '400 orders/month',
+    printerLimit: 2,
+    printerLimitLabel: 'Up to 2 printers',
+    description: 'For neighborhood stationery & photocopy counters billed annually.',
     features: [
-      'Up to 200 orders/month',
-      'Auto-Renew required via UPI or Card Autopay',
-      'All Free features included',
-      'Windows 1-Click Auto-Print Connector',
+      'Up to 400 orders/month',
+      'Up to 2 connected printers',
+      'Billed annually (₹1,188/year)',
+      'Auto-print relay & QR ordering portal',
       'Custom per-page rates & volume discounts',
-      'Automatic printing for paid orders',
-      'Shop profile & Google Maps directions'
+      'Choose Online PG or Pay-at-Shop mode'
     ],
-    upgradeMessage: 'Upgrade to Business Unlimited (₹499/mo) for unlimited orders with zero caps.'
+    upgradeMessage: 'Upgrade to Growth (₹199/mo, billed annually) for 500 orders/month and 3 printers.'
+  },
+  growth: {
+    id: 'growth',
+    name: 'Growth',
+    price: 2388,
+    monthlyEquivalent: 199,
+    priceLabel: '₹199/mo (₹2,388/year)',
+    billingCycle: 'yearly',
+    autoRenew: true,
+    badge: 'Billed Annually • 3 Printers',
+    savingsLabel: '₹2,388 billed yearly',
+    orderLimit: 500,
+    orderLimitPeriod: 'month',
+    orderLimitLabel: '500 orders/month',
+    printerLimit: 3,
+    printerLimitLabel: 'Up to 3 printers',
+    description: 'Built for growing shops running multiple printers and steady daily volume.',
+    features: [
+      'Up to 500 orders/month',
+      'Up to 3 connected printers',
+      'Billed annually (₹2,388/year)',
+      'Multi-printer B&W / Color routing',
+      'Choose Online PG or Pay-at-Shop mode',
+      'Nightly auto file cleanup & reports'
+    ],
+    upgradeMessage: 'Upgrade to Unlimited (₹399/mo, billed annually) for unlimited orders and 10 printers.'
   },
   business: {
     id: 'business',
-    name: 'Business Unlimited',
-    price: 499,
-    priceLabel: '₹499/month',
-    billingCycle: 'monthly',
+    name: 'Unlimited',
+    price: 4788,
+    monthlyEquivalent: 399,
+    priceLabel: '₹399/mo (₹4,788/year)',
+    billingCycle: 'yearly',
     autoRenew: true,
-    badge: 'Auto-Renew • Unlimited',
+    badge: 'Best Value • 10 Printers',
+    savingsLabel: '₹4,788 billed yearly',
     orderLimit: null,
-    orderLimitLabel: 'Unlimited orders/month',
+    orderLimitPeriod: 'month',
+    orderLimitLabel: 'Unlimited orders',
+    printerLimit: 10,
+    printerLimitLabel: 'Up to 10 printers',
     popular: true,
-    description: 'Replace a ₹20,000/mo counter operator with full QR auto-printing — just ₹499/mo.',
+    description: 'Unlimited orders and up to 10 printers — full automation billed annually.',
     features: [
-      'UNLIMITED print orders every month (no cap)',
-      'Auto-Renew enabled via UPI & Card Autopay',
-      'Zero extra staff needed — customers upload & pay themselves',
-      'No manual page counting or bill calculations',
-      'No WhatsApp clutter — auto file cleanup every night',
-      'No counter queues — instant token & auto-print queue',
-      'Multi-printer routing (B&W / Color) & weekly Sunday UPI payouts',
-      '100+ free built-in PDF, ID card & print shop tools'
+      'UNLIMITED print orders (no cap)',
+      'Up to 10 connected printers',
+      'Billed annually (₹4,788/year)',
+      'Multi-printer B&W / Color auto-routing',
+      'Choose Online PG or Pay-at-Shop mode',
+      'Sunday UPI settlements & nightly cleanup',
+      '100+ free built-in PDF & print shop tools'
     ],
-    upgradeMessage: 'Save ₹989/year with the ₹4,999 Yearly Plan (2 months free)!'
+    upgradeMessage: 'All features unlocked for 10 printers with zero order caps.'
   },
   business_annual: {
     id: 'business_annual',
-    name: 'Business Yearly (1 Year)',
-    price: 4999,
-    priceLabel: '₹4,999/year',
+    name: 'Unlimited (Legacy Yearly)',
+    price: 4788,
+    monthlyEquivalent: 399,
+    priceLabel: '₹399/mo (₹4,788/year)',
     billingCycle: 'yearly',
     autoRenew: true,
-    badge: 'BEST VALUE • 2 MONTHS FREE • AUTO-PAY',
-    savingsLabel: 'Save ₹989/yr (Only ₹417/mo)',
+    badge: 'Unlimited • 10 Printers',
+    savingsLabel: '₹4,788 billed yearly',
     orderLimit: null,
-    orderLimitLabel: 'Unlimited orders (Full Year)',
-    popular: true,
-    description: 'Every single Unlimited feature of the ₹499 plan locked in for 1 full year — save ₹989!',
+    orderLimitPeriod: 'month',
+    orderLimitLabel: 'Unlimited orders',
+    printerLimit: 10,
+    printerLimitLabel: 'Up to 10 printers',
+    description: 'Legacy yearly plan mapped to Unlimited orders and up to 10 printers.',
     features: [
-      'Everything in ₹499 Business Unlimited for 12 full months',
-      'UNLIMITED print orders all year (zero monthly limits)',
-      'Auto-Renew yearly via UPI or Card Autopay (cancel anytime)',
-      'Effectively ₹417/month — 2 full months completely FREE',
-      'Zero staff needed — replaces ₹2,40,000/yr operator salary',
-      'No manual calculations, no WhatsApp files, no queues',
-      'Multi-printer auto-routing & automatic nightly file cleanup',
-      'Automatic Sunday UPI settlements & revenue reports',
-      '100+ free PDF, ID card & document tools included'
+      'UNLIMITED print orders (no cap)',
+      'Up to 10 connected printers',
+      'Billed annually (₹4,788/year)',
+      'Multi-printer B&W / Color auto-routing',
+      'Sunday UPI settlements & nightly cleanup'
     ]
   },
   business_plus: {
     id: 'business_plus',
-    name: 'Business Plus (VIP Support)',
-    price: 1499,
-    priceLabel: '₹1,499/month',
-    billingCycle: 'monthly',
+    name: 'Business Plus (VIP)',
+    price: 17988,
+    monthlyEquivalent: 1499,
+    priceLabel: '₹1,499/mo (₹17,988/year)',
+    billingCycle: 'yearly',
     autoRenew: true,
-    badge: 'VIP Support • Auto-Pay',
+    badge: 'VIP Support • 10 Printers',
     orderLimit: null,
-    orderLimitLabel: 'Unlimited + VIP Special Support',
-    description: 'For multi-branch chains wanting dedicated 1-on-1 phone support, custom setup & Passport Studio.',
+    orderLimitPeriod: 'month',
+    orderLimitLabel: 'Unlimited + VIP Support',
+    printerLimit: 10,
+    printerLimitLabel: 'Up to 10 printers',
+    description: 'Legacy VIP enterprise tier with dedicated support and 10 printers.',
     features: [
-      'All Unlimited Business features included',
-      'Auto-Renew required via UPI or Card Autopay',
-      'Dedicated Special App Support & priority phone/WhatsApp desk',
-      '1-on-1 remote printer installation & staff training',
-      'Passport Photo & Attire Studio (Included)',
-      'Multi-counter operator access & enterprise SLA',
-      'Dedicated account manager & custom enterprise billing'
+      'All Unlimited features included',
+      'Up to 10 connected printers',
+      'Billed annually',
+      'Dedicated phone & WhatsApp support desk',
+      '1-on-1 remote printer installation & training'
     ]
   }
 };

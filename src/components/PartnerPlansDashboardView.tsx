@@ -7,10 +7,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
-  getFreeTrialStatus,
-  getWelcomeOfferStatus,
-  FREE_MONTHLY_ORDER_LIMIT,
-  BUSINESS_INTRO_COUPON_CODE,
+  FREE_DAILY_ORDER_LIMIT,
 } from '../utils/pricingAdjustment';
 
 interface PartnerPlansDashboardViewProps {
@@ -46,8 +43,7 @@ export function PartnerPlansDashboardView({
   const currentPlanId: SubscriptionPlanId =
     serverVerifiedPlan || ((shop.plan || shop.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId);
   const currentPlan = PARTNER_PLANS[currentPlanId] || PARTNER_PLANS.free;
-  const freeTrial = getFreeTrialStatus(shop);
-  const welcomeOffer = getWelcomeOfferStatus(shop);
+  const connectedPrintersCount = Array.isArray(shop.printers) ? shop.printers.length : 0;
 
   const handleSyncPaidPlan = async () => {
     setSyncingPlan(true);
@@ -129,12 +125,9 @@ export function PartnerPlansDashboardView({
       return;
     }
 
-    // Paid Plan via Razorpay Gateway
-    const applyWelcomeCoupon = planId === 'business' && welcomeOffer.eligible;
+    // Paid Plan via Razorpay Gateway (all paid plans billed annually)
     const toastId = toast.loading(
-      applyWelcomeCoupon
-        ? `Applying ${welcomeOffer.couponCode} (₹${welcomeOffer.offerPrice} first month)...`
-        : `Connecting to secure checkout for ${PARTNER_PLANS[planId].name}...`
+      `Connecting to secure annual checkout for ${PARTNER_PLANS[planId].name}...`
     );
     try {
       const token = await user.getIdToken();
@@ -147,7 +140,6 @@ export function PartnerPlansDashboardView({
         body: JSON.stringify({
           planId,
           shopId: shop.id,
-          ...(applyWelcomeCoupon ? { couponCode: BUSINESS_INTRO_COUPON_CODE } : {})
         })
       });
 
@@ -164,11 +156,7 @@ export function PartnerPlansDashboardView({
 
       toast.dismiss(toastId);
 
-      const cycleLabel = data.billingCycle === 'yearly' ? 'yr' : 'mo';
-      const regularPrice = data.regularPrice || data.price;
-      const checkoutDescription = data.introOfferApplied
-        ? `${PARTNER_PLANS[planId].name} • ₹${data.price} 1st mo (${data.couponCode}), then ₹${regularPrice}/mo Auto-Pay`
-        : `${PARTNER_PLANS[planId].name} (₹${data.price}/${cycleLabel}) • Auto-Pay Enabled`;
+      const checkoutDescription = `${PARTNER_PLANS[planId].name} (₹${Number(data.price || PARTNER_PLANS[planId].price).toLocaleString('en-IN')}/year) • Auto-Pay Enabled`;
 
       const checkoutResult = await openRazorpayModal({
         key: data.keyId,
@@ -184,13 +172,11 @@ export function PartnerPlansDashboardView({
           contact: shop.phone?.replace(/\D/g, '').slice(-10) || '',
         },
         theme: {
-          color: planId === 'business_annual' ? '#059669' : '#4f46e5'
+          color: planId === 'business' || planId === 'business_annual' ? '#059669' : '#4f46e5'
         },
         onSuccess: async (rzpRes) => {
           const verifyToast = toast.loading(
-            data.introOfferApplied
-              ? `Activating ₹${data.price} offer & ₹${regularPrice}/mo Auto-Pay...`
-              : 'Verifying payment & activating Auto-Pay mandate...'
+            'Verifying payment & activating annual plan...'
           );
           try {
             const freshToken = await user.getIdToken();
@@ -271,26 +257,21 @@ export function PartnerPlansDashboardView({
 
           <p className="text-xs text-slate-600 max-w-xl leading-relaxed">
             {currentPlanId === 'free'
-              ? freeTrial.isExpired
-                ? `Your 7-day unlimited trial ended. Continue free with ${FREE_MONTHLY_ORDER_LIMIT} orders every month, or upgrade to Business Unlimited.`
-                : `7 days free with unlimited orders (${freeTrial.daysRemaining} ${freeTrial.daysRemaining === 1 ? 'day' : 'days'} remaining), then ${FREE_MONTHLY_ORDER_LIMIT} free orders/month.`
-              : `${currentPlan.description} Quota: ${currentPlan.orderLimitLabel}.`}
+              ? `Free forever with up to ${FREE_DAILY_ORDER_LIMIT} orders every day and 1 connected printer. Upgrade any time — all paid plans are billed annually.`
+              : `${currentPlan.description} Quota: ${currentPlan.orderLimitLabel} · ${currentPlan.printerLimitLabel}.`}
           </p>
         </div>
 
         <div className="sm:text-right sm:pl-6 sm:border-l sm:border-slate-100 shrink-0 flex flex-col sm:items-end gap-2">
-          <div>
-            <span className="text-xs text-slate-500 block">Order capacity</span>
-            <span className={`text-lg font-bold tabular-nums mt-0.5 block ${
-              currentPlanId === 'free' && freeTrial.isExpired ? 'text-amber-700' : 'text-slate-900'
-            }`}>
-              {currentPlanId === 'free'
-                ? freeTrial.isExpired
-                  ? `${FREE_MONTHLY_ORDER_LIMIT} / month`
-                  : `Unlimited · ${freeTrial.daysRemaining}d left`
-                : currentPlan.orderLimit === null
-                ? 'Unlimited'
-                : `${currentPlan.orderLimit} orders`}
+          <div className="flex sm:flex-col items-center sm:items-end gap-4 sm:gap-1">
+            <div>
+              <span className="text-xs text-slate-500 block">Order capacity</span>
+              <span className="text-lg font-bold tabular-nums mt-0.5 block text-slate-900">
+                {currentPlan.orderLimitLabel}
+              </span>
+            </div>
+            <span className="text-xs font-medium text-slate-600 tabular-nums">
+              Printers: <strong className="text-slate-900">{connectedPrintersCount} / {currentPlan.printerLimit}</strong>
             </span>
           </div>
           {(currentPlanId === 'free' || syncingPlan) && (
@@ -311,134 +292,38 @@ export function PartnerPlansDashboardView({
         </div>
       </div>
 
-      {/* Eligible Post-Trial Offer */}
-      {welcomeOffer.eligible && (
-        <div className="rounded-2xl border border-amber-300 bg-amber-50/50 p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          <div className="space-y-1.5 max-w-2xl">
-            <p className="text-xs font-semibold text-amber-800">
-              Intro offer · Coupon {welcomeOffer.couponCode} auto-applied
-            </p>
-            <h3 className="text-lg font-bold text-slate-900 tracking-tight">
-              First month of Business Unlimited for ₹{welcomeOffer.offerPrice}
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Save ₹{welcomeOffer.discountAmount} on your first month. Auto-Pay renews at ₹{welcomeOffer.regularPrice}/month after 30 days, cancel anytime.
-            </p>
-          </div>
-
-          <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0 min-w-[220px]">
-            <div className="flex items-baseline gap-2 sm:justify-end tabular-nums">
-              <span className="text-sm text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
-              <span className="text-3xl font-bold text-slate-900">₹{welcomeOffer.offerPrice}</span>
-              <span className="text-xs text-slate-500">/ 1st mo</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => handleSelectPlan('business')}
-              disabled={upgradingPlan !== null}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {upgradingPlan === 'business' ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Opening checkout...</span>
-                </>
-              ) : (
-                <>
-                  <span>Claim ₹{welcomeOffer.offerPrice} offer</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Yearly Unlimited Pass */}
-      <div className="rounded-2xl bg-slate-900 text-white p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-        <div className="space-y-2 max-w-xl">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-400 font-medium">
-            <span>Best value</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span>Save ₹989/year</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="text-slate-300">Effective ₹417/mo</span>
-          </div>
-          <h3 className="text-xl font-bold text-white tracking-tight">
-            Business Yearly Unlimited
-          </h3>
-          <p className="text-xs text-slate-300 leading-relaxed">
-            Every unlimited feature locked in for 12 full months. No order caps, multi-printer routing, nightly cleanup, and Sunday UPI payouts.
-          </p>
-        </div>
-
-        <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end gap-3 shrink-0">
-          <div className="text-left lg:text-right tabular-nums">
-            <span className="text-xs text-slate-400 line-through mr-2">₹5,988</span>
-            <span className="text-3xl font-bold text-white">₹4,999</span>
-            <span className="text-xs text-slate-400"> / year</span>
-            <p className="text-[11px] text-slate-400 mt-0.5">Auto-Pay · UPI or Card</p>
-          </div>
-          {currentPlanId === 'business_annual' ? (
-            <button
-              disabled
-              className="px-5 py-2.5 rounded-xl bg-white/10 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5"
-            >
-              <CheckCircle2 className="w-4 h-4" /> Current plan
-            </button>
-          ) : (
-            <button
-              onClick={() => handleSelectPlan('business_annual')}
-              disabled={upgradingPlan !== null}
-              className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {upgradingPlan === 'business_annual' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <span>Start yearly pass</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Monthly Plans */}
+      {/* Annual Plans Grid */}
       <div className="space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
-          <h3 className="text-sm font-semibold text-slate-900">Monthly plans</h3>
-          <p className="text-xs text-slate-500">All paid plans use UPI or Card Auto-Pay. Cancel anytime.</p>
+          <h3 className="text-sm font-semibold text-slate-900">Partner plans (billed annually)</h3>
+          <p className="text-xs text-slate-500">All paid plans are billed once per year via UPI or Card Auto-Pay. Cancel anytime.</p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {(['starter', 'business', 'business_plus'] as SubscriptionPlanId[]).map((planId) => {
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          {(['free', 'starter', 'growth', 'business'] as SubscriptionPlanId[]).map((planId) => {
             const plan = PARTNER_PLANS[planId];
-            const isCurrent = currentPlanId === planId;
+            const isCurrent =
+              currentPlanId === planId ||
+              (planId === 'business' && currentPlanId === 'business_annual');
             const isUpgrading = upgradingPlan === planId;
-            const isBusiness = planId === 'business';
-            const displayPrice = planId === 'business_plus'
-              ? (shop.businessPlusPrice || shop.subscription?.customBusinessPlusPrice || plan.price)
-              : plan.price;
+            const isUnlimited = planId === 'business';
+            const monthlyDisplay = plan.monthlyEquivalent ?? (plan.price > 0 ? Math.round(plan.price / 12) : 0);
 
             return (
               <div
                 key={planId}
                 className={`rounded-2xl border transition flex flex-col justify-between bg-white ${
-                  isBusiness ? 'border-slate-900' : 'border-slate-200'
+                  isUnlimited ? 'border-slate-900 ring-1 ring-slate-900/5' : 'border-slate-200'
                 }`}
               >
-                <div className="p-6 space-y-5">
+                <div className="p-5 space-y-4">
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="font-semibold text-slate-900 text-base">{plan.name}</h4>
                       {isCurrent ? (
-                        <span className="text-xs font-medium text-emerald-700">Current</span>
-                      ) : isBusiness ? (
-                        <span className="text-xs font-medium text-slate-900">Recommended</span>
-                      ) : planId === 'business_plus' ? (
-                        <span className="text-xs font-medium text-slate-500">VIP support</span>
+                        <span className="text-xs font-semibold text-emerald-700">Current</span>
+                      ) : isUnlimited ? (
+                        <span className="text-xs font-semibold text-slate-900">Best value</span>
                       ) : null}
                     </div>
                     <p className="text-xs text-slate-500 leading-relaxed min-h-[32px]">
@@ -447,37 +332,28 @@ export function PartnerPlansDashboardView({
                   </div>
 
                   <div className="space-y-1">
-                    {isBusiness && welcomeOffer.eligible ? (
-                      <>
-                        <div className="flex items-baseline gap-2 tabular-nums">
-                          <span className="text-sm text-slate-400 line-through">₹{welcomeOffer.regularPrice}</span>
-                          <span className="text-3xl font-bold text-slate-900">₹{welcomeOffer.offerPrice}</span>
-                          <span className="text-xs text-slate-500">/ 1st mo</span>
-                        </div>
-                        <p className="text-xs text-emerald-700">
-                          {welcomeOffer.couponCode} applied · Then ₹{welcomeOffer.regularPrice}/mo Auto-Pay
-                        </p>
-                      </>
-                    ) : (
-                      <>
-                        <div className="flex items-baseline gap-1 tabular-nums">
-                          <span className="text-3xl font-bold text-slate-900">₹{displayPrice.toLocaleString('en-IN')}</span>
-                          <span className="text-xs text-slate-500">/ month</span>
-                        </div>
-                        <p className="text-xs text-slate-500">
-                          Auto-Pay · UPI or Card
-                        </p>
-                      </>
-                    )}
-                    <p className="text-xs font-medium text-slate-700 pt-1 tabular-nums">
-                      {plan.orderLimitLabel}
+                    <div className="flex items-baseline gap-1 tabular-nums">
+                      <span className="text-3xl font-bold text-slate-900">
+                        ₹{monthlyDisplay.toLocaleString('en-IN')}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        {planId === 'free' ? '/ forever' : '/ month'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      {planId === 'free'
+                        ? 'No Auto-Pay required'
+                        : `Billed ₹${plan.price.toLocaleString('en-IN')} annually`}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-800 pt-1 tabular-nums">
+                      {plan.orderLimitLabel} · {plan.printerLimitLabel}
                     </p>
                   </div>
 
-                  <div className="pt-4 border-t border-slate-100">
-                    <ul className="space-y-2.5 text-xs text-slate-600">
+                  <div className="pt-3 border-t border-slate-100">
+                    <ul className="space-y-2 text-xs text-slate-600">
                       {plan.features.map((feat, idx) => (
-                        <li key={idx} className="flex items-start gap-2.5">
+                        <li key={idx} className="flex items-start gap-2">
                           <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                           <span className="leading-snug">{feat}</span>
                         </li>
@@ -486,7 +362,7 @@ export function PartnerPlansDashboardView({
                   </div>
                 </div>
 
-                <div className="p-6 pt-0">
+                <div className="p-5 pt-0">
                   {isCurrent ? (
                     <button
                       disabled
@@ -500,7 +376,7 @@ export function PartnerPlansDashboardView({
                       onClick={() => handleSelectPlan(planId)}
                       disabled={isUpgrading || upgradingPlan !== null}
                       className={`w-full py-2.5 rounded-xl text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer ${
-                        isBusiness
+                        isUnlimited
                           ? 'bg-slate-900 hover:bg-slate-800 text-white'
                           : 'bg-white hover:bg-slate-50 text-slate-900 border border-slate-300'
                       }`}
@@ -513,11 +389,7 @@ export function PartnerPlansDashboardView({
                       ) : (
                         <>
                           <span>
-                            {isBusiness
-                              ? welcomeOffer.eligible
-                                ? `Claim ₹${welcomeOffer.offerPrice} offer`
-                                : 'Choose Business'
-                              : `Choose ${plan.name}`}
+                            {planId === 'free' ? 'Switch to Free' : `Choose ${plan.name}`}
                           </span>
                           <ArrowRight className="w-3.5 h-3.5" />
                         </>
@@ -533,8 +405,8 @@ export function PartnerPlansDashboardView({
 
       {/* Footer Assurance Line */}
       <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
-        <span>Instant activation · No payment gateway keys needed for your shop.</span>
-        <span>Earnings settle to your UPI ID every Sunday.</span>
+        <span>Instant activation · Paid plans billed annually with Auto-Pay.</span>
+        <span>Automatic online orders settle to your UPI ID every Sunday.</span>
       </div>
     </div>
   );

@@ -10,10 +10,12 @@ import {
   AlertCircle,
   AlertTriangle,
   CreditCard,
+  Banknote,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { auth, db } from '../firebase';
-import { PrintSettings, Shop, StagedPrintGroup } from '../types';
+import { PaymentCollectionMode, PrintSettings, Shop, StagedPrintGroup } from '../types';
+import { getShopPaymentCollectionMode } from '../utils/pricingAdjustment';
 import { parseResponseJson } from '../utils/api';
 import {
   loadRazorpayScript,
@@ -90,6 +92,8 @@ export function Review() {
     price: number;
     shopNetAmount?: number;
     platformFeeAmount?: number;
+    paymentCollectionMode?: PaymentCollectionMode;
+    feeLabel?: string;
   } | null;
 
   const [loading, setLoading] = useState(false);
@@ -270,6 +274,9 @@ export function Review() {
 
   const demoRemainingMs = getTestDemoRemainingMs(shop, nowTick);
   const isFreeDemoActive = TESTING_SKIP_PAYMENT || demoRemainingMs > 0;
+  const effectivePaymentMode: PaymentCollectionMode =
+    shop ? getShopPaymentCollectionMode(shop) : state?.paymentCollectionMode || 'automatic_pg';
+  const isDirectHandover = !isFreeDemoActive && effectivePaymentMode === 'direct_handover';
 
   const printerReadiness: PrinterReadinessState =
     !shopId || shopId === 'demo-local-shop'
@@ -340,7 +347,7 @@ export function Review() {
       const createRes = await fetch('/api/orders/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderData: payload, initiatePayment: true }),
+        body: JSON.stringify({ orderData: payload, initiatePayment: !isDirectHandover }),
       });
       const createData = await parseResponseJson(createRes, 'Could not create print order');
       if (!createRes.ok || !createData.success) {
@@ -504,6 +511,7 @@ export function Review() {
       !state.uploadFiles ||
       state.uploadFiles.length === 0 ||
       isFreeDemoActive ||
+      isDirectHandover ||
       printerChecking ||
       !printerReadiness.ready ||
       !shopId ||
@@ -517,7 +525,7 @@ export function Review() {
         prewarmPromiseRef.current = null;
       });
     }
-  }, [shopId, isFreeDemoActive, printerChecking, printerReadiness.ready, state]);
+  }, [shopId, isFreeDemoActive, isDirectHandover, printerChecking, printerReadiness.ready, state]);
 
   if (!state || !state.uploadFiles || state.uploadFiles.length === 0) {
     const handleManualVerifyRecovery = async () => {
@@ -803,6 +811,52 @@ export function Review() {
     } catch (e: any) {
       console.error('Print order error:', e);
       setError(e?.message || 'Could not submit print order. Please try again.');
+      setLoading(false);
+      setStatusText('');
+    }
+  };
+
+  const handleDirectHandoverOrder = async () => {
+    if (printerChecking) {
+      setError('Checking shop printer status. Please wait a moment...');
+      return;
+    }
+    if (!printerReadiness.ready) {
+      setError(printerReadiness.message);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setStatusText('Submitting order...');
+    try {
+      const prewarmed = await ensurePrewarmedPaymentSession();
+      const orderId = prewarmed.orderId;
+
+      if (stagingPromiseRef.current) {
+        setStatusText('Preparing print pages...');
+        await Promise.race([
+          stagingPromiseRef.current,
+          new Promise((r) => setTimeout(r, 4000)),
+        ]);
+      }
+
+      const confirmRes = await fetch(`/api/orders/${encodeURIComponent(orderId)}/confirm-direct-handover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const confirmData = await parseResponseJson(confirmRes, 'Could not confirm pay-at-shop order');
+      if (!confirmRes.ok || !confirmData.success) {
+        throw new Error(confirmData.error || 'Could not confirm pay-at-shop order');
+      }
+
+      clearPendingPayment(orderId);
+      toast.success('Order placed! Pay directly at the shop counter to collect your prints.');
+      navigate(`/track/${orderId}`, {
+        state: { isDirectHandover: true },
+      });
+    } catch (e: any) {
+      console.error('Direct handover order error:', e);
+      setError(e?.message || 'Could not place your order. Please try again.');
       setLoading(false);
       setStatusText('');
     }
@@ -1171,7 +1225,7 @@ export function Review() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-slate-100">
             <div>
               <span className="text-xs text-slate-500 block">
-                {isFreeDemoActive ? 'Demo Mode Total' : 'Total Payable'}
+                {isFreeDemoActive ? 'Demo Mode Total' : isDirectHandover ? 'Total Payable at Shop' : 'Total Payable'}
               </span>
               <div className="flex items-baseline gap-2 mt-0.5">
                 {isFreeDemoActive ? (
@@ -1187,6 +1241,13 @@ export function Review() {
                   </span>
                 )}
               </div>
+              {!isFreeDemoActive && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {isDirectHandover
+                    ? 'Incl. 3.5% fee (rounded)'
+                    : 'Incl. 2.5% fee (rounded)'}
+                </p>
+              )}
             </div>
 
             {isFreeDemoActive ? (
@@ -1218,6 +1279,40 @@ export function Review() {
                   </>
                 )}
               </button>
+            ) : isDirectHandover ? (
+              <div className="w-full sm:w-auto flex flex-col items-stretch sm:items-end gap-1.5">
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 sm:max-w-xs text-left sm:text-right">
+                  Pay directly at the shop counter — the shop will collect payment and hand over your prints.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleDirectHandoverOrder}
+                  disabled={loading || printerChecking || !printerReadiness.ready}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{statusText || 'Placing order...'}</span>
+                    </>
+                  ) : printerChecking ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Checking Printer...</span>
+                    </>
+                  ) : !printerReadiness.ready ? (
+                    <>
+                      <AlertTriangle className="w-4 h-4" />
+                      <span>Paused ({printerReadiness.statusLabel})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Banknote className="w-4 h-4" />
+                      <span>Confirm Order (Pay at Shop)</span>
+                    </>
+                  )}
+                </button>
+              </div>
             ) : (
               <div className="w-full sm:w-auto flex flex-col items-stretch sm:items-end gap-1.5">
                 <button

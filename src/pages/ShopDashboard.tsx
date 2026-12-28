@@ -17,11 +17,13 @@ import {
   getPrinterColorMode,
   mappedServicesForColorMode,
   isShopVerifiedForPricing,
+  getPlanPrinterLimit,
+  PaymentCollectionMode,
 } from '../types';
 import { 
   Loader2, QrCode, Printer, Check, Settings, FileText, Store, Clock, Eye, 
   CheckCircle2, Download, ImageIcon, AlertCircle, Crown, CreditCard, ExternalLink, RefreshCw,
-  MessageSquareWarning, X
+  MessageSquareWarning, X, Banknote
 } from 'lucide-react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { isShopCurrentlyOpen } from '../utils';
@@ -34,9 +36,8 @@ import { FilePreviewModal, FilePreviewSource, isImageFile } from '../components/
 import { ShopSettlementsPanel } from '../components/ShopSettlementsPanel';
 import {
   getOrderSettlementBreakdown,
-  getFreeTrialStatus,
-  getWelcomeOfferStatus,
-  FREE_MONTHLY_ORDER_LIMIT,
+  getShopPaymentCollectionMode,
+  FREE_DAILY_ORDER_LIMIT,
 } from '../utils/pricingAdjustment';
 import { WindowsPrinterManager, isFakeMockPrinter, loadDeletedPrinterNames, saveDeletedPrinterNames } from '../components/WindowsPrinterManager';
 import {
@@ -290,6 +291,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const [editOpeningHours, setEditOpeningHours] = useState({ open: '09:00', close: '18:00' });
   const [editWorkingDays, setEditWorkingDays] = useState<string[]>([]);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [savingPaymentMode, setSavingPaymentMode] = useState(false);
+  const [markingCashOrderId, setMarkingCashOrderId] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isBridgeOnline, setIsBridgeOnline] = useState<boolean>(() => {
     return Boolean((window as any).electronAPI?.isElectron);
@@ -1481,6 +1484,11 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     const realImported = imported.filter(p => !isFakeMockPrinter(p.name));
     if (realImported.length === 0) return;
 
+    const planIdForLimit: SubscriptionPlanId =
+      serverVerifiedPlan || ((shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId);
+    const maxPrinters = getPlanPrinterLimit(planIdForLimit);
+    let trimmedCount = 0;
+
     const newPrinters = realImported.map((p) => ({
       id: `prn_${p.name.replace(/[^a-zA-Z0-9]/g, '_')}`,
       name: p.name,
@@ -1491,7 +1499,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     setEditPrinters(prev => {
       const existingNames = new Set(prev.map(p => p.name.toLowerCase()));
       const filtered = newPrinters.filter(np => !existingNames.has(np.name.toLowerCase()));
-      const combined = [...prev, ...filtered].filter(p => !isFakeMockPrinter(p.name));
+      const rawCombined = [...prev, ...filtered].filter(p => !isFakeMockPrinter(p.name));
+      const combined = rawCombined.slice(0, maxPrinters);
+      trimmedCount = Math.max(0, rawCombined.length - combined.length);
       shopPrintersRef.current = combined;
       try {
         localStorage.setItem('eaziprints_saved_printers', JSON.stringify(combined));
@@ -1504,7 +1514,9 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     });
     lastLocalAliveAtRef.current = Date.now();
     syncBridgeOnlineState(true);
-    if (showToast) {
+    if (trimmedCount > 0) {
+      toast.error(`Your plan allows up to ${maxPrinters} printer${maxPrinters === 1 ? '' : 's'}. Upgrade your plan to connect more.`);
+    } else if (showToast) {
       toast.success(`Connected ${newPrinters.length} printer(s)! Hardware Spooler active.`);
     }
   };
@@ -1833,7 +1845,8 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         openingHours: editOpeningHours,
         workingDays: editWorkingDays,
         razorpayKeyId: shop?.razorpayKeyId || '',
-        razorpayEnabled: shop?.razorpayEnabled !== false,
+        razorpayEnabled: getShopPaymentCollectionMode(shop) === 'direct_handover' ? false : shop?.razorpayEnabled !== false,
+        paymentCollectionMode: getShopPaymentCollectionMode(shop),
         upiId: shop?.upiId || '',
         upiName: shop?.upiName || '',
         upiEnabled: Boolean(shop?.upiEnabled),
@@ -1870,8 +1883,99 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
     }
   };
 
-  // Strictly filter dashboard to successfully paid orders (hide failed, cancelled, or abandoned unpaid attempts)
+  const handleSavePaymentCollectionMode = async (mode: PaymentCollectionMode) => {
+    if (!shop || !user) return;
+    setSavingPaymentMode(true);
+    const toastId = toast.loading(
+      mode === 'direct_handover'
+        ? 'Switching to Pay Directly at Shop...'
+        : 'Switching to Full Automatic Online Payments...'
+    );
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/shops/${encodeURIComponent(shop.id)}/payment-settings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          paymentCollectionMode: mode,
+          razorpayEnabled: mode === 'automatic_pg',
+          razorpayKeyId: shop.razorpayKeyId || '',
+          upiEnabled: Boolean(shop.upiEnabled),
+          upiId: shop.upiId || '',
+          upiName: shop.upiName || '',
+          cashOnCounterEnabled: mode === 'direct_handover',
+        }),
+      });
+      const data = await parseResponseJson(res, 'Could not update payment mode');
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to update payment mode');
+      }
+      setShop((prev) =>
+        prev
+          ? {
+              ...prev,
+              paymentCollectionMode: mode,
+              razorpayEnabled: mode === 'automatic_pg',
+              cashOnCounterEnabled: mode === 'direct_handover',
+            }
+          : prev
+      );
+      toast.success(
+        mode === 'direct_handover'
+          ? 'Updated! Online payment gateway is now disabled. Customers will pay at your counter.'
+          : 'Updated! Full automatic online payment & auto-print is now active.',
+        { id: toastId }
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not update payment mode', { id: toastId });
+    } finally {
+      setSavingPaymentMode(false);
+    }
+  };
+
+  const handleMarkCashCollected = async (order: PrintOrder) => {
+    if (!order.id || !user) return;
+    setMarkingCashOrderId(order.id);
+    const toastId = toast.loading(`Confirming cash collection for #${order.token}...`);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/mark-cash-collected`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const data = await parseResponseJson(res, 'Could not confirm cash collection');
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to confirm cash collection');
+      }
+      toast.success(
+        data.serverDispatched
+          ? `Cash collected for #${order.token}! Printing started.`
+          : `Cash collected for #${order.token}! Ready to print.`,
+        { id: toastId }
+      );
+      if (!data.serverDispatched) {
+        await triggerLiveAutoPrint(order, true);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not confirm cash collection', { id: toastId });
+    } finally {
+      setMarkingCashOrderId(null);
+    }
+  };
+
+  // Verified online-paid or cash-collected orders (used strictly for revenue & Sunday UPI settlements)
   const paidOrders = orders.filter(isPaidOrder);
+  // Active dashboard orders include uncollected direct-handover counter orders so shop staff can collect & print
+  const activeOrders = orders.filter(
+    (o) => isPaidOrder(o) || ((o as any).paymentMode === 'direct_handover' && o.status !== 'Cancelled')
+  );
+  const currentPaymentMode: PaymentCollectionMode = getShopPaymentCollectionMode(shop);
 
   // Live hardware printer readiness (evaluated from active relay heartbeat + hardware fault codes)
   const configuredPrintersFallback = editPrinters.length > 0 ? editPrinters : shop?.printers;
@@ -1898,10 +2002,10 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
       return acc + (breakdown.isPaid ? breakdown.shopNet : 0);
     }, 0);
 
-  const waitingOrders = paidOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
-  const processingOrders = paidOrders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
-  const readyOrders = paidOrders.filter(o => o.status === 'Ready for Pickup');
-  const completedOrdersAll = paidOrders.filter(o => o.status === 'Completed');
+  const waitingOrders = activeOrders.filter(o => o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded');
+  const processingOrders = activeOrders.filter(o => o.status === 'Printing Started' || o.status === 'Printing Completed');
+  const readyOrders = activeOrders.filter(o => o.status === 'Ready for Pickup');
+  const completedOrdersAll = activeOrders.filter(o => o.status === 'Completed');
   const completedToday = completedOrdersAll.filter(o => isToday(o.createdAt));
 
   const totalTimeSavedMinutes = calculateTotalTimeSavedMinutes(paidOrders);
@@ -1911,45 +2015,40 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
   const totalTimeSavedLabel = formatTimeSaved(totalTimeSavedMinutes);
   const todayTimeSavedLabel = formatTimeSaved(todayTimeSavedMinutes);
 
-  // Plan limits: count ONLY successfully printed orders (never failed or unpaid attempts)
+  // Plan limits: Free = 10/day (calendar day), Starter = 400/mo, Growth = 500/mo, Business = Unlimited
   const activePlanId: SubscriptionPlanId =
     serverVerifiedPlan || ((shop?.plan || shop?.subscription?.plan || 'free').toLowerCase() as SubscriptionPlanId);
   const currentPlanConfig = PARTNER_PLANS[activePlanId] || PARTNER_PLANS.free;
-  const freeTrial = getFreeTrialStatus(shop);
-  const welcomeOffer = getWelcomeOfferStatus(shop);
+  const printerLimit = getPlanPrinterLimit(activePlanId);
   const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const isTrialExpired = isVerifiedForPricing && activePlanId === 'free' && freeTrial.isExpired;
-  const billingCycleStart =
-    activePlanId === 'free'
-      ? freeTrial.isExpired
-        ? startOfCurrentMonth
-        : freeTrial.trialStart
-      : shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
-      ? shop.subscription.periodStart
-      : startOfCurrentMonth;
-  const currentMonthBillableOrders = paidOrders.filter(
-    o => (o.createdAt || 0) >= billingCycleStart && isSuccessfulPrintOrder(o)
+  const isDailyFreePlan = activePlanId === 'free';
+  const billingCycleStart = isDailyFreePlan
+    ? startOfToday
+    : shop?.subscription?.periodStart && shop.subscription.periodStart <= Date.now()
+    ? shop.subscription.periodStart
+    : startOfCurrentMonth;
+  const currentWindowBillableOrders = activeOrders.filter(
+    (o) =>
+      (o.createdAt || 0) >= billingCycleStart &&
+      (isSuccessfulPrintOrder(o) || ((o as any).paymentMode === 'direct_handover' && o.status !== 'Uploaded' && o.status !== 'Cancelled'))
   );
-  const ordersUsed = currentMonthBillableOrders.length;
+  const ordersUsed = currentWindowBillableOrders.length;
   const orderLimit = !isVerifiedForPricing
     ? null
-    : activePlanId === 'free'
-    ? freeTrial.isExpired
-      ? FREE_MONTHLY_ORDER_LIMIT
-      : null
+    : isDailyFreePlan
+    ? FREE_DAILY_ORDER_LIMIT
     : currentPlanConfig.orderLimit;
   const ordersRemaining = orderLimit !== null ? Math.max(0, orderLimit - ordersUsed) : null;
-  const isMonthlyLimitReached = isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit;
+  const isOrderLimitReached = isVerifiedForPricing && orderLimit !== null && ordersUsed >= orderLimit;
   const usagePercent =
-    activePlanId === 'free' && !freeTrial.isExpired
-      ? Math.min(100, Math.max(8, Math.round(((15 - freeTrial.daysRemaining) / 15) * 100)))
-      : orderLimit !== null
+    orderLimit !== null && orderLimit > 0
       ? Math.min(100, Math.round((ordersUsed / orderLimit) * 100))
       : 100;
 
-  // Show all loaded paid orders (older orders beyond the latest 5 have files purged, while order rows stay browsable via Load Older Orders)
-  const retainedOrders = paidOrders;
+  // Show all loaded active orders (online-paid + pay-at-shop counter orders)
+  const retainedOrders = activeOrders;
   const filteredOrders = retainedOrders.filter(o => {
     if (orderFilter === 'waiting') return o.status === 'Payment Complete' || o.status === 'Waiting' || o.status === 'Uploaded';
     if (orderFilter === 'processing') return o.status === 'Printing Started' || o.status === 'Printing Completed';
@@ -2302,36 +2401,34 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                 onClick={() => setActiveTab('plans')}
                 className="text-xs text-slate-900 font-medium hover:underline cursor-pointer truncate"
               >
-                {activePlanId === 'free'
-                  ? freeTrial.isExpired
-                    ? 'Free (10/mo)'
-                    : '7-day free'
-                  : currentPlanConfig.name}
+                {activePlanId === 'free' ? 'Free (10/day)' : currentPlanConfig.name}
               </button>
             </div>
             <div>
               <div className="flex items-center justify-between text-xs text-slate-700 font-semibold mb-1.5 tabular-nums">
-                <span>{ordersUsed} / {orderLimit === null ? '∞' : orderLimit}</span>
-                <span className={`font-medium ${isMonthlyLimitReached ? 'text-rose-600' : isTrialExpired ? 'text-amber-700' : 'text-slate-500'}`}>
-                  {activePlanId === 'free'
-                    ? freeTrial.isExpired
-                      ? isMonthlyLimitReached
-                        ? 'Limit hit'
-                        : `${ordersRemaining} left`
-                      : `${freeTrial.daysRemaining}d left`
-                    : orderLimit === null
+                <span>
+                  {ordersUsed} / {orderLimit === null ? '∞' : orderLimit}
+                  {isDailyFreePlan ? ' today' : ''}
+                </span>
+                <span className={`font-medium ${isOrderLimitReached ? 'text-rose-600' : 'text-slate-500'}`}>
+                  {orderLimit === null
                     ? 'Unlimited'
+                    : isOrderLimitReached
+                    ? 'Limit hit'
                     : `${ordersRemaining} left`}
                 </span>
               </div>
               <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all ${
-                    isMonthlyLimitReached ? 'bg-rose-600' : usagePercent > 80 ? 'bg-amber-500' : 'bg-slate-900'
+                    isOrderLimitReached ? 'bg-rose-600' : usagePercent > 80 ? 'bg-amber-500' : 'bg-slate-900'
                   }`}
                   style={{ width: `${Math.min(100, Math.max(4, usagePercent))}%` }}
                 />
               </div>
+              <p className="text-[11px] text-slate-500 mt-1.5 tabular-nums">
+                Printers: <span className="font-semibold text-slate-800">{editPrinters.length} / {printerLimit}</span>
+              </p>
             </div>
           </div>
         ) : (
@@ -2359,27 +2456,6 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           </span>
         )}
       </div>
-
-      {/* POST-TRIAL WELCOME199 OFFER STRIP */}
-      {isVerifiedForPricing && activePlanId === 'free' && welcomeOffer.eligible && (
-        <div className="bg-amber-50/60 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-0.5 min-w-0">
-            <p className="text-xs font-semibold text-slate-900">
-              Intro offer: ₹{welcomeOffer.offerPrice} for your 1st month of Business Unlimited (₹{welcomeOffer.regularPrice}/mo after)
-            </p>
-            <p className="text-xs text-slate-600">
-              Coupon {welcomeOffer.couponCode} auto-applied · Auto-Pay required · Or stay free with {FREE_MONTHLY_ORDER_LIMIT} orders/month.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => selectTab('plans')}
-            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition"
-          >
-            Claim ₹{welcomeOffer.offerPrice} offer
-          </button>
-        </div>
-      )}
 
       {/* CLEAN UNDERLINE NAVIGATION TABS */}
       <nav className="flex items-center gap-1 overflow-x-auto border-b border-slate-200" aria-label="Dashboard sections">
@@ -2579,7 +2655,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap gap-1">
               {[
-                { id: 'all', label: 'All paid', count: paidOrders.length },
+                { id: 'all', label: 'All', count: activeOrders.length },
                 { id: 'waiting', label: 'Waiting', count: waitingOrders.length },
                 { id: 'processing', label: 'Printing', count: processingOrders.length },
                 { id: 'ready', label: 'Ready', count: readyOrders.length },
@@ -2647,11 +2723,19 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                           {order.status}
                         </span>
 
-                        {isPaid && (
+                        {(order as any).paymentMode === 'direct_handover' && order.paymentStatus !== 'PAID' ? (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-300 px-1.5 py-0.5 rounded tabular-nums">
+                            Pay at Shop · Collect ₹{Number(order.price ?? order.shopNetAmount ?? 0).toFixed(2)}
+                          </span>
+                        ) : (order as any).paymentMode === 'direct_handover' && order.paymentStatus === 'PAID' ? (
+                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            Cash Paid at Shop
+                          </span>
+                        ) : isPaid ? (
                           <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
                             {(order as any).paymentMode === 'testing_free' ? 'Test Mode' : 'Paid'}
                           </span>
-                        )}
+                        ) : null}
 
                         {routedPrinter && (
                           <span className="text-[10px] text-slate-500 font-medium hidden sm:inline">
@@ -2829,21 +2913,36 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                         Slip
                       </Link>
 
-                      <button
-                        onClick={() => triggerLiveAutoPrint(order, true)}
-                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                        <span>
-                          {(order.files?.length || 0) > 1
-                            ? order.status === 'Printing Started' || order.status === 'Ready for Pickup'
-                              ? `Re-Print All (${order.files!.length})`
-                              : `Print All (${order.files!.length})`
-                            : order.status === 'Printing Started' || order.status === 'Ready for Pickup'
-                            ? 'Re-Print'
-                            : 'Print Now'}
-                        </span>
-                      </button>
+                      {(order as any).paymentMode === 'direct_handover' && order.paymentStatus !== 'PAID' ? (
+                        <button
+                          onClick={() => handleMarkCashCollected(order)}
+                          disabled={markingCashOrderId === order.id}
+                          className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {markingCashOrderId === order.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Banknote className="w-3.5 h-3.5" />
+                          )}
+                          <span>Mark Cash Collected &amp; Print</span>
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => triggerLiveAutoPrint(order, true)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>
+                            {(order.files?.length || 0) > 1
+                              ? order.status === 'Printing Started' || order.status === 'Ready for Pickup'
+                                ? `Re-Print All (${order.files!.length})`
+                                : `Print All (${order.files!.length})`
+                              : order.status === 'Printing Started' || order.status === 'Ready for Pickup'
+                              ? 'Re-Print'
+                              : 'Print Now'}
+                          </span>
+                        </button>
+                      )}
 
                       {order.status === 'Printing Started' && (
                         <button
@@ -2897,7 +2996,7 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
             mappedPrinters={editPrinters}
             onRelayOnlineChange={(online) => syncBridgeOnlineState(online)}
             onPrintersUpdated={(printers) => {
-              const normalized = printers.map((p) => {
+              const rawNormalized = printers.map((p) => {
                 const mode = getPrinterColorMode(p);
                 return {
                   id: p.id,
@@ -2907,6 +3006,10 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
                   testPrinted: Boolean(p.testPrinted),
                 };
               });
+              const normalized = rawNormalized.slice(0, printerLimit);
+              if (rawNormalized.length > printerLimit) {
+                toast.error(`Your ${currentPlanConfig.name} plan allows up to ${printerLimit} printer${printerLimit === 1 ? '' : 's'}. Upgrade to connect more.`);
+              }
               shopPrintersRef.current = normalized;
               setEditPrinters(normalized);
               try {
@@ -2956,9 +3059,84 @@ export function ShopDashboard({ user, authLoading }: { user: User | null; authLo
         </div>
       )}
 
-      {/* TAB 3: WEEKLY SETTLEMENTS */}
+      {/* TAB 3: PAYMENT MODE & WEEKLY SETTLEMENTS */}
       {activeTab === 'payments' && (
-        <div className="animate-fade-in">
+        <div className="space-y-5 animate-fade-in">
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+            <h3 className="font-bold text-slate-900 text-sm">Payment Mode</h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                disabled={savingPaymentMode}
+                onClick={() => handleSavePaymentCollectionMode('automatic_pg')}
+                className={`text-left p-4 rounded-xl border-2 transition cursor-pointer disabled:opacity-60 flex items-center gap-3.5 ${
+                  currentPaymentMode === 'automatic_pg'
+                    ? 'border-slate-900 bg-slate-50/70'
+                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                }`}
+              >
+                <span className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                  currentPaymentMode === 'automatic_pg' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'
+                }`}>
+                  {/* Cheetah / fast online payment icon */}
+                  <svg viewBox="0 0 24 24" className="w-6 h-6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 16l2.5-4.5L11 10l4-2.5 3.5-1.5 1.5 2-2 2.5L21 13l-1.5 2-3-.5L14 17l1 3" />
+                    <path d="M6.5 11.5L5 9l-2 1" />
+                    <path d="M10.5 13l-1.5 4.5" />
+                    <circle cx="17.5" cy="8.5" r="0.6" fill="currentColor" stroke="none" />
+                    <circle cx="12" cy="11.5" r="0.6" fill="currentColor" stroke="none" />
+                    <circle cx="9.2" cy="12.5" r="0.6" fill="currentColor" stroke="none" />
+                  </svg>
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-slate-900">Online</span>
+                    {currentPaymentMode === 'automatic_pg' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-900 text-white shrink-0">Active</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">Auto-print · 2.5% fee</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={savingPaymentMode}
+                onClick={() => handleSavePaymentCollectionMode('direct_handover')}
+                className={`text-left p-4 rounded-xl border-2 transition cursor-pointer disabled:opacity-60 flex items-center gap-3.5 ${
+                  currentPaymentMode === 'direct_handover'
+                    ? 'border-amber-600 bg-amber-50/50'
+                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                }`}
+              >
+                <span className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                  currentPaymentMode === 'direct_handover' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-700'
+                }`}>
+                  {/* Turtle / direct counter handover icon */}
+                  <svg viewBox="0 0 24 24" className="w-6 h-6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M5 14a6 6 0 0 1 12 0Z" />
+                    <path d="M17 13h2.2a1.8 1.8 0 0 1 1.8 1.8V15a1 1 0 0 1-1 1h-3" />
+                    <path d="M5 14H3.5a1 1 0 0 0-1 1" />
+                    <path d="M7.5 14v3" />
+                    <path d="M14.5 14v3" />
+                    <path d="M8.5 9.5L11 11l2.5-1.5" />
+                    <path d="M11 11v3" />
+                  </svg>
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-slate-900">Pay Direct</span>
+                    {currentPaymentMode === 'direct_handover' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-600 text-white shrink-0">Active</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">Shop handover · 3.5% fee</p>
+                </div>
+              </button>
+            </div>
+          </div>
+
           <ShopSettlementsPanel
             shop={shop}
             shopId={shop.id}

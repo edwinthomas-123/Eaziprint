@@ -4,7 +4,7 @@ import toast from 'react-hot-toast';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { PrintOrder, Shop } from '../types';
-import { Loader2, CheckCircle2, Clock, Printer, Plus, RefreshCw, Phone, Store } from 'lucide-react';
+import { Loader2, CheckCircle2, Clock, Printer, Plus, RefreshCw, Phone, Store, Banknote } from 'lucide-react';
 import { clearPendingPayment, syncAndRecoverOrderPayment } from '../utils/pendingPayment';
 
 export function Track() {
@@ -64,7 +64,13 @@ export function Track() {
   // If the customer landed on Track while order is still PAYMENT_PENDING, automatically sync with Razorpay
   useEffect(() => {
     if (!orderId || !order) return;
-    if (order.paymentStatus === 'PAID' || (order as any).testModeNoPayment) return;
+    if (
+      order.paymentStatus === 'PAID' ||
+      (order as any).testModeNoPayment ||
+      (order as any).paymentMode === 'direct_handover'
+    ) {
+      return;
+    }
 
     let cancelled = false;
     const poll = async () => {
@@ -85,7 +91,7 @@ export function Track() {
     return () => {
       cancelled = true;
     };
-  }, [orderId, order?.paymentStatus, order?.shopId]);
+  }, [orderId, order?.paymentStatus, order?.shopId, (order as any)?.paymentMode]);
 
   if (error) {
     return (
@@ -111,7 +117,9 @@ export function Track() {
     );
   }
 
-  const isPaymentPending = order.paymentStatus !== 'PAID' && !(order as any).testModeNoPayment;
+  const isDirectHandover = (order as any).paymentMode === 'direct_handover';
+  const isPaymentPending =
+    !isDirectHandover && order.paymentStatus !== 'PAID' && !(order as any).testModeNoPayment;
 
   const steps = [
     { label: 'Order Placed', match: ['Uploaded', 'Payment Complete', 'Waiting'] },
@@ -141,6 +149,20 @@ export function Track() {
           <p className="text-xs text-slate-600 pt-1">{dispatchResult.message}</p>
         ) : null}
       </div>
+
+      {isDirectHandover && order.paymentStatus !== 'PAID' && (
+        <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-3">
+          <Banknote className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-950 space-y-0.5">
+            <p className="font-bold">
+              Pay ₹{Number(order.price ?? 0).toFixed(2)} directly at the shop counter
+            </p>
+            <p className="text-amber-800 leading-relaxed">
+              Show token <strong className="font-mono">#{order.token}</strong> and pay at the counter. The shop will print and hand over your documents.
+            </p>
+          </div>
+        </div>
+      )}
 
       {isPaymentPending && (
         <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center justify-between gap-3">
